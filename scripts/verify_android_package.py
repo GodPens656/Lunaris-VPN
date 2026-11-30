@@ -7,11 +7,13 @@ import zipfile
 from fetch_core import ROOT, XRAY_ASSETS
 
 FLCLASH_CORE = ROOT / "app/plugins/lunaris-native/android/src/main/jniLibs/arm64-v8a/liblunaris_mihomo.so"
+QWDTT_CORE = FLCLASH_CORE.with_name("libqwdtt.so")
 
 def verify(package: Path):
-    with FLCLASH_CORE.open("rb") as source:
-        core_digest = hashlib.file_digest(source, "sha256").hexdigest()
-    expected = {("arm64-v8a", FLCLASH_CORE.name): core_digest}
+    expected = {}
+    for core in (FLCLASH_CORE, QWDTT_CORE):
+        with core.open("rb") as source:
+            expected[("arm64-v8a", core.name)] = hashlib.file_digest(source, "sha256").hexdigest()
     expected.update({(abi, "libxray.so"): digest for _, _, _, digest, abi in XRAY_ASSETS["android"]
                      if abi == "arm64-v8a"})
     checked = set()
@@ -27,7 +29,7 @@ def verify(package: Path):
             abi, name = parts[-2:]
             if name == "libmihomo.so":
                 raise SystemExit("Package includes the legacy standalone Mihomo executable")
-            if name not in {FLCLASH_CORE.name, "libxray.so"}:
+            if name not in {FLCLASH_CORE.name, QWDTT_CORE.name, "libxray.so"}:
                 continue
             checksum = hashlib.sha256(archive.read(entry)).hexdigest()
             if checksum != expected.get((abi, name)):

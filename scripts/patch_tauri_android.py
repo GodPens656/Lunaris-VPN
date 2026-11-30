@@ -37,7 +37,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            keepDebugSymbols += setOf("**/libxray.so", "**/liblunaris_mihomo.so")
+            keepDebugSymbols += setOf("**/libxray.so", "**/liblunaris_mihomo.so", "**/libqwdtt.so")
         }
     }
     buildTypes.getByName("release") {
@@ -45,6 +45,8 @@ android {
     }
 }
 '''
+    content = content.replace('setOf("**/libxray.so", "**/liblunaris_mihomo.so")',
+                              'setOf("**/libxray.so", "**/liblunaris_mihomo.so", "**/libqwdtt.so")')
     gradle.write_text(content, encoding="utf-8")
     manifest = android / "app/src/main/AndroidManifest.xml"
     content = manifest.read_text(encoding="utf-8")

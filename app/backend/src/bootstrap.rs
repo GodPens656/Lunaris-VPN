@@ -98,8 +98,7 @@ pub fn parse_response(data: &[u8], id: u16, hostname: &str, kind: u16) -> Option
     }
     None
 }
-async fn query(host: &str, server: IpAddr, kind: u16) -> Result<Vec<IpAddr>> {
-    let id = rand::thread_rng().gen::<u16>();
+pub(crate) fn question(host: &str, id: u16, kind: u16) -> Result<Vec<u8>> {
     let mut packet = Vec::new();
     packet.extend(id.to_be_bytes());
     packet.extend([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -113,6 +112,22 @@ async fn query(host: &str, server: IpAddr, kind: u16) -> Result<Vec<IpAddr>> {
     packet.push(0);
     packet.extend(kind.to_be_bytes());
     packet.extend([0, 1]);
+    Ok(packet)
+}
+pub(crate) async fn stream_query(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    packet: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    stream.write_u16(packet.len() as u16).await?;
+    stream.write_all(packet).await?;
+    let n = stream.read_u16().await?;
+    let mut buffer = vec![0; n as usize];
+    stream.read_exact(&mut buffer).await?;
+    Ok(buffer)
+}
+pub(crate) async fn query(host: &str, server: IpAddr, kind: u16) -> Result<Vec<IpAddr>> {
+    let id = rand::thread_rng().gen::<u16>();
+    let packet = question(host, id, kind)?;
     let socket = UdpSocket::bind(if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -138,21 +153,7 @@ async fn query(host: &str, server: IpAddr, kind: u16) -> Result<Vec<IpAddr>> {
         let mut stream = TcpStream::connect((server, 53))
             .await
             .map_err(|_| "Bootstrap TCP DNS недоступен.")?;
-        stream
-            .write_u16(packet.len() as u16)
-            .await
-            .map_err(|_| "Ошибка Bootstrap DNS.")?;
-        stream
-            .write_all(&packet)
-            .await
-            .map_err(|_| "Ошибка Bootstrap DNS.")?;
-        let n = stream
-            .read_u16()
-            .await
-            .map_err(|_| "Ошибка Bootstrap DNS.")?;
-        buffer.resize(n as usize, 0);
-        stream
-            .read_exact(&mut buffer)
+        buffer = stream_query(&mut stream, &packet)
             .await
             .map_err(|_| "Ошибка Bootstrap DNS.")?;
     }

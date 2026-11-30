@@ -69,6 +69,8 @@ pub struct Settings {
     pub dns_tls_name: String,
     pub dns_kind: String,
     pub bootstrap_dns: String,
+    pub auto_dns: bool,
+    pub dns_exclusions: Vec<String>,
     pub ipv6: bool,
     pub update_on_start: bool,
     pub update_minutes: u32,
@@ -76,6 +78,8 @@ pub struct Settings {
     pub verify_connection: bool,
     pub latency_method: String,
     pub auto_sort_ping: bool,
+    pub auto_server: bool,
+    pub server_exclusions: Vec<String>,
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub core_path: String,
@@ -94,6 +98,8 @@ impl Default for Settings {
             dns_tls_name: "cloudflare-dns.com".into(),
             dns_kind: "https".into(),
             bootstrap_dns: "1.1.1.1".into(),
+            auto_dns: false,
+            dns_exclusions: Vec::new(),
             ipv6: true,
             update_on_start: true,
             update_minutes: 360,
@@ -101,6 +107,8 @@ impl Default for Settings {
             verify_connection: true,
             latency_method: "proxy".into(),
             auto_sort_ping: true,
+            auto_server: false,
+            server_exclusions: Vec::new(),
             minimize_to_tray: true,
             close_to_tray: true,
             core_path: String::new(),
@@ -172,6 +180,13 @@ impl Settings {
         if !matches!(self.dns_kind.as_str(), "https" | "tls" | "udp") {
             return Err("Выберите HTTPS, TLS или UDP DNS.".into());
         }
+        if self
+            .dns_exclusions
+            .iter()
+            .any(|id| !crate::dns::PRESETS.iter().any(|preset| preset.id == id))
+        {
+            return Err("Неизвестный DNS-сервис в исключениях.".into());
+        }
         if self.dns_kind != "udp"
             && (self.dns_tls_name.is_empty()
                 || self
@@ -200,11 +215,21 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionKind {
+    #[default]
+    Http,
+    Qwdtt,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct Subscription {
     pub id: String,
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub kind: SubscriptionKind,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -228,8 +253,12 @@ pub struct State {
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub selected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_server_result: Option<String>,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwdtt_device_id: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Rejection {

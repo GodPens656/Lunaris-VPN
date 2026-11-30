@@ -10,6 +10,7 @@ $lunarisVersion = (& $lunarisPython -c "import tomllib; print(tomllib.load(open(
 function Check-Step([string]$Step) { if ($LASTEXITCODE -ne 0) { throw "$Step failed" } }
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Install Rust with rustup and add cargo to PATH' }
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw 'Install Node.js 22 LTS' }
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) { throw 'Install Go 1.27 or newer for qWDTT and Android FlClash' }
 if (-not (Test-Path app/node_modules)) {
     Push-Location app
     try { & npm.cmd ci; Check-Step 'npm ci' } finally { Pop-Location }
@@ -19,9 +20,10 @@ if ($Target -in @('windows','all')) {
     Check-Step 'Windows cores'
     & $lunarisPython scripts/fetch_core.py windows --core flclash
     Check-Step 'FlClashCore'
+    & $lunarisPython scripts/build_qwdtt.py windows
+    Check-Step 'Windows qWDTT'
 }
 if ($Target -in @('apk','all')) {
-    if (-not (Get-Command go -ErrorAction SilentlyContinue)) { throw 'Install Go 1.27 or newer for the Android FlClash core' }
     if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
     $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
     if (-not $env:NDK_HOME) {
@@ -33,6 +35,8 @@ if ($Target -in @('apk','all')) {
     Check-Step 'Android Xray'
     & $lunarisPython scripts/build_flclash_android.py --ndk $env:NDK_HOME
     Check-Step 'Android FlClashCore'
+    & $lunarisPython scripts/build_qwdtt.py android --ndk $env:NDK_HOME
+    Check-Step 'Android qWDTT'
 }
 & $lunarisPython scripts/prepare_tauri.py
 Check-Step 'Native inputs'

@@ -5,6 +5,7 @@ use crate::{
     flclash,
     latency::{self, Latency},
     models::*,
+    qwdtt,
     storage::atomic_write,
     Result,
 };
@@ -481,10 +482,21 @@ impl Session {
         Ok(())
     }
     async fn spawn(&mut self, exe: &Path, args: &[&str], log: &Log) -> Result<()> {
+        // The carrier logs provider diagnostics that can contain temporary credentials.
+        let output = || {
+            if exe
+                .file_name()
+                .is_some_and(|name| name == qwdtt::WINDOWS_CORE)
+            {
+                std::process::Stdio::null()
+            } else {
+                std::process::Stdio::piped()
+            }
+        };
         let mut child = command(exe)
             .args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(output())
+            .stderr(output())
             .spawn()
             .map_err(|_| "Не удалось запустить процесс ядра.")?;
         self.job
@@ -776,6 +788,51 @@ impl WindowsHost {
         Ok(())
     }
 
+    async fn start_qwdtt(
+        &self,
+        session: &mut Session,
+        profile: &Profile,
+        settings: &Settings,
+    ) -> Result<Value> {
+        let exe = self.assets.join("core").join(qwdtt::WINDOWS_CORE);
+        if !exe.is_file() {
+            return Err("Ядро qWDTT отсутствует в комплекте приложения.".into());
+        }
+        let socks_port = free_port(&[settings.mixed_port, settings.api_port])?;
+        let udp_port = std::net::UdpSocket::bind(("127.0.0.1", 0))
+            .and_then(|socket| socket.local_addr())
+            .map_err(|_| "Не удалось выделить UDP-порт для qWDTT.")?
+            .port();
+        let password = secret();
+        let mut config = qwdtt::bridge(profile, &settings.bootstrap_dns, &password)?;
+        config["listen"] = json!(format!("127.0.0.1:{udp_port}"));
+        config["socks"] = json!(format!("127.0.0.1:{socks_port}"));
+        let path = session.config(&self.directory, "qwdtt", &config, &self.log)?;
+        session
+            .spawn(&exe, &["-config", &path.to_string_lossy()], &self.log)
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if !session.alive() {
+                return Err(
+                    "Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков."
+                        .into(),
+                );
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+                .await
+                .is_ok()
+            {
+                let _ = fs::remove_file(&path);
+                return Ok(config::sidecar(socks_port, &password));
+            }
+            if Instant::now() >= deadline {
+                return Err("Ядро qWDTT не подтвердило подключение за 120 секунд.".into());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
     fn connected(&self, session: &mut Session, settings: &Settings) -> Result<CoreState> {
         if settings.mode == "proxy" {
             if let Some(proxy) = session.proxy.as_mut() {
@@ -800,6 +857,10 @@ impl WindowsHost {
     ) -> Result<CoreState> {
         settings.validate()?;
         let mut settings = settings.clone();
+        let qwdtt = p.protocol() == "qwdtt";
+        if qwdtt {
+            settings.core = "sing-box".into();
+        }
         if p.xray_grpc() && settings.core == "mihomo" {
             settings.core = "sing-box".into();
             self.log.lock().unwrap_or_else(|e|e.into_inner()).add("gRPC mode=multi или authority требует Xray; для этого соединения используется sing-box / Xray.");
@@ -827,7 +888,7 @@ impl WindowsHost {
                 .map_err(|_| "Локальный порт управления занят.")?;
         }
         drop(a);
-        let hosts = if s.mode == "tun" {
+        let hosts = if s.mode == "tun" && !qwdtt {
             Some(resolve(p, s, &self.log).await?)
         } else {
             None
@@ -857,7 +918,9 @@ impl WindowsHost {
         let config = if mihomo {
             config::mihomo(p, s, &secret, hosts.as_ref())?
         } else {
-            let sidecar = if let Some(mut config) =
+            let sidecar = if qwdtt {
+                Some(self.start_qwdtt(session, p, s).await?)
+            } else if let Some(mut config) =
                 config::xray_for_sing_box(p, &secret, s, hosts.as_ref())?
             {
                 let port = free_port(&[s.mixed_port, s.api_port])?;
@@ -1024,52 +1087,10 @@ async fn xray_traffic(exe: &Path, api: &str) -> Result<(u64, u64)> {
     }
     Ok((upload, download))
 }
-async fn check_http_sites(proxy_port: Option<u16>) -> Result<Value> {
-    check_site_urls(
-        proxy_port,
-        &[
-            ("yandex.ru", "https://yandex.ru/"),
-            ("youtube.com", "https://www.youtube.com/"),
-            ("google.com", "https://www.google.com/"),
-            ("github.com", "https://github.com/"),
-        ],
-    )
-    .await
-}
-
-async fn check_site_urls(proxy_port: Option<u16>, checks: &[(&str, &str)]) -> Result<Value> {
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .timeout(Duration::from_secs(5));
-    if let Some(port) = proxy_port {
-        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|_| "Некорректный адрес локального прокси.")?;
-        builder = builder.proxy(proxy);
-    }
-    let client = builder
-        .build()
-        .map_err(|_| "Не удалось начать проверку сайтов.")?;
-    let client = &client;
-    let results = futures_util::future::join_all(checks.iter().map(|&(domain, url)| async move {
-        let started = Instant::now();
-        match client.get(url).send().await {
-            Ok(response) if response.status().is_success() => json!({
-                "domain": domain,
-                "status": response.status().as_u16(),
-                "milliseconds": started.elapsed().as_secs_f64() * 1000.,
-            }),
-            Ok(response) => json!({"domain":domain,"status":response.status().as_u16()}),
-            Err(error) => json!({"domain":domain,"error":if error.is_timeout() { "timeout" } else { "unreachable" }}),
-        }
-    }))
-    .await;
-    Ok(json!(results))
-}
-
 #[cfg(test)]
 mod http_check_tests {
     use super::*;
+    use crate::latency::check_site_urls;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1190,7 +1211,7 @@ impl Host for WindowsHost {
     async fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         dpapi(data, true)
     }
-    async fn check_http_sites(&self) -> Result<Value> {
+    async fn check_http_sites(&self, site: Option<&str>) -> Result<Value> {
         let (port, mut connection) = {
             let session = self.session.lock().await;
             let mut connection = session.http_check_proxy.subscribe();
@@ -1200,7 +1221,7 @@ impl Host for WindowsHost {
         tokio::select! {
             biased;
             _ = connection.changed() => Err("Подключение изменилось во время проверки.".into()),
-            results = check_http_sites(port) => results,
+            results = latency::check_http_sites(port, site) => results,
         }
     }
     async fn connect(&self, p: &Profile, s: &Settings) -> Result<CoreState> {
@@ -1282,7 +1303,8 @@ impl Host for WindowsHost {
             self.assets.clone(),
             Arc::new(std::sync::Mutex::new(Default::default())),
         );
-        let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let timeout = Duration::from_secs(if p.protocol() == "qwdtt" { 140 } else { 30 });
+        let result = tokio::time::timeout(timeout, async {
             host.connect(p, &settings).await?;
             Ok::<_, String>(latency::proxy(&settings).await)
         })

@@ -1,12 +1,14 @@
 //! Shared application backend. No Python interpreter or WebView credentials.
 pub mod bootstrap;
 pub mod config;
+mod dns;
 pub mod engine;
 #[cfg(windows)]
 mod flclash;
 pub mod latency;
 pub mod models;
 pub mod parser;
+mod qwdtt;
 pub mod redaction;
 pub mod storage;
 pub mod subscriptions;

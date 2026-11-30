@@ -35,6 +35,8 @@ app/plugins/lunaris-native/android/build/
 app/plugins/lunaris-native/android/libs/
 app/plugins/lunaris-native/android/python/
 app/plugins/lunaris-native/android/src/main/jniLibs/
+app/plugins/lunaris-native/android/src/main/assets/licenses/qwdtt-LICENSE
+assets/licenses/qwdtt-LICENSE
 /.codex-remote-attachments
 /src/sever/flag_assets
 /tests

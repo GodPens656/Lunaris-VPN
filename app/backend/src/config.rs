@@ -52,6 +52,9 @@ fn sing_box_config(
     if p.requires_xray() && sidecar.is_none() {
         return Err("Для этого профиля требуется запуск Xray вместе с sing-box.".into());
     }
+    if p.protocol() == "qwdtt" && sidecar.is_none() {
+        return Err("Для этого профиля требуется запуск ядра qWDTT.".into());
+    }
     let local = sidecar.is_some();
     let mut proxy = sidecar.unwrap_or_else(|| p.outbound.clone());
     proxy["tag"] = json!("proxy");
@@ -91,9 +94,14 @@ fn sing_box_config(
         direct["domain_resolver"] = json!("remote");
     }
     if local && !android {
+        let core = if p.protocol() == "qwdtt" {
+            crate::qwdtt::WINDOWS_CORE
+        } else {
+            "xray.exe"
+        };
         rules.insert(
             0,
-            json!({"process_name":["xray.exe"],"action":"route","outbound":"direct"}),
+            json!({"process_name":[core],"action":"route","outbound":"direct"}),
         );
     }
     let bootstrap = hosts
@@ -558,6 +566,15 @@ fn android_config(
     password: &str,
     tun: bool,
 ) -> Result<Value> {
+    if p.protocol() == "qwdtt" {
+        let mut settings = settings.clone();
+        settings.mode = if tun { "tun" } else { "proxy" }.into();
+        settings.core = "sing-box".into();
+        let mut config =
+            sing_box_config(p, &settings, secret, true, Some(sidecar(0, password)), None)?;
+        config["sever_qwdtt"] = crate::qwdtt::bridge(p, &settings.bootstrap_dns, password)?;
+        return Ok(config);
+    }
     if settings.core == "xray" {
         return Err("Выберите sing-box для запуска профилей Xray на Android.".into());
     }

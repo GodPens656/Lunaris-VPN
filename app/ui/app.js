@@ -21,19 +21,13 @@ const nav = [['home','Подключение','shield'],['servers','Сервер
 const connectionModes = [['proxy','Системный прокси'],['tun','TUN · весь трафик устройства']];
 const latencyMethods = [['proxy','PROXY GET · через подключённый VPN'],['tcp','TCP/UDP · до сервера'],['icmp','ICMP']];
 const httpSites = ['yandex.ru','youtube.com','google.com','github.com'];
-// Provider addresses: https://developers.cloudflare.com/1.1.1.1/ip-addresses/
-// https://developers.google.com/speed/public-dns/docs/using and https://dns.yandex.ru/
-const dnsPresets = {
- cloudflare:{label:'Cloudflare DNS',dns_server:'1.1.1.1',bootstrap_dns:'1.1.1.1',dns_tls_name:'cloudflare-dns.com'},
- google:{label:'Google DNS',dns_server:'8.8.8.8',bootstrap_dns:'8.8.8.8',dns_tls_name:'dns.google'},
- yandex:{label:'Яндекс DNS',dns_server:'77.88.8.8',bootstrap_dns:'77.88.8.8',dns_tls_name:'common.dot.dns.yandex.net'}
-};
 const dnsKeys = ['dns_server','bootstrap_dns','dns_tls_name'];
 let customDns = false;
 const statusNames = {disconnected:'Отключено',connecting:'Подключается…',connected:'Подключено',disconnecting:'Отключается…',error:'Ошибка подключения'};
 let state = null, tab = 'home', busy = false, search = '', source = 'all', bulkMethod = 'tcp', lastSignature = '', toastTimer, dialogSubmit, startupSeen = false;
 let subscriptionsBusy = false;
 let httpCheck = null;
+let httpSiteAddress = '';
 let appUpdateChecking=false,appUpdateCheckedAt=null,pendingAppUpdate=null,appUpdatePromptedVersion=null;
 const subscriptionRequests = new Set();
 const settingsDrafts = new Map(), settingsTimers = new Map();
@@ -97,7 +91,7 @@ function subscriptionValidity(s){
 function homeSubscriptionDescription(){
  const profile=state.profiles.find(p=>p.key===state.selected);
  const subscription=state.subscriptions.find(s=>s.id===profile?.source_id);
- if(!subscription)return '';
+ if(!subscription||subscription.kind==='qwdtt')return '';
  return `<div class="card home-subscription-description"><span class="caption">Описание подписки · ${esc(subscription.name)}</span><p class="subscription-description${subscription.description?'':' muted'}">${esc(subscription.description||'Создатель подписки не добавил описание.')}</p></div>`;
 }
 function subscriptionNotices(){
@@ -123,14 +117,28 @@ function sortedProfiles(profiles){
  return [...profiles].sort((a,b)=>ping(a)-ping(b));
 }
 function autoSortControl(){return `<form id="sort-form" class="server-sort-form">${check('Автосортировка по пингу','auto_sort_ping')}</form>`;}
-function serverRows(profiles){
-  if(!profiles.length) return `<div class="empty">${icon('servers')}<h3>${state.profiles.length?'Ничего не найдено':'Ваш первый сервер'}</h3><p>${state.profiles.length?'Попробуйте другой запрос или источник.':'Добавьте подписку или вставьте ссылку на сервер, чтобы подключиться.'}</p>${state.profiles.length?'':btn('Добавить сервер','import','plus',true)}</div>`;
-  const sources = Object.fromEntries(state.subscriptions.map(s=>[s.id,s.name]));
-  return sortedProfiles(profiles).map(p=>{const result=state.latency[p.key];return `<div class="server-row${state.selected===p.key?' selected':''}"><button type="button" class="select-server" data-action="select" data-key="${esc(p.key)}" aria-pressed="${state.selected===p.key}"><span class="radio"></span><span class="server-meta"><span class="server-name">${nameHtml(p.name)}</span><span class="caption">${esc(sources[p.source_id] || 'Добавлен вручную')}</span></span></button><span class="protocol">${esc(p.protocol)}</span><span class="latency${result?.milliseconds!=null?' good':''}">${esc(result?.label || (state.measuring?'…':'—'))}</span>${!p.source_id&&tab==='servers'?`<button class="icon-button" data-action="remove-profile" data-key="${esc(p.key)}" title="Удалить сервер" aria-label="Удалить сервер">${icon('trash')}</button>`:''}</div>`;}).join('');
+function autoServerRow(){
+ if(!state.profiles.some(p=>p.protocol!=='qwdtt'))return '';
+ const selected=state.settings.auto_server;
+ const winner=selected?state.profiles.find(p=>p.key===state.auto_server_result&&p.key===state.selected):null;
+ const caption=!selected?'Среди всех доступных серверов'
+  :state.auto_selecting?'Подбираем сервер…'
+  :state.auto_server_error?esc(state.auto_server_error)
+  :winner?`Выбран · ${esc(winner.name)}`:'Сервер будет выбран при подключении';
+ return `<div class="server-row auto-server-row${selected?' selected':''}"><button type="button" class="select-server" data-action="select-auto-server" aria-pressed="${!!selected}" ${state.auto_selecting&&selected?'disabled':''}><span class="radio"></span><span class="server-meta"><span class="server-name">Автовыбор</span><span class="caption" aria-live="polite">${caption}</span></span></button></div>`;
 }
+function serverRows(profiles){
+  const auto=autoServerRow();
+  if(!profiles.length) return auto+`<div class="empty">${icon('servers')}<h3>${state.profiles.length?'Ничего не найдено':'Ваш первый сервер'}</h3><p>${state.profiles.length?'Попробуйте другой запрос или источник.':'Добавьте подписку или вставьте ссылку на сервер, чтобы подключиться.'}</p>${state.profiles.length?'':btn('Добавить сервер','import','plus',true)}</div>`;
+  const sources = Object.fromEntries(state.subscriptions.map(s=>[s.id,s.name]));
+  return auto+sortedProfiles(profiles).map(p=>{const result=state.latency[p.key],selected=(!auto||!state.settings.auto_server)&&state.selected===p.key;return `<div class="server-row${selected?' selected':''}"><button type="button" class="select-server" data-action="select" data-key="${esc(p.key)}" aria-pressed="${selected}"><span class="radio"></span><span class="server-meta"><span class="server-name">${nameHtml(p.name)}</span><span class="caption">${esc(sources[p.source_id] || 'Добавлен вручную')}</span></span></button><span class="protocol">${esc(p.protocol)}</span><span class="latency${result?.milliseconds!=null?' good':''}">${esc(result?.label || (state.measuring?'…':'—'))}</span>${!p.source_id&&tab==='servers'?`<button class="icon-button" data-action="remove-profile" data-key="${esc(p.key)}" title="Удалить сервер" aria-label="Удалить сервер">${icon('trash')}</button>`:''}</div>`;}).join('');
+}
+const siteCheckResults=`<dl id="http-site-results" class="http-site-results" aria-label="Результаты проверки сайтов" aria-live="polite"></dl>`;
+const siteCheckButton=`<button type="button" class="button" id="check-http-sites" data-action="check-http-sites">Проверить HTTP</button>`;
 function home(){
  const p=state.profiles.find(p=>p.key===state.selected), android=state.platform==='android';
  const profiles=homeProfiles(),subscription=state.subscriptions.find(s=>s.id===p?.source_id);
+ const choosing=state.settings.auto_server&&state.auto_selecting;
  return `<section class="card connect-card">
    <div class="connection-overview${android?'':' windows'}">
      <div class="connection-latency">
@@ -141,11 +149,20 @@ function home(){
        <button type="button" class="connect-orb ${state.status}" data-action="toggle" aria-label="Подключить VPN" ${!p?'disabled':''}>${icon('power')}</button>
      </div>
      ${android?'':`<div class="connection-sites">
-       <button type="button" class="button" id="check-http-sites" data-action="check-http-sites">Проверить HTTP</button>
-       <dl id="http-site-results" class="http-site-results" aria-label="Результаты проверки HTTP" aria-live="polite"></dl>
+       ${siteCheckButton}
+       ${siteCheckResults}
      </div>`}
    </div>
-   <div class="selected-server"><span class="server-avatar">${icon('servers')}</span><div class="server-meta"><div class="server-name">${p?nameHtml(p.name):'Сервер не выбран'}</div><div class="caption">${p?esc(p.protocol.toUpperCase()):'Начните с добавления подписки'}</div></div><button class="text-button" data-tab="servers">Изменить ${icon('arrow')}</button></div>
+   <div class="selected-server"><span class="server-avatar">${icon('servers')}</span><div class="server-meta"><div class="server-name">${choosing?'Подбираем сервер…':p?nameHtml(p.name):'Сервер не выбран'}</div><div class="caption">${choosing?'Автовыбор':p?esc(p.protocol.toUpperCase()):'Начните с добавления подписки'}</div></div><button class="text-button" data-tab="servers">Изменить ${icon('arrow')}</button></div>
+   ${android?`<form class="connection-sites-mobile" id="http-site-form">
+     ${siteCheckButton}
+     ${siteCheckResults}
+     <label for="http-site-address">Задержка до другого сайта</label>
+     <div class="site-check-controls">
+       <input id="http-site-address" type="text" inputmode="url" value="${esc(httpSiteAddress)}" placeholder="example.com" maxlength="2048" autocomplete="off" autocapitalize="none" spellcheck="false">
+       <button type="submit" class="button" id="check-custom-site">Проверить</button>
+     </div>
+   </form>`:''}
  </section>
  <div id="connection-error"></div>
  <div class="stats"><div class="card stat"><span class="stat-label">${icon('up')}Отправлено</span><strong id="stat-up">0 Б</strong></div><div class="card stat"><span class="stat-label">${icon('down')}Получено</span><strong id="stat-down">0 Б</strong></div><div class="card stat"><span class="stat-label">${icon('clock')}Время сессии</span><strong id="stat-time">00:00:00</strong></div></div>
@@ -155,9 +172,10 @@ function home(){
 }
 function servers(){return `<div class="section-heading"><h2>Все серверы<span class="count">${state.profiles.length}</span></h2>${btn('Импорт','import','plus',true)}</div><div class="toolbar"><input id="search" type="search" placeholder="Поиск по названию и протоколу" aria-label="Поиск серверов" value="${esc(search)}"><select id="source-filter" aria-label="Источник"><option value="all">Все источники</option><option value="manual">Вручную</option>${state.subscriptions.map(s=>`<option value="${esc(s.id)}" ${source===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select>${bulkLatencySelect()}${btn(state.measuring?'Остановить':'Проверить все','measure','speed')}</div>${autoSortControl()}<div id="measure-progress" class="measure-progress"></div><div class="server-list" id="server-list">${serverRows(visibleProfiles())}</div>`;}
 function subscriptions(){
- return `<div class="section-heading"><h2>Ваши подписки</h2><div class="actions">${btn('Обновить все','update-all','refresh')}${btn('Добавить','subscription','plus',true)}</div></div>${state.subscriptions.length?state.subscriptions.map(s=>`<section class="card subscription">
-  <div class="subscription-top"><div><h3>${esc(s.name)}</h3><p class="caption">${s.count} серверов · ${s.last_success?'Обновлено '+new Date(s.last_success*1000).toLocaleString('ru-RU'):'Ещё не обновлялась'}</p>${s.rejected?`<p class="caption">Отклонено профилей: ${s.rejected}</p>`:''}</div><div class="actions"><button class="icon-button" data-action="update-subscription" data-id="${esc(s.id)}" aria-label="Обновить подписку">${icon('refresh')}</button><button class="icon-button" data-action="remove-subscription" data-id="${esc(s.id)}" aria-label="Удалить подписку">${icon('trash')}</button></div></div>
-  ${s.description?`<p class="subscription-description">${esc(s.description)}</p>`:''}${subscriptionValidity(s)}
+ const canRefresh=state.subscriptions.some(subscription=>subscription.kind!=='qwdtt');
+ return `<div class="section-heading"><h2>Ваши подписки</h2><div class="actions">${canRefresh?btn('Обновить все','update-all','refresh'):''}${btn('Добавить','subscription','plus',true)}</div></div>${state.subscriptions.length?state.subscriptions.map(s=>`<section class="card subscription">
+  <div class="subscription-top"><div><h3>${esc(s.name)}</h3><p class="caption">${s.kind==='qwdtt'?'qWDTT · Локальный профиль':`${s.count} серверов · ${s.last_success?'Обновлено '+new Date(s.last_success*1000).toLocaleString('ru-RU'):'Ещё не обновлялась'}`}</p>${s.rejected?`<p class="caption">Отклонено профилей: ${s.rejected}</p>`:''}</div><div class="actions">${s.kind==='qwdtt'?'':`<button class="icon-button" data-action="update-subscription" data-id="${esc(s.id)}" aria-label="Обновить подписку">${icon('refresh')}</button>`}<button class="icon-button" data-action="remove-subscription" data-id="${esc(s.id)}" aria-label="Удалить подписку">${icon('trash')}</button></div></div>
+  ${s.description?`<p class="subscription-description">${esc(s.description)}</p>`:''}${s.kind==='qwdtt'?'':subscriptionValidity(s)}
   ${s.error?`<p class="error-box">${esc(s.error)}</p>`:''}${['upload','download','total'].some(key=>s.userinfo?.[key]!=null)?`<p class="caption">Использовано: ${bytes((s.userinfo.upload||0)+(s.userinfo.download||0))}${s.userinfo.total?' из '+bytes(s.userinfo.total):''}</p>`:''}</section>`).join(''):`<div class="empty">${icon('link')}<h3>Все серверы по одной ссылке</h3><p>Подписки обновляются автоматически. Ссылка хранится в защищённом хранилище устройства.</p>${btn('Добавить подписку','subscription','plus',true)}</div>`}`;
 }
 function settingValue(key){return settingsDrafts.has(key)?settingsDrafts.get(key).raw:state.settings[key];}
@@ -167,25 +185,65 @@ function input(label,key,type='text',help='',readOnly=false){return `<label clas
 function select(label,key,options){return `<label class="field">${label}<select name="${key}" ${settingAttributes(key)}>${options.map(([v,l])=>`<option value="${v}" ${settingValue(key)===v?'selected':''}>${l}</option>`).join('')}</select>${settingError(key)}</label>`;}
 function check(label,key,help=''){return `<label class="check-field"><input type="checkbox" name="${key}" ${settingAttributes(key)} ${settingValue(key)?'checked':''}><span>${label}${help?`<small>${help}</small>`:''}${settingError(key)}</span></label>`;}
 function section(title,ico,content,open=false){return `<details class="card settings-section" ${open?'open':''}><summary>${icon(ico)}${title}</summary><div class="settings-content">${content}</div></details>`;}
-function dnsPreset(){return customDns?'custom':Object.keys(dnsPresets).find(id=>dnsKeys.every(key=>settingValue(key)===dnsPresets[id][key]))||'custom';}
+function dnsPresets(){return (state.dns_presets??[]).map(preset=>({...preset,bootstrap_dns:preset.dns_server}));}
+function dnsPreset(){return customDns?'custom':dnsPresets().find(preset=>dnsKeys.every(key=>settingValue(key)===preset[key]))?.id||'custom';}
 function dnsFields(){
  const readOnly=dnsPreset()!=='custom';
  return `<div class="field-grid">${input('IP DNS-сервера','dns_server','text','',readOnly)}${input('TLS-имя DNS','dns_tls_name','text','',readOnly)}</div>${input('Bootstrap DNS','bootstrap_dns','text','IP для разрешения адреса VPN-сервера до запуска туннеля.',readOnly)}${readOnly?'<p class="helper">Чтобы ввести свои адреса, выберите «Свой вариант».</p>':''}`;
 }
-function dnsSettings(){return `<label class="field">DNS-сервис<select id="dns-preset">${[...Object.entries(dnsPresets).map(([id,preset])=>[id,preset.label]),['custom','Свой вариант']].map(([id,label])=>`<option value="${id}" ${dnsPreset()===id?'selected':''}>${label}</option>`).join('')}</select></label>${select('Протокол DNS','dns_kind',[['https','HTTPS'],['tls','TLS'],['udp','UDP']])}<div id="dns-fields">${dnsFields()}</div>`;}
+function dnsSettings(){
+ const selected=dnsPreset();
+ return `${check('Автоподбор DNS','auto_dns','Перед подключением проверяет DNS-сервисы по выбранному протоколу и использует самый быстрый из ответивших. Bootstrap DNS берётся из поля ниже.')}
+ ${exclusions('dns')}<p class="helper" id="active-dns" role="status"></p>
+ <label class="field">DNS-сервис вручную<select id="dns-preset">${[...dnsPresets(),{id:'custom',label:'Свой вариант'}].map(({id,label})=>`<option value="${esc(id)}" ${selected===id?'selected':''}>${esc(label)}</option>`).join('')}</select><span class="helper">IP и TLS-имя из этих полей используются, когда автоподбор выключен.</span></label>
+ ${select('Протокол DNS','dns_kind',[['https','HTTPS'],['tls','TLS'],['udp','UDP']])}<div id="dns-fields">${dnsFields()}</div>`;
+}
 function selectDnsPreset(id){
- if(id!=='custom'&&!dnsPresets[id])return;
+ const preset=dnsPresets().find(preset=>preset.id===id);
+ if(id!=='custom'&&!preset)return;
  customDns=id==='custom';
- if(!customDns){
+ if(preset){
   const entries=dnsKeys.map(key=>{
    const pending=settingsTimers.get(key);if(pending){clearTimeout(pending.timer);settingsTimers.delete(key);}
-   const draft={raw:dnsPresets[id][key],value:dnsPresets[id][key],error:''};settingsDrafts.set(key,draft);
+   const draft={raw:preset[key],value:preset[key],error:''};settingsDrafts.set(key,draft);
    return [key,draft];
   });
   queueSettings(entries);
  }
  if($('#dns-fields'))$('#dns-fields').innerHTML=dnsFields();
  updateSettingsSaveStatus();
+}
+function exclusionOptions(kind){
+ if(kind==='dns')return new Map(dnsPresets().map(({id,label})=>[id,label]));
+ const sources=new Map(state.subscriptions.map(({id,name})=>[id,name]));
+ return new Map(state.profiles.filter(p=>p.protocol!=='qwdtt').map(p=>[p.key,`${p.name} · ${sources.get(p.source_id)||'Вручную'} · ${p.protocol.toUpperCase()}`]));
+}
+function exclusionFields(kind){
+ const key=`${kind}_exclusions`;
+ const excluded=new Set(settingValue(key)??[]), options=exclusionOptions(kind);
+ const available=[...options].filter(([id])=>!excluded.has(id));
+ const choices=available.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
+ const disabled=available.length?'':'disabled';
+ const rows=[...excluded].map(id=>{
+  const label=esc(options.get(id)||'Недоступный сервер');
+  const remove=btn('Убрать','remove-exclusion','',false,`data-kind="${kind}" data-id="${esc(id)}" aria-label="Убрать исключение: ${label}"`);
+  return `<li><span>${label}</span>${remove}</li>`;
+ }).join('');
+ return `<label class="field">${kind==='dns'?'DNS-сервис для исключения':'VPN-сервер для исключения'}
+ <select id="${kind}-exclusion" name="${key}" ${settingAttributes(key)} ${disabled}>${choices||'<option>Нет вариантов</option>'}</select>${settingError(key)}</label>
+ ${btn('Добавить исключение','add-exclusion','plus',false,`data-kind="${kind}" ${disabled}`)}
+ ${rows?`<ul class="exclusion-list">${rows}</ul>`:''}`;
+}
+function exclusions(kind){return `<div class="exclusion-settings" id="${kind}-exclusions">${exclusionFields(kind)}</div>`;}
+function changeExclusion(kind,id,add){
+ if(!['dns','server'].includes(kind)||!id)return;
+ const key=`${kind}_exclusions`, current=settingValue(key)??[];
+ if(add&&(current.includes(id)||!exclusionOptions(kind).has(id)))return;
+ const value=add?[...current,id]:current.filter(item=>item!==id);
+ const draft={raw:value,value,error:''};
+ settingsDrafts.set(key,draft);
+ $(`#${kind}-exclusions`).innerHTML=exclusionFields(kind);
+ queueSetting(key,draft);
 }
 function routingSettings(){
  const value=settingValue('bypass_domains')??[],text=Array.isArray(value)?value.join('\n'):value;
@@ -199,14 +257,14 @@ function settings(){
  return `<form id="settings-form">
  ${section('Подключение','shield',`<div class="field-grid">${!a?select('Режим','mode',connectionModes):''}${select('Ядро','core',cores)}${!a?input('Порт прокси','mixed_port','number')+input('Порт управления','api_port','number'):''}</div>${check('IPv6','ipv6')}${check('Проверять HTTPS при подключении','verify_connection','Подтверждает доступ к интернету перед статусом «Подключено».')}${select('Способ проверки задержки','latency_method',latencyMethods)}${input('Адрес проверки HTTPS','probe_url','url')}${!a?input('Путь к sing-box (необязательно)','core_path')+input('Путь к Mihomo (необязательно)','mihomo_path')+'<p class="helper">Режим TUN требует запуска приложения от имени администратора.</p>':''}`)}
  ${section('Маршрутизация','routing',routingSettings())}
- ${section('Серверы','servers',check('Автосортировка по пингу','auto_sort_ping','Меньший пинг выше; недоступные и непроверенные серверы в конце.'))}
+ ${section('Серверы','servers',`${check('Автоподбор VPN-сервера','auto_server','При подключении проверяет TCP/UDP до 15 секунд. Профили qWDTT выбираются вручную, их задержку можно проверить через PROXY GET.')}${exclusions('server')}${check('Автосортировка по пингу','auto_sort_ping','Меньший пинг выше; недоступные и непроверенные серверы в конце.')}`)}
  ${!a?section('Окно и трей','settings',`${check('Сворачивать в трей','minimize_to_tray','При нажатии кнопки сворачивания окно скрывается в трей.')}${check('Оставлять в трее при закрытии окна','close_to_tray','VPN продолжает работать. Для завершения выберите «Выход» в меню трея.')}<p class="helper">Нажмите значок в трее, чтобы открыть приложение; правая кнопка открывает меню управления.</p>`):''}
  ${section('DNS','servers',dnsSettings())}
  ${section('Обновление подписок','link',`${check('Обновлять при запуске','update_on_start')}${input('Интервал обновления, минуты','update_minutes','number','0 — автоматическое обновление выключено.')}`)}
  ${section('Обновление приложения','refresh',`<p class="helper">Новые версии проверяются при запуске. Источник: GitHub · GodPens656/Lunaris-VPN.</p>${btn('Проверить обновление','check-app-update','refresh')}`)}
  <div class="settings-footer"><span id="settings-save-status" class="helper" role="status" aria-live="polite">Настройки сохраняются автоматически.</span><span class="helper">Изменения подключения применятся при следующем сеансе.</span></div></form>
  ${section('Внешний вид','moon','<p class="muted">Тема, цвет и оформление приложения.</p>'+btn('Настроить оформление','appearance','moon'))}
- <p class="muted">Lunaris client 0.8.0 · Tauri 2<br>sing-box ${esc(state.cores['sing-box'])} · Mihomo ${esc(state.cores.mihomo)}</p>`;
+ <p class="muted">Lunaris client 0.9.0 · Tauri 2<br>sing-box ${esc(state.cores['sing-box'])} · Mihomo ${esc(state.cores.mihomo)}</p>`;
 }
 function logs(){return `<div class="section-heading"><h2>Журнал подключения</h2></div><p class="muted" style="margin-bottom:16px">Последние 300 записей. Ссылки, пароли и ключи скрыты. Журнал хранится в памяти.</p><div class="card log" id="log-lines">${esc(state.logs.join('\n') || 'Записей пока нет.')}</div>`;}
 function render(){
@@ -221,40 +279,54 @@ function render(){
   renderedTab=tab;
  }
  if(!state)return;
+ const focus=tab==='home'&&document.activeElement?.id==='http-site-address'?document.activeElement:null;
  $('#view').innerHTML=({home,servers,subscriptions,settings,logs}[tab]||home)();
+ if(focus){
+  const input=$('#http-site-address');
+  input.focus({preventScroll:true});
+  input.setSelectionRange(focus.selectionStart,focus.selectionEnd);
+ }
  if($('#source-filter'))$('#source-filter').value=source;if($('#bulk-method'))$('#bulk-method').value=bulkMethod;
  updateStatus();lastSignature=signature();
  updateSettingsSaveStatus();
 }
-function signature(){return state?JSON.stringify([state.profiles,state.subscriptions,state.selected,state.latency,state.measuring,state.settings.auto_sort_ping,state.error,state.subscriptions.map(s=>{const expiry=subscriptionExpiry(s);return expiry?[expiry.status,expiry.status==='soon'?expiry.days:0]:null;})]):'';}
-function canCheckHttpSites(){return state?.platform==='windows'&&!['connecting','disconnecting'].includes(state.status);}
+function signature(){return state?JSON.stringify([state.profiles,state.subscriptions,state.selected,state.latency,state.measuring,state.settings.auto_sort_ping,state.settings.auto_server,state.auto_selecting,state.auto_server_result,state.auto_server_error,state.error,state.subscriptions.map(s=>{const expiry=subscriptionExpiry(s);return expiry?[expiry.status,expiry.status==='soon'?expiry.days:0]:null;})]):'';}
+function canCheckHttpSites(){return !!state&&!['connecting','disconnecting'].includes(state.status);}
 function updateHttpSites(){
  const button=$('#check-http-sites');
  if(!button)return;
  const pending=!!httpCheck?.pending;
- const label=pending?'Проверяем…':'Проверить HTTP';
- if(button.textContent!==label)button.textContent=label;
- button.disabled=!canCheckHttpSites()||busy||pending;
- button.title=state.status==='connected'?'HTTPS GET по текущим правилам маршрутизации':'Прямой HTTPS GET без VPN';
- button.setAttribute('aria-busy',String(pending));
+ const customButton=state.platform==='android'?$('#check-custom-site'):null;
+ for(const [control,custom] of [[button,false],[customButton,true]]){
+  if(!control)continue;
+  const checking=pending&&(!!httpCheck.site===custom);
+  const label=checking?'Проверяем…':custom?'Проверить':'Проверить HTTP';
+  if(control.textContent!==label)control.textContent=label;
+  control.disabled=!canCheckHttpSites()||busy||pending;
+  control.title=state.status==='connected'?'Проверка по текущим правилам маршрутизации':'Через обычное сетевое подключение без VPN';
+  control.setAttribute('aria-busy',String(checking));
+ }
+ const address=$('#http-site-address');
+ if(address)address.readOnly=pending;
  const output=$('#http-site-results');
- const items=httpSites.map(domain=>{
-  const result=httpCheck?.results?.find(item=>item.domain===domain);
+ const domains=httpCheck?.site?[httpCheck.site]:httpSites;
+ const rows=httpCheck?.results??domains.map(domain=>({domain}));
+ const items=rows.map(result=>{
   const status=Number.isInteger(result?.status)?result.status:null;
   const milliseconds=result?.milliseconds;
-  const text=Number.isFinite(milliseconds)?`${milliseconds.toFixed(1)} мс`:status!==null?`HTTP ${status}`:result?.error==='timeout'?'Тайм-аут':result?'Нет ответа':pending?'…':'—';
-  const color=status>=200&&status<300?'good':status>=300&&status<400?'':result?'error':'';
-  return `<div><dt>${domain}</dt><dd class="${color}">${text}</dd></div>`;
+  const text=Number.isFinite(milliseconds)?`${milliseconds.toFixed(1)} мс`:status!==null?`HTTP ${status}`:result?.error==='timeout'?'Тайм-аут':result?.error?'Нет ответа':pending?'…':'—';
+  const color=status>=200&&status<300?'good':status>=300&&status<400?'':result?.error||status!==null?'error':'';
+  return `<div><dt>${esc(result.domain)}</dt><dd class="${color}">${text}</dd></div>`;
  }).join('');
  if(output.innerHTML!==items)output.innerHTML=items;
 }
-async function checkHttpSites(){
+async function checkHttpSites(site=''){
  if(!canCheckHttpSites()||busy||httpCheck?.pending)return;
- const check={pending:true,results:null};
+ const check={pending:true,site:site.trim(),results:null};
  httpCheck=check;
  updateStatus();
- try{check.results=await rpc('check_http_sites');}
- catch(e){if(httpCheck===check)toast(typeof e==='string'?e:e.message||'Не удалось проверить сайты.');}
+ try{check.results=await rpc('check_http_sites',check.site?{site:check.site}:{});}
+ catch(e){if(httpCheck===check){httpCheck=null;toast(typeof e==='string'?e:e.message||'Не удалось проверить сайты.');}}
  finally{check.pending=false;updateStatus();}
 }
 function updateStatus(){
@@ -265,7 +337,9 @@ function updateStatus(){
   button.disabled=subscriptionsBusy;button.setAttribute('aria-busy',String(subscriptionsBusy));
  }
  const trayButton=$('[data-action="tray"]');if(trayButton){trayButton.hidden=state.platform!=='windows';trayButton.innerHTML=icon('tray');}
- $('#status-pill').textContent=statusNames[s]||s;$('#status-pill').className='status-pill '+s;
+ const activeDns=$('#active-dns');
+ if(activeDns){const provider=dnsPresets().find(preset=>preset.id===state.active_dns);activeDns.textContent=s==='connected'&&provider?`DNS в этом сеансе · ${provider.label}`:'';}
+ $('#status-pill').textContent=state.auto_selecting?'Автоподбор…':statusNames[s]||s;$('#status-pill').className='status-pill '+s;
  if(tab==='home'){
   const connected=s==='connected',result=connected?state.latency[state.selected]:null;
   updateHttpSites();
@@ -273,7 +347,7 @@ function updateStatus(){
   measureButton.title=connected?'Измерить задержку подключённого сервера':'Подключите VPN, чтобы проверить задержку';
   const orb=$('.connect-orb'),orbClass='connect-orb '+s;
   if(orb.className!==orbClass)orb.className=orbClass;
-  orb.disabled=!state.selected||s==='disconnecting'||busy;
+  orb.disabled=!state.selected||s==='disconnecting'||busy||(!running&&!!state.auto_selecting);
   const orbLabel=s==='connecting'?'Отменить подключение VPN':s==='disconnecting'?'Отключается…':running?'Отключить VPN':'Подключить VPN';
   orb.setAttribute('aria-label',orbLabel);
   orb.title=orbLabel;
@@ -287,11 +361,16 @@ function updateStatus(){
  if($('#measure-progress'))$('#measure-progress').textContent=state.measuring?`Проверено ${Object.keys(state.latency).length} из ${state.measure_total}`:'';
  if(tab==='logs'&&$('#log-lines'))$('#log-lines').textContent=state.logs.join('\n')||'Записей пока нет.';
 }
-function accept(value){if(value?.snapshot)value=value.snapshot;if(!value?.profiles)return;const old=lastSignature;
+function accept(value){if(value?.snapshot)value=value.snapshot;if(!value?.profiles)return;const old=lastSignature, previous=state;
  if(state?.status!==value.status||state?.active!==value.active)httpCheck=null;
  state=value;
  if(!$('#view').dataset.ready){$('#view').dataset.ready='1';render();}
- else if(tab!=='settings'&&old!==signature())render();else updateStatus();
+ else if(tab!=='settings'&&old!==signature())render();else{
+  if(tab==='settings'&&previous&&JSON.stringify([previous.profiles,previous.subscriptions])!==JSON.stringify([state.profiles,state.subscriptions])){
+   const choices=$('#server-exclusions');if(choices)choices.innerHTML=exclusionFields('server');
+  }
+  updateStatus();
+ }
 }
 async function action(method,args={}){
  const subscription=['add_subscription','update_subscription','update_all'].includes(method);
@@ -329,6 +408,7 @@ function queueSettings(entries){
 }
 function editSetting(control,immediate=false){
  const key=control.name;if(!['settings-form','sort-form'].includes(control.form?.id)||!state||!(key in state.settings))return;
+ if(control.id==='dns-exclusion'||control.id==='server-exclusion')return;
  const pending=settingsTimers.get(key);if(pending){clearTimeout(pending.timer);settingsTimers.delete(key);}
  const raw=control.type==='checkbox'?control.checked:control.value;
  const value=key==='bypass_domains'?raw.split(/\r?\n/).map(domain=>domain.trim()).filter(Boolean):typeof state.settings[key]==='number'?Number(raw):raw;
@@ -376,7 +456,25 @@ async function checkAppUpdate(manual=false){
  finally{appUpdateChecking=false;updateStatus();}
 }
 function importDialog(){openDialog('Добавить сервер',`<div class="dialog-tabs">${btn('Подписка','subscription','link')}${btn('Вставить серверы','manual','servers',true)}</div><label class="field">Ссылки или JSON<textarea name="text" required placeholder="vless://…&#10;trojan://…&#10;hysteria2://…" spellcheck="false"></textarea></label><p class="helper">Поддерживаются несколько ссылок, Base64-подписки и локальная JSON-конфигурация sing-box.</p>`,async form=>{const result=await action('import',{text:form.get('text')});toast(`Импортировано: ${result.imported}. Отклонено: ${result.rejected.length}. Дубликаты: ${result.duplicates}.`);},'Импортировать');}
-function subscriptionDialog(url=''){openDialog('Добавить подписку',`<div class="dialog-tabs">${btn('Подписка','subscription','link',true)}${btn('Вставить серверы','manual','servers')}</div><label class="field">Ссылка на подписку<input name="url" required value="${esc(url)}" placeholder="https://…" spellcheck="false" autocomplete="off"></label><label class="field">Название (необязательно)<input name="name" placeholder="Определится автоматически" maxlength="120"></label><p class="helper">Ссылка сохраняется в защищённом хранилище. При добавлении подписка будет загружена.</p>`,async form=>{await action('add_subscription',{url:form.get('url'),name:form.get('name')});toast('Подписка добавлена.');});}
+const qwdttLink = value => /^\s*qwdtt:\/\//i.test(value);
+function updateSubscriptionKind(){
+ const kind=$('#subscription-kind'), url=$('#subscription-url'), help=$('#subscription-help');
+ if(!kind||!url||!help)return;
+ const qwdtt=kind.value==='qwdtt';
+ url.placeholder=qwdtt?'qwdtt://config?…':'https://…';
+ help.textContent=qwdtt?'Ссылка добавит локальный профиль qWDTT. Пароль и хеши хранятся в защищённом хранилище.':'Ссылка сохраняется в защищённом хранилище. При добавлении подписка будет загружена.';
+}
+function subscriptionDialog(url=''){
+ const qwdtt=qwdttLink(url);
+ openDialog('Добавить подписку',`<div class="dialog-tabs">${btn('Подписка','subscription','link',true)}${btn('Вставить серверы','manual','servers')}</div>
+ <label class="field">Тип подписки<select name="kind" id="subscription-kind"><option value="http">HTTP(S)</option><option value="qwdtt" ${qwdtt?'selected':''}>qWDTT</option></select></label>
+ <label class="field">Ссылка на подписку<input id="subscription-url" name="url" required value="${esc(url)}" placeholder="${qwdtt?'qwdtt://config?…':'https://…'}" spellcheck="false" autocomplete="off" autocapitalize="none"></label>
+ <label class="field">Название (необязательно)<input name="name" placeholder="Определится автоматически" maxlength="120"></label><p class="helper" id="subscription-help"></p>`,async form=>{
+  await action('add_subscription',{url:form.get('url'),name:form.get('name'),kind:form.get('kind')});
+  toast('Подписка добавлена.');
+ });
+ updateSubscriptionKind();
+}
 function appearanceDialog(){
  const theme=document.documentElement.dataset.theme;
  openDialog('Внешний вид',`<p class="field">Оформление</p>
@@ -417,6 +515,10 @@ document.addEventListener('click',async e=>{
  }
  if(target.dataset.color){appearance.accent=target.dataset.color;applyAppearance();return;}
  const a=target.dataset.action;
+ if(a==='add-exclusion'||a==='remove-exclusion'){
+  const kind=target.dataset.kind;
+  changeExclusion(kind,a==='add-exclusion'?$(`#${kind}-exclusion`)?.value:target.dataset.id,a==='add-exclusion');return;
+ }
  if(a==='check-http-sites'){await checkHttpSites();return;}
  if(a==='check-app-update'){await checkAppUpdate(true);return;}
  if(a==='tray'){try{await flushSettings();await native()('hide_to_tray');}catch(e){toast(typeof e==='string'?e:e.message);}return;}
@@ -425,6 +527,7 @@ document.addEventListener('click',async e=>{
  try{
  if(a==='toggle')await action('toggle');
  if(a==='select')await action('select',{key:target.dataset.key});
+ if(a==='select-auto-server')await action('select_auto_server');
  if(a==='measure')await action(state.measuring?'cancel_measure':'measure',{method:bulkMethod,keys:(tab==='home'?homeProfiles():visibleProfiles()).map(p=>p.key)});
  if(a==='measure-selected')await action('measure',{selected:true});
  if(a==='update-all')await action('update_all');
@@ -435,10 +538,40 @@ document.addEventListener('click',async e=>{
  }
  }catch{/* action already displayed a safe error */}
 });
-document.addEventListener('input',e=>{if(e.target.form?.id==='settings-form'&&e.target.type!=='checkbox'&&e.target.tagName!=='SELECT')editSetting(e.target);if(e.target.id==='search'){search=e.target.value;$('#server-list').innerHTML=serverRows(visibleProfiles());}if(e.target.id==='accent-color'){appearance.accent=e.target.value;applyAppearance();}if(e.target.id==='background-intensity'){appearance.backgroundIntensity=Number(e.target.value);applyAppearance();}});
-document.addEventListener('change',e=>{editSetting(e.target,true);if(e.target.id==='source-filter'){source=e.target.value;$('#server-list').innerHTML=serverRows(visibleProfiles());}if(e.target.id==='bulk-method')bulkMethod=e.target.value;if(e.target.id==='dns-preset')selectDnsPreset(e.target.value);if(e.target.id==='scheme'){appearance.scheme=e.target.value;applyAppearance();}if(e.target.id==='background-mode'){appearance.background=e.target.value;applyAppearance();}});
+document.addEventListener('input',e=>{
+ if(e.target.form?.id==='settings-form'&&e.target.type!=='checkbox'&&e.target.tagName!=='SELECT')editSetting(e.target);
+ if(e.target.id==='search'){search=e.target.value;$('#server-list').innerHTML=serverRows(visibleProfiles());}
+ if(e.target.id==='accent-color'){appearance.accent=e.target.value;applyAppearance();}
+ if(e.target.id==='background-intensity'){appearance.backgroundIntensity=Number(e.target.value);applyAppearance();}
+ if(e.target.id==='http-site-address'){
+  httpSiteAddress=e.target.value;
+  if(httpCheck?.site&&!httpCheck.pending){httpCheck=null;updateHttpSites();}
+ }
+ if(e.target.id==='subscription-url'){
+  const value=e.target.value.trim();
+  if(qwdttLink(value))$('#subscription-kind').value='qwdtt';
+  else if(/^(https?:\/\/|lunaris:\/\/)/i.test(value))$('#subscription-kind').value='http';
+  updateSubscriptionKind();
+ }
+});
+document.addEventListener('change',e=>{
+ editSetting(e.target,true);
+ if(e.target.id==='source-filter'){source=e.target.value;$('#server-list').innerHTML=serverRows(visibleProfiles());}
+ if(e.target.id==='bulk-method')bulkMethod=e.target.value;
+ if(e.target.id==='dns-preset')selectDnsPreset(e.target.value);
+ if(e.target.id==='scheme'){appearance.scheme=e.target.value;applyAppearance();}
+ if(e.target.id==='background-mode'){appearance.background=e.target.value;applyAppearance();}
+ if(e.target.id==='subscription-kind')updateSubscriptionKind();
+});
 $('#dialog-form').addEventListener('submit',async e=>{e.preventDefault();if(!dialogSubmit)return;const buttons=[...$('#dialog-actions').querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);try{await dialogSubmit(new FormData(e.target));$('#dialog').close();}catch(err){$('#dialog-error').textContent=typeof err==='string'?err:err.message||'Не удалось выполнить действие.';}finally{buttons.forEach(b=>b.disabled=false);}});
-document.addEventListener('submit',e=>{if(e.target.id==='settings-form'){e.preventDefault();flushSettings();}});
+document.addEventListener('submit',e=>{
+ if(e.target.id==='settings-form'){e.preventDefault();flushSettings();}
+ if(e.target.id==='http-site-form'){
+  e.preventDefault();
+  httpSiteAddress=$('#http-site-address')?.value??httpSiteAddress;
+  return checkHttpSites(httpSiteAddress);
+ }
+});
 $('.header-right [data-action="appearance"]').innerHTML=icon('moon');render();
 let lastLinkPoll=0;
 async function poll(){

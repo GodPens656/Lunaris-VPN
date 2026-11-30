@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lunaris_backend::{
     config,
-    engine::{Engine, Host},
+    engine::{AndroidHost, Engine, Host},
     latency,
     models::*,
     parser,
@@ -553,6 +553,337 @@ async fn ping_sort_and_tray_preferences_migrate_and_survive_restart() {
     assert!(!repo.state.settings.auto_sort_ping);
     assert!(!repo.state.settings.minimize_to_tray);
     assert!(!repo.state.settings.close_to_tray);
+}
+
+#[tokio::test]
+async fn android_site_check_routes_requests_and_rejects_stale_sessions() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let proxy = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            socket.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 5];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 3]);
+            let mut host = vec![0; request[4] as usize];
+            socket.read_exact(&mut host).await.unwrap();
+            assert_eq!(host, b"phone.example");
+            assert_eq!(socket.read_u16().await.unwrap(), 80);
+            socket
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /probe HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let host = AndroidHost {
+        call: Arc::new(move |method, _| {
+            assert_eq!(method, "snapshot");
+            let session = if calls.fetch_add(1, Ordering::SeqCst) < 3 {
+                100
+            } else {
+                200
+            };
+            Ok(json!({"status":"connected","site_proxy_port":port,"site_proxy_session":session}))
+        }),
+    };
+    let site = Some("http://phone.example/probe");
+    let results = host.check_http_sites(site).await.unwrap();
+    assert_eq!(results[0]["domain"], "phone.example");
+    assert_eq!(results[0]["status"], 204);
+    assert!(results[0]["milliseconds"].as_f64().unwrap() >= 0.);
+    assert!(host
+        .check_http_sites(site)
+        .await
+        .unwrap_err()
+        .contains("изменилось"));
+    proxy.await.unwrap();
+
+    let unconfirmed = AndroidHost {
+        call: Arc::new(|_, _| Ok(json!({"status":"error"}))),
+    };
+    assert!(unconfirmed
+        .check_http_sites(site)
+        .await
+        .unwrap_err()
+        .contains("маршрут"));
+    let disconnected = AndroidHost {
+        call: Arc::new(|_, _| Ok(json!({"status":"disconnected","site_proxy_port":0}))),
+    };
+    let invalid = disconnected
+        .check_http_sites(Some("https://user:pass@phone.example"))
+        .await;
+    assert!(invalid.unwrap_err().contains("без логина и пароля"));
+}
+
+#[tokio::test]
+async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selection_enabled() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    let link = "qwdtt://config?name=Home+VPN&peer=%5B2001%3Adb8%3A%3A5%5D%3A80&hashes=first_hash,https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Fsecond_hash&workers=18&port=9000&pass=p%2Bss%26secret&turn_transport=udp";
+    assert!(engine
+        .dispatch(
+            "add_subscription",
+            json!({"kind":"qwdtt","url":"https://example.com/"})
+        )
+        .await
+        .is_err());
+    for invalid in [
+        "qwdtt://config?peer=localhost:0&hashes=test&pass=test",
+        "qwdtt://config?peer=localhost:80&hashes=&pass=test",
+        "qwdtt://config?peer=localhost:80&hashes=test&pass=test&pass=other",
+    ] {
+        assert!(engine
+            .dispatch("add_subscription", json!({"url":invalid}))
+            .await
+            .is_err());
+    }
+    assert_eq!(engine.snapshot().await["subscriptions"], json!([]));
+
+    let initial = engine
+        .dispatch("add_subscription", json!({"kind":"qwdtt","url":link}))
+        .await
+        .unwrap();
+    assert_eq!(initial["subscriptions"][0]["kind"], "qwdtt");
+    assert_eq!(initial["subscriptions"][0]["name"], "Home VPN");
+    assert_eq!(initial["subscriptions"][0]["count"], 1);
+    assert_eq!(initial["profiles"][0]["protocol"], "qwdtt");
+    assert_eq!(
+        initial["profiles"][0]["source_id"],
+        initial["subscriptions"][0]["id"]
+    );
+    assert_eq!(initial["selected"], initial["profiles"][0]["key"]);
+    for secret in ["first_hash", "second_hash", "secret", "2001:db8::5"] {
+        assert!(!initial.to_string().contains(secret));
+    }
+    assert!(engine
+        .dispatch("add_subscription", json!({"url":link}))
+        .await
+        .is_err());
+    let refreshed = engine.dispatch("update_all", json!({})).await.unwrap();
+    assert_eq!(refreshed["subscriptions"], initial["subscriptions"]);
+    engine
+        .dispatch("settings", json!({"auto_server":true}))
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.snapshot().await["status"] != "connected" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.snapshot().await["active"], initial["selected"]);
+    engine.shutdown().await.unwrap();
+    drop(engine);
+
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    let profile = &repo.state.profiles[0];
+    let settings = Settings {
+        core: "mihomo".into(),
+        ..Default::default()
+    };
+    let config = config::android(profile, &settings, "api", "bridge").unwrap();
+    let qwdtt = &config["sever_qwdtt"];
+    assert_eq!(qwdtt["peer"], "[2001:db8::5]:80");
+    assert_eq!(qwdtt["password"], "p+ss&secret");
+    assert_eq!(qwdtt["hashes"], json!(["first_hash", "second_hash"]));
+    assert_eq!(qwdtt["mode"], "wg");
+    assert_eq!(qwdtt["turn_transport"], "udp");
+    assert_eq!(
+        qwdtt["device_id"],
+        repo.state.qwdtt_device_id.as_ref().unwrap().as_str()
+    );
+    assert_eq!(config["outbounds"][0]["type"], "socks");
+    assert_eq!(config["outbounds"][0]["password"], "bridge");
+    assert!(config.get("sever_mihomo").is_none());
+    let desktop = config::sing_box(
+        profile,
+        &settings,
+        "api",
+        false,
+        Some(config::sidecar(1080, "bridge")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        desktop["route"]["rules"][0]["process_name"],
+        json!(["qwdtt.exe"])
+    );
+}
+
+#[tokio::test]
+async fn automatic_server_selection_skips_exclusions_and_saves_the_result() {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let excluded = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let candidate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    let text = format!(
+        "trojan://one@{}#Excluded\ntrojan://two@{}#Candidate",
+        excluded.local_addr().unwrap(),
+        candidate.local_addr().unwrap()
+    );
+    engine
+        .dispatch("import", json!({"text":text}))
+        .await
+        .unwrap();
+    let before = engine.snapshot().await;
+    let excluded_key = before["profiles"][0]["key"].clone();
+    let candidate_key = before["profiles"][1]["key"].clone();
+    assert_eq!(before["selected"], excluded_key);
+    assert_eq!(before["settings"]["auto_server"], false);
+    engine
+        .dispatch(
+            "settings",
+            json!({"server_exclusions":[excluded_key]}),
+        )
+        .await
+        .unwrap();
+    engine.dispatch("select_auto_server", json!({})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.snapshot().await["auto_selecting"] == true {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let preview = engine.snapshot().await;
+    assert_eq!(preview["status"], "disconnected");
+    assert_eq!(preview["settings"]["auto_server"], true);
+    assert_eq!(preview["auto_server_result"], candidate_key);
+    assert_eq!(preview["selected"], candidate_key);
+    assert!(preview["active"].is_null());
+    candidate.accept().await.unwrap();
+
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.snapshot().await["status"] != "connected" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after = engine.snapshot().await;
+    assert_eq!(after["selected"], candidate_key);
+    assert_eq!(after["active"], candidate_key);
+    assert_eq!(after["auto_selecting"], false);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), excluded.accept())
+            .await
+            .is_err()
+    );
+    candidate.accept().await.unwrap();
+    let manual = engine
+        .dispatch("select", json!({"key":candidate_key}))
+        .await
+        .unwrap();
+    assert_eq!(manual["settings"]["auto_server"], false);
+    assert!(manual["auto_server_result"].is_null());
+    assert_eq!(manual["status"], "connected");
+    engine
+        .dispatch("select", json!({"key":excluded_key}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.snapshot().await["status"] != "connected" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.snapshot().await["active"], excluded_key);
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    assert!(!repo.state.settings.auto_server);
+    assert_eq!(
+        repo.state.settings.server_exclusions,
+        [excluded_key.as_str().unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn automatic_dns_keeps_the_error_when_all_providers_are_excluded() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .dispatch("import", json!({"text":uri()}))
+        .await
+        .unwrap();
+    let before = engine.snapshot().await;
+    assert_eq!(before["settings"]["auto_dns"], false);
+    assert!(engine
+        .dispatch("settings", json!({"dns_exclusions":["unknown"]}))
+        .await
+        .is_err());
+    let providers = before["dns_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].clone())
+        .collect::<Vec<_>>();
+    assert!(providers.contains(&json!("quad9")));
+    engine
+        .dispatch(
+            "settings",
+            json!({"auto_dns":true,"dns_exclusions":providers}),
+        )
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while engine.snapshot().await["status"] != "error" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after = engine.dispatch("snapshot", json!({})).await.unwrap();
+    assert_eq!(after["error"], "Все DNS-сервисы исключены из автоподбора.");
+    assert_eq!(after["auto_selecting"], false);
+    assert_eq!(after["active_dns"], serde_json::Value::Null);
+    assert!(host.starts.lock().unwrap().is_empty());
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

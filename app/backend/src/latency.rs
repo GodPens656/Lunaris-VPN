@@ -1,8 +1,12 @@
-use crate::models::{Profile, Settings};
+use crate::{
+    models::{Profile, Settings},
+    Result,
+};
 use blake2::{digest::consts::U32, Blake2b, Digest};
 use rand::RngCore;
 use ring::{aead, hmac};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -32,6 +36,9 @@ impl Latency {
     }
 }
 pub async fn measure(p: &Profile, s: &Settings, method: &str, connected: bool) -> Latency {
+    if p.protocol() == "qwdtt" && method != "proxy" {
+        return Latency::error("Для qWDTT используйте PROXY GET");
+    }
     let host = p.outbound["server"].as_str().unwrap_or("");
     let port = p.outbound["server_port"].as_u64().unwrap_or(0) as u16;
     let start = Instant::now();
@@ -95,6 +102,88 @@ pub(crate) async fn proxy_get(url: &str, proxy_url: &str, password: Option<&str>
     }
     .await;
     result.unwrap_or_else(|_| Latency::error("GET через прокси не выполнен"))
+}
+
+pub(crate) async fn check_http_sites(proxy_port: Option<u16>, site: Option<&str>) -> Result<Value> {
+    if let Some(site) = site.map(str::trim).filter(|site| !site.is_empty()) {
+        let url = site_url(site)?;
+        let domain = url.host_str().unwrap_or_default();
+        let label = url.port().map(|port| format!("{domain}:{port}"));
+        return check_site_urls(
+            proxy_port,
+            &[(label.as_deref().unwrap_or(domain), url.as_str())],
+        )
+        .await;
+    }
+    check_site_urls(
+        proxy_port,
+        &[
+            ("yandex.ru", "https://yandex.ru/"),
+            ("youtube.com", "https://www.youtube.com/"),
+            ("google.com", "https://www.google.com/"),
+            ("github.com", "https://github.com/"),
+        ],
+    )
+    .await
+}
+
+fn site_url(site: &str) -> Result<url::Url> {
+    let invalid = "Введите домен или полный HTTP(S)-адрес без логина и пароля.";
+    if site.len() > 2048
+        || site.chars().any(|c| c.is_control() || c.is_whitespace())
+        || site.starts_with('/')
+    {
+        return Err(invalid.into());
+    }
+    let has_scheme = site
+        .split_once("://")
+        .is_some_and(|(prefix, _)| !prefix.contains(['/', '?', '#']));
+    let address = if has_scheme {
+        site.to_owned()
+    } else {
+        format!("https://{site}")
+    };
+    let url = url::Url::parse(&address).map_err(|_| invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid.into());
+    }
+    Ok(url)
+}
+
+pub(crate) async fn check_site_urls(
+    proxy_port: Option<u16>,
+    checks: &[(&str, &str)],
+) -> Result<Value> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(Duration::from_secs(5));
+    if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
+            .map_err(|_| "Некорректный адрес локального прокси.")?;
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|_| "Не удалось начать проверку сайтов.")?;
+    let client = &client;
+    let results = futures_util::future::join_all(checks.iter().map(|&(domain, url)| async move {
+        let started = Instant::now();
+        match client.get(url).send().await {
+            Ok(response) if response.status().is_success() => json!({
+                "domain": domain,
+                "status": response.status().as_u16(),
+                "milliseconds": started.elapsed().as_secs_f64() * 1000.,
+            }),
+            Ok(response) => json!({"domain":domain,"status":response.status().as_u16()}),
+            Err(error) => json!({"domain":domain,"error":if error.is_timeout() { "timeout" } else { "unreachable" }}),
+        }
+    })).await;
+    Ok(json!(results))
 }
 async fn icmp(host: &str) -> Latency {
     let mut cmd = tokio::process::Command::new("ping");

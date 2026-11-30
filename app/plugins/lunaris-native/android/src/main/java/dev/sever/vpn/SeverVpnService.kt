@@ -16,6 +16,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -32,8 +33,9 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val serial = Mutex()
     private var command: CommandServer? = null
-    private var xray: java.lang.Process? = null
-    private var xrayLogs: Job? = null
+    private var sidecar: java.lang.Process? = null
+    private var sidecarLabel = ""
+    private var sidecarLogs: Job? = null
     @Volatile private var mihomoActive = false
     private var tun: ParcelFileDescriptor? = null
     private var network: Network? = null
@@ -46,6 +48,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private var upload = 0L
     private var download = 0L
     private var started = 0L
+    private var mixedPort = 0
     private var apiPort = 0
     private var apiSecret = ""
     private var probeUrl = ""
@@ -152,6 +155,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                     val doc = JSONObject(config)
                     val mihomoConfig = doc.optJSONObject("sever_mihomo")
                     check((this@SeverVpnService is MihomoVpnService) == (mihomoConfig != null))
+                    mixedPort = mihomoConfig?.getInt("mixed-port")
+                        ?: doc.getJSONArray("inbounds").getJSONObject(0).getInt("listen_port")
                     probeUrl = probe
                     verifyConnection = intent.getBooleanExtra("verify_connection", true)
                     if (mihomoConfig != null) {
@@ -161,6 +166,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         if (doc.has("sever_xray")) {
                             startupStep = "Не удалось запустить Xray на Android."
                             startXrayBridge(doc)
+                        }
+                        if (doc.has("sever_qwdtt")) {
+                            startupStep = "Не удалось запустить qWDTT. Проверьте профиль и хеши VK-звонков."
+                            startQwdttBridge(doc)
                         }
                         startupStep = "Не удалось создать Android VPN-туннель sing-box. Проверьте разрешение VPN."
                         startSingBox(doc)
@@ -179,7 +188,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         var failures = 0
                         while (isActive) {
                             delay(1000)
-                            if (xray?.isAlive == false) { fail("Xray exited; VPN was stopped"); break }
+                            if (sidecar?.isAlive == false) { fail("$sidecarLabel завершился. VPN остановлен."); break }
                             try {
                                 if (mihomoActive) {
                                     val (up, down) = MihomoNative.traffic()
@@ -302,8 +311,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             // An immediately rebound service must wait for the previous instance's cleanup.
             proxyCore.withLock {
                 try {
-                    withTimeout(30_000) {
-                        val doc = JSONObject(config)
+                    val doc = JSONObject(config)
+                    withTimeout(if (doc.has("sever_qwdtt")) 130_000 else 30_000) {
                         val mihomo = doc.optJSONObject("sever_mihomo")
                         check((this@SeverVpnService is MihomoProxyProbeService) == (mihomo != null))
                         if (mihomo != null) {
@@ -311,6 +320,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                             MihomoNative.configure(File(filesDir, "probe-mh"), mihomo, url)
                         } else {
                             startXrayBridge(doc)
+                            startQwdttBridge(doc)
                             startSingBox(doc)
                         }
                         ensureActive()
@@ -353,13 +363,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         } finally {
             if (version.isAlive) version.destroyForcibly()
         }
-        val process = ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:")
-            .redirectErrorStream(true).start()
-        xray = process
-        xrayLogs = scope.launch {
-            // Drain without retaining credentials or forwarding raw logs to Logcat.
-            runCatching { process.inputStream.bufferedReader().use { while (it.readLine() != null) { } } }
-        }
+        val process = startSidecar("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"))
         process.outputStream.use { it.write(config.toByteArray(Charsets.UTF_8)) }
         repeat(80) {
             if (!process.isAlive) throw IllegalStateException()
@@ -367,6 +371,56 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             delay(50)
         }
         throw IllegalStateException()
+    }
+
+    private suspend fun startQwdttBridge(doc: JSONObject) {
+        val config = doc.remove("sever_qwdtt") as? JSONObject ?: return
+        val core = File(applicationInfo.nativeLibraryDir, "libqwdtt.so")
+        if (!core.canExecute()) throw ProbeFailure("Ядро qWDTT отсутствует в этой сборке Android.")
+        val loopback = java.net.InetAddress.getByName("127.0.0.1")
+        val port = ServerSocket(0, 1, loopback).use { it.localPort }
+        val udpPort = DatagramSocket(0, loopback).use { it.localPort }
+        config.put("listen", "127.0.0.1:$udpPort")
+        config.put("socks", "127.0.0.1:$port")
+        doc.getJSONArray("outbounds").getJSONObject(0).put("server_port", port)
+        val directory = File(noBackupFilesDir, if (proxyOnly) "qwdtt-probe" else "qwdtt-vpn").apply { mkdirs() }
+        directory.listFiles { _, name -> name.startsWith("qwdtt-") && name.endsWith(".json") }
+            ?.forEach { it.delete() }
+        val file = File.createTempFile("qwdtt-", ".json", directory)
+        try {
+            file.writeText(config.toString())
+            val command = ProcessBuilder(core.absolutePath, "-config", file.absolutePath)
+            command.environment()["XDG_CACHE_HOME"] = directory.absolutePath
+            val process = startSidecar("qWDTT", command)
+            val ready = withTimeoutOrNull(120_000) {
+                while (process.isAlive) {
+                    val open = runCatching {
+                        Socket().use { it.connect(java.net.InetSocketAddress(loopback, port), 100) }
+                    }.isSuccess
+                    if (open) return@withTimeoutOrNull true
+                    delay(150)
+                }
+                false
+            }
+            if (ready == null) throw ProbeFailure("Ядро qWDTT не подтвердило подключение за 120 секунд.")
+            if (!ready) throw ProbeFailure("Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков.")
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun startSidecar(label: String, builder: ProcessBuilder): java.lang.Process {
+        val process = builder.redirectErrorStream(true).start()
+        sidecar = process
+        sidecarLabel = label
+        sidecarLogs = scope.launch {
+            // Drain provider diagnostics without retaining credentials or sending them to Logcat.
+            runCatching { process.inputStream.use { input ->
+                val discard = ByteArray(4096)
+                while (input.read(discard) != -1) { }
+            } }
+        }
+        return process
     }
 
     private fun hasCore() = command != null || mihomoActive
@@ -423,11 +477,14 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     }
 
     private fun snapshot(): Bundle = Bundle().apply {
-        putString("status", state)
+        val status = state
+        putString("status", status)
+        putInt("site_proxy_port", if (status == "connected") mixedPort else 0)
+        putLong("site_proxy_session", if (status == "connected") started else 0L)
         putBoolean("mihomo", this@SeverVpnService is MihomoVpnService)
         error?.let { putString("error", it) }
         putLong("upload", upload); putLong("download", download)
-        putLong("duration", if (started > 0 && state == "connected") (SystemClock.elapsedRealtime() - started) / 1000 else 0)
+        putLong("duration", if (started > 0 && status == "connected") (SystemClock.elapsedRealtime() - started) / 1000 else 0)
     }
     private fun broadcast() { main.post {
         val message = snapshot()
@@ -479,7 +536,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             mihomoActive = false
             runCatching { MihomoNative.stop(proxyOnly) }
         }
-        xray?.let { process ->
+        sidecar?.let { process ->
             runCatching {
                 process.destroy()
                 if (!process.waitFor(3, TimeUnit.SECONDS)) {
@@ -488,8 +545,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 }
             }
         }
-        xray = null
-        xrayLogs?.cancel(); xrayLogs = null
+        sidecar = null
+        sidecarLogs?.cancel(); sidecarLogs = null
         network = null; interfaceListener = null
         if (!proxyOnly) runCatching { setUnderlyingNetworks(null) }
         apiSecret = ""; started = 0
@@ -584,7 +641,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         val builder = Builder().setSession("Lunaris client").setMtu(options.mtu)
         // Child cores cannot call VpnService.protect themselves. Excluding
         // this app's UID keeps its physical TCP/DNS sockets outside the tunnel.
-        if (xray != null) builder.addDisallowedApplication(packageName)
+        if (sidecar != null) builder.addDisallowedApplication(packageName)
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
         val addresses4 = options.inet4Address
         var has4 = false

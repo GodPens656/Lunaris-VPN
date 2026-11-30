@@ -16,7 +16,7 @@ internal class ProxyProbeBinding(private val context: Context, private val handl
     private var active: Session? = null
     private val cancelled = LinkedHashSet<String>()
 
-    fun start(id: String, config: String, url: String, port: Int, mihomo: Boolean, ready: (Boolean) -> Unit) {
+    fun start(id: String, config: String, url: String, port: Int, mihomo: Boolean, qwdtt: Boolean, ready: (Boolean) -> Unit) {
         if (cancelled.remove(id)) { ready(false); return }
         close()
         val type = if (mihomo) MihomoProxyProbeService::class.java else SingBoxProxyProbeService::class.java
@@ -25,7 +25,7 @@ internal class ProxyProbeBinding(private val context: Context, private val handl
         session.bound = runCatching {
             context.bindService(Intent(context, type), session, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
-        if (session.bound) handler.postDelayed(session.timeout, 24_000)
+        if (session.bound) handler.postDelayed(session.timeout, if (qwdtt) 125_000 else 24_000)
         else close()
     }
 
