@@ -121,9 +121,7 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
         large = RoundedCornerShape(look.radius), extraLarge = RoundedCornerShape(28.dp)
     )) {
         CompositionLocalProvider(LocalChrome provides look, LocalContentColor provides look.ink) {
-            BoxWithConstraints(Modifier.fillMaxSize().background(look.base)) {
-                Wallpaper(appearance.wallpaper, appearance.intensity, animateWallpaper)
-                FlagBackdrop(flag, Modifier.matchParentSize())
+            GlassScene(appearance.wallpaper, appearance.intensity, animateWallpaper, flag) {
                 val wide = maxWidth >= 680.dp
                 val narrowSidebar = maxWidth <= 900.dp
                 val sidePadding = if (wide) 32.dp else 14.dp
@@ -237,8 +235,7 @@ private fun Sidebar(page: Page, version: String?, narrow: Boolean, select: (Page
     ChromeSurface(Modifier.width(if (narrow) 184.dp else 234.dp).fillMaxHeight()
         .padding(start = if (look.glass) 16.dp else 0.dp, top = if (look.glass) 16.dp else 0.dp,
             bottom = if (look.glass) 16.dp else 0.dp),
-        radius = if (look.glass) 30.dp else 0.dp,
-        brush = if (look.glass) Brush.verticalGradient(listOf(look.shine.copy(alpha = 0.25f), Color.Transparent)) else null) {
+        radius = if (look.glass) 30.dp else 0.dp) {
         Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 22.dp)) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).chromeClick(role = Role.Button) { select(Page.Home) }
                 .padding(horizontal = 10.dp, vertical = 2.dp),
@@ -266,8 +263,7 @@ private fun BottomNavigation(page: Page, select: (Page) -> Unit) {
     val look = LocalChrome.current
     ChromeSurface(Modifier.fillMaxWidth().padding(horizontal = if (look.glass) 8.dp else 0.dp)
         .padding(bottom = if (look.glass) 8.dp else 0.dp),
-        radius = if (look.glass) 24.dp else 0.dp,
-        brush = if (look.glass) Brush.verticalGradient(listOf(look.shine.copy(alpha = 0.30f), Color.Transparent)) else null) {
+        radius = if (look.glass) 26.dp else 0.dp) {
         Row(Modifier.fillMaxWidth().padding(5.dp)) {
             Page.entries.forEach { destination ->
                 NavigationItem(destination, page == destination, true, Modifier.weight(1f)) { select(destination) }
@@ -282,8 +278,12 @@ private fun NavigationItem(page: Page, selected: Boolean, small: Boolean, modifi
     val ink by animateColorAsState(if (selected) look.accentInk else look.muted, tween(170))
     val shape = RoundedCornerShape(16.dp)
     val selection by animateFloatAsState(if (selected) 1f else 0f, tween(190))
-    Box(modifier.clip(shape).background(look.accent.copy(alpha = 0.13f * selection))
-        .border(1.dp, look.accent.copy(alpha = 0.20f * selection), shape)
+    val tab = modifier.clip(shape)
+    val lens = if (look.glass) tab.background(Brush.verticalGradient(listOf(
+        Color.White.copy(alpha = selection * if (look.dark) 0.17f else 0.66f),
+        look.accent.copy(alpha = selection * 0.17f),
+    ))) else tab.background(look.accent.copy(alpha = 0.13f * selection))
+    Box(lens.border(1.dp, look.accent.copy(alpha = 0.20f * selection), shape)
         .chromeSelect(selected, role = Role.Tab, onClick = action)) {
         if (small) {
             Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 1.dp, vertical = 4.dp),
@@ -305,9 +305,7 @@ private fun NavigationItem(page: Page, selected: Boolean, small: Boolean, modifi
 
 @Composable
 internal fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    val look = LocalChrome.current
-    ChromeSurface(modifier.fillMaxWidth(), brush = if (look.glass)
-        Brush.linearGradient(listOf(look.shine.copy(alpha = 0.23f), Color.Transparent)) else null) {
+    ChromeSurface(modifier.fillMaxWidth()) {
         Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
     }
 }
@@ -347,7 +345,7 @@ internal fun Picker(
                 }
             }
             DropdownMenu(expanded, { expanded = false }, modifier = Modifier.heightIn(max = 360.dp),
-                shape = RoundedCornerShape(look.radius), containerColor = look.scheme().surface,
+                shape = RoundedCornerShape(look.radius), containerColor = look.popup,
                 border = androidx.compose.foundation.BorderStroke(1.dp, look.line)) {
                 options.forEach { (key, name) ->
                     DropdownMenuItem(text = { Text(name) }, onClick = { expanded = false; onSelect(key) })
@@ -471,7 +469,7 @@ private fun ConnectionCard(
     val latency = state.obj("latency").obj(profile?.text("key").orEmpty())
     val toggle = { model.command("toggle") }
     ChromeSurface(Modifier.fillMaxWidth(), brush = if (look.glass) Brush.linearGradient(
-        listOf(look.shine, look.lens, Color.Transparent)
+        listOf(look.lens.copy(alpha = if (look.dark) 0.28f else 0.48f), Color.Transparent, look.accent.copy(alpha = 0.12f))
     ) else null) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(if (desktop) 24.dp else 17.dp)) {
             val sideBySideSites = desktop && maxWidth >= 440.dp

@@ -92,8 +92,8 @@ internal data class Chrome(
         else -> Color(0xFFEEF4F1)
     }
     val panel = when {
-        glass && dark -> Color(0xAD242742)
-        glass -> Color(0xB2FAFAFF)
+        glass && dark -> Color(0x99212437)
+        glass -> Color(0x8FF6F7FF)
         theme == "amoled" -> Color(0xFF090D0B)
         theme == "simple" -> base
         dark -> Color(0xFF172622)
@@ -108,6 +108,9 @@ internal data class Chrome(
     val line = if (glass) {
         if (dark) Color(0x36BFC0ED) else Color(0x28525D86)
     } else if (dark) Color(0xFF2D4037) else Color(0xFFD9E5DF)
+    val popup = if (glass) {
+        if (dark) Color(0xF2222539) else Color(0xF5F5F6FF)
+    } else panel
     val shine = if (dark) Color(0x42868AC9) else Color(0xCBFFFFFF)
     val lens = if (dark) Color(0x80524591) else Color(0xBFD9D3FF)
     val accentInk = if (dark) accent else lerp(accent, ink, 0.22f)
@@ -215,12 +218,22 @@ internal fun ChromeSurface(
 ) {
     val look = LocalChrome.current
     val shape = RoundedCornerShape(radius)
-    val finish = brush ?: remember(look, color) {
+    val frosted = look.glass && color == look.panel
+    val backdrop = if (frosted) LocalGlassBackdrop.current else null
+    val tint = if (frosted && backdrop == null) lerp(color, look.base, 0.39f) else color
+    val finish = brush ?: if (look.glass) null else remember(look) {
         Brush.linearGradient(listOf(look.shine.copy(alpha = if (look.dark) 0.09f else 0.19f),
             Color.Transparent, look.accent.copy(alpha = 0.04f)))
     }
-    Box(modifier.clip(shape).background(color).border(1.dp, border, shape)) {
-        Box(Modifier.matchParentSize().background(finish))
+    val clipped = modifier.clip(shape)
+    val surface = if (backdrop == null) clipped else clipped.frostedBackdrop(backdrop)
+    Box(surface.background(tint).border(1.dp, border, shape)) {
+        if (finish != null || look.glass) {
+            var overlay = Modifier.matchParentSize()
+            if (finish != null) overlay = overlay.background(finish)
+            if (look.glass) overlay = overlay.glassHighlights(radius, look)
+            Box(overlay)
+        }
         content()
     }
 }
@@ -264,7 +277,7 @@ internal fun ChromeDialog(
                     scaleX = 0.96f + entrance.value * 0.04f
                     scaleY = scaleX
                 },
-                color = look.scheme().surface,
+                color = look.popup,
             ) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
