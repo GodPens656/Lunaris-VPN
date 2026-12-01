@@ -30,9 +30,9 @@ def stage(output: Path, target: str):
             shutil.copytree(ROOT / "assets" / relative, resources / "assets" / relative, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns(".gitkeep"))
         shutil.copy2(ROOT / "LICENSE", resources / "assets/licenses/Lunaris-LICENSE")
-        with Image.open(ROOT / "src/assets/icon.png") as source:
+        brand = output / "app/compose/ui/src/commonMain/composeResources/drawable/lunaris_brand.png"
+        with Image.open(brand) as source:
             icon = source.convert("RGBA")
-            icon.thumbnail((256, 256), Image.Resampling.LANCZOS)
             icon.save(resources / "lunaris.ico", sizes=[(px, px) for px in (16, 24, 32, 48, 64, 128, 256)])
 
 

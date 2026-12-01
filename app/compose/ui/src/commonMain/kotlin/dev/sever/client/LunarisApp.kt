@@ -676,9 +676,10 @@ private fun ServerRow(
     val tint by animateFloatAsState(if (selected) 0.15f else 0.04f, tween(220))
     ChromeSurface(modifier.fillMaxWidth(), radius = if (look.glass) 19.dp else 13.dp,
         border = border, brush = Brush.linearGradient(listOf(look.accent.copy(alpha = tint), Color.Transparent))) {
-        Row(Modifier.fillMaxWidth().padding(end = 11.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).chromeSelect(selected, enabled = enabled, role = Role.RadioButton, onClick = action)
-                .heightIn(min = 54.dp).padding(horizontal = 11.dp, vertical = 3.dp),
+        Row(Modifier.fillMaxWidth()
+            .chromeSelect(selected, enabled = enabled, role = Role.RadioButton, onClick = action)
+            .heightIn(min = 54.dp).padding(end = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).padding(horizontal = 11.dp, vertical = 3.dp),
                 horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                 ChromeRadio(selected)
                 Box(Modifier.weight(1f), content = content)
@@ -696,11 +697,13 @@ private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: Lis
     val auto = model.settings.flag("auto_server")
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         val sort = model.settings.flag("auto_sort_ping")
-        Row(Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).chromeToggle(sort) { model.save("auto_sort_ping", JsonPrimitive(it)) }
-            .padding(end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(sort, onCheckedChange = null, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(7.dp))
-            Caption("Автосортировка по пингу")
+        Box(Modifier.weight(1f).padding(end = 8.dp)) {
+            Row(Modifier.clip(RoundedCornerShape(8.dp)).chromeToggle(sort) { model.save("auto_sort_ping", JsonPrimitive(it)) }
+                .heightIn(min = 40.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Checkbox(sort, onCheckedChange = null)
+                Caption("Автосортировка по пингу")
+            }
         }
         ChromeButton(
             if (state.flag("measuring")) "Остановить" else if (all) "Проверить все" else "Проверить", {
