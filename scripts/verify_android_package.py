@@ -9,7 +9,7 @@ from fetch_core import ROOT, XRAY_ASSETS
 FLCLASH_CORE = ROOT / "app/plugins/lunaris-native/android/src/main/jniLibs/arm64-v8a/liblunaris_mihomo.so"
 QWDTT_CORE = FLCLASH_CORE.with_name("libqwdtt.so")
 
-def verify(package: Path):
+def verify(package: Path, compose: bool = False):
     expected = {}
     for core in (FLCLASH_CORE, QWDTT_CORE):
         with core.open("rb") as source:
@@ -18,6 +18,9 @@ def verify(package: Path):
                      if abi == "arm64-v8a"})
     checked = set()
     with zipfile.ZipFile(package) as archive:
+        names = set(archive.namelist())
+        if compose and "lib/arm64-v8a/liblunaris_backend.so" not in names:
+            raise SystemExit("Compose APK is missing the Rust JNI backend")
         for entry in archive.namelist():
             if "chaquopy" in entry.lower() or "libpython" in entry.lower() or entry.endswith((".py", ".pyc")):
                 raise SystemExit(f"Android package contains an obsolete Python runtime: {entry}")
@@ -46,4 +49,6 @@ def verify(package: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path)
-    verify(parser.parse_args().package)
+    parser.add_argument("--compose", action="store_true")
+    args = parser.parse_args()
+    verify(args.package, args.compose)

@@ -25,6 +25,9 @@ extensions/sever_vpn/src/flutter/sever_vpn/android/src/main/jniLibs/
 app/node_modules/
 app/src-tauri/target/
 app/backend/target/
+app/compose/.gradle/
+app/compose/.kotlin/
+app/compose/local.properties
 app/src-tauri/gen/
 app/src-tauri/.tauri/
 app/src-tauri/icons/

@@ -26,8 +26,9 @@ pub enum Platform {
     AndroidArm64,
 }
 impl Platform {
-    fn asset_name(self, version: &str) -> String {
+    fn asset_name(self, version: &str, new_packaging: bool) -> String {
         match self {
+            Self::WindowsX64 if new_packaging => format!("LunarisClient-{version}-windows-x64.msi"),
             Self::WindowsX64 => format!("LunarisClient-{version}-windows-x64.zip"),
             Self::AndroidArm64 => format!("LunarisClient-{version}-arm64.apk"),
         }
@@ -105,7 +106,7 @@ fn select_release(data: &[u8], current: &str, platform: Platform) -> Result<Opti
     if latest <= installed {
         return Ok(None);
     }
-    let expected = platform.asset_name(latest_text);
+    let expected = platform.asset_name(latest_text, latest[0] >= 1);
     let Some(asset) = release
         .assets
         .into_iter()
@@ -188,7 +189,7 @@ mod tests {
         let assets: Vec<_> = [Platform::WindowsX64, Platform::AndroidArm64]
             .into_iter()
             .map(|platform| {
-                let name = platform.asset_name(text);
+                let name = platform.asset_name(text, version(text).is_some_and(|(v, _)| v[0] >= 1));
                 json!({"name":name,"size":4096,"state":"uploaded",
                     "browser_download_url":format!("{DOWNLOAD_PREFIX}{tag}/{name}")})
             })
@@ -259,6 +260,20 @@ mod tests {
             .is_none());
         data["assets"] = json!([]);
         assert!(select(&data, "0.6.5", Platform::WindowsX64)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn windows_1_0_updates_use_the_installer() {
+        let mut data = release("v1.0.0");
+        let name = "LunarisClient-1.0.0-windows-x64.msi";
+        let update = select(&data, "0.9.0", Platform::WindowsX64)
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.asset_name, name);
+        data["assets"][0]["name"] = json!("LunarisClient-1.0.0-windows-x64.zip");
+        assert!(select(&data, "0.9.0", Platform::WindowsX64)
             .unwrap()
             .is_none());
     }

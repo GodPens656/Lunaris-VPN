@@ -1,0 +1,70 @@
+import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+
+plugins {
+    kotlin("multiplatform")
+    id("com.android.library")
+    id("org.jetbrains.compose")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+kotlin {
+    jvmToolchain(17)
+    androidTarget()
+    jvm("desktop")
+
+    sourceSets {
+        commonMain.dependencies {
+            implementation(compose.runtime)
+            implementation(compose.foundation)
+            implementation(compose.material3)
+            implementation(compose.ui)
+            implementation(compose.components.resources)
+            implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+        }
+        val jvmMain by creating { dependsOn(commonMain.get()) }
+        androidMain.get().dependsOn(jvmMain)
+        val desktopMain by getting {
+            dependsOn(jvmMain)
+            dependencies {
+                implementation(compose.desktop.currentOs)
+                implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
+            }
+        }
+    }
+}
+
+android {
+    namespace = "dev.sever.client.ui"
+    compileSdk = 36
+    defaultConfig { minSdk = 26 }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+compose.resources { packageOfResClass = "dev.sever.client.resources" }
+
+compose.desktop {
+    application {
+        from(kotlin.targets["desktop"])
+        mainClass = "dev.sever.client.DesktopKt"
+        nativeDistributions {
+            targetFormats(TargetFormat.Msi)
+            packageName = "LunarisClient"
+            packageVersion = providers.gradleProperty("lunaris.version").get()
+            description = "Lunaris client"
+            modules("jdk.unsupported", "java.logging", "java.management", "java.naming")
+            appResourcesRootDir.set(layout.buildDirectory.dir("installer-resources"))
+            windows {
+                iconFile.set(layout.buildDirectory.file("installer-resources/common/lunaris.ico"))
+                upgradeUuid = "5E870B14-0C5D-4EA7-AEF2-F4585DDDCBED"
+                perUserInstall = true
+                dirChooser = true
+                menu = true
+                shortcut = true
+            }
+        }
+    }
+}

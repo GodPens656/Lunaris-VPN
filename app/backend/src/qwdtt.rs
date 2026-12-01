@@ -1,4 +1,7 @@
-use crate::{models::Profile, Result};
+use crate::{
+    models::{Profile, State, SubscriptionKind},
+    Result,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -15,6 +18,98 @@ struct Options {
     raw_port: u16,
     turn_transport: String,
     device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    obfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vk_anon_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captcha_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    go_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_turn_ips: Option<String>,
+}
+
+pub(crate) fn is_share(link: &str) -> bool {
+    link.get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("qwdtt:"))
+}
+
+fn dial_address(value: &str) -> bool {
+    value
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+        || value
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.port() != 0)
+}
+
+fn carrier_dns(value: &str) -> Result<String> {
+    let invalid = "В ссылке qWDTT указан неверный DNS.";
+    let value = value.trim();
+    if value.chars().any(char::is_control) {
+        return Err(invalid.into());
+    }
+    if let Some(addresses) = value.strip_prefix("custom:") {
+        let normalized: Vec<_> = addresses
+            .split(',')
+            .map(str::trim)
+            .map(|address| {
+                address
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| std::net::SocketAddr::new(ip, 53).to_string())
+                    .or_else(|_| {
+                        address
+                            .parse::<std::net::SocketAddr>()
+                            .ok()
+                            .filter(|socket| socket.port() != 0)
+                            .map(|socket| socket.to_string())
+                            .ok_or(invalid)
+                    })
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        if normalized.len() > 32 {
+            return Err(invalid.into());
+        }
+        return Ok(format!("custom:{}", normalized.join(",")));
+    }
+    let valid = match value.split_once(':') {
+        Some(("doh", address)) => Url::parse(address).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        }),
+        _ => matches!(
+            value,
+            "operator"
+                | "yandex"
+                | "cloudflare"
+                | "google"
+                | "doh-yandex"
+                | "doh-cloudflare"
+                | "doh-google"
+        ),
+    };
+    if valid {
+        Ok(value.into())
+    } else {
+        Err(invalid.into())
+    }
+}
+
+fn choice(value: Option<&str>, supported: &[&str], label: &str) -> Result<Option<String>> {
+    value
+        .map(|value| {
+            if supported.contains(&value) {
+                Ok(value.to_owned())
+            } else {
+                Err(format!("Неизвестное значение {label} в ссылке qWDTT."))
+            }
+        })
+        .transpose()
 }
 
 fn port(value: &str) -> Result<u16> {
@@ -56,6 +151,16 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
     if link.len() > 25000 || link.chars().any(char::is_control) {
         return Err(invalid.into());
     }
+    let normalized;
+    let link = if link
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qwdtt:config"))
+    {
+        normalized = format!("qwdtt://config{}", &link[12..]);
+        normalized.as_str()
+    } else {
+        link
+    };
     let url = Url::parse(link).map_err(|_| invalid)?;
     if url.scheme() != "qwdtt"
         || !url
@@ -137,20 +242,55 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
         "raw" | "rawtun" => "raw",
         _ => return Err("Неизвестный режим qWDTT.".into()),
     };
-    let transport = get("turn_transport").unwrap_or_else(|| match get("turn_tcp") {
-        Some("false" | "0") => "udp",
-        _ => "tcp",
-    });
-    if !matches!(transport, "tcp" | "udp") {
-        return Err("Для qWDTT выберите транспорт TURN TCP или UDP.".into());
-    }
+    let transport = match get("turn_transport") {
+        Some("udp") => "udp",
+        Some("tcp" | "tls") => "tcp",
+        None if matches!(get("turn_tcp"), Some("false" | "0")) => "udp",
+        None => "tcp",
+        _ => return Err("Для qWDTT выберите транспорт TURN TCP или UDP.".into()),
+    };
     let raw_port = get("raw_port")
         .or_else(|| get("raw"))
         .map(port)
         .transpose()?
         .unwrap_or(56003);
-    let name = get("name").unwrap_or_default().trim();
+    // A shared profile can already be bound to the device ID that deployed its server.
+    let device_id = match get("device_id").filter(|id| !id.is_empty()) {
+        Some(id) if id.len() <= 256 && !id.contains('|') && !id.chars().any(char::is_control) => {
+            id.into()
+        }
+        Some(_) => return Err("Некорректный идентификатор устройства qWDTT.".into()),
+        None => device_id,
+    };
+    let fragment = url.fragment().map(|fragment| {
+        let encoded = format!("name={}", fragment.replace('&', "%26").replace('+', "%2B"));
+        url::form_urlencoded::parse(encoded.as_bytes())
+            .next()
+            .unwrap()
+            .1
+            .into_owned()
+    });
+    let name = get("name")
+        .or(fragment.as_deref())
+        .unwrap_or_default()
+        .trim();
     let name = if name.is_empty() { "qWDTT" } else { name };
+    let custom_turn_ips =
+        if let Some(value) = get("custom_turn_ips").filter(|value| !value.trim().is_empty()) {
+            let addresses: Vec<_> = value
+                .split([',', ';', ' ', '\t', '\r', '\n'])
+                .filter(|address| !address.is_empty())
+                .collect();
+            if addresses.is_empty()
+                || addresses.len() > 32
+                || !addresses.iter().copied().all(dial_address)
+            {
+                return Err("В ссылке qWDTT указан неверный адрес TURN.".into());
+            }
+            Some(addresses.join(","))
+        } else {
+            None
+        };
     let options = Options {
         password: password.into(),
         hashes,
@@ -159,6 +299,14 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
         raw_port,
         turn_transport: transport.into(),
         device_id,
+        obfs: choice(get("obfs"), &["audio", "video"], "obfs")?,
+        vk_anon_path: choice(get("vk_anon_path"), &["vkcalls", "legacy"], "vk_anon_path")?,
+        captcha_mode: choice(get("captcha_mode"), &["auto", "wv", "rjs"], "captcha_mode")?,
+        go_dns: get("go_dns")
+            .filter(|value| !value.is_empty())
+            .map(carrier_dns)
+            .transpose()?,
+        custom_turn_ips,
     };
     Ok(Profile {
         name: name.chars().filter(|c| !c.is_control()).take(120).collect(),
@@ -187,9 +335,58 @@ pub(crate) fn bridge(profile: &Profile, bootstrap_dns: &str, password: &str) -> 
     } else {
         format!("{host}:{port}")
     };
-    Ok(
-        json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":options.mode,
+    let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":options.mode,
         "workers":options.workers,"turn_transport":options.turn_transport,"device_id":options.device_id,
-        "go_dns":format!("custom:{bootstrap_dns}"),"socks_user":"sever","socks_pass":password}),
-    )
+        "go_dns":options.go_dns.as_deref().unwrap_or("yandex"),"network_dns":[bootstrap_dns],
+        "socks_user":"sever","socks_pass":password});
+    for (key, value) in [
+        ("obfs", options.obfs),
+        ("vk_anon_path", options.vk_anon_path),
+        ("captcha_mode", options.captcha_mode),
+        ("custom_turn_ips", options.custom_turn_ips),
+    ] {
+        if let Some(value) = value {
+            config[key] = json!(value);
+        }
+    }
+    Ok(config)
+}
+
+pub(crate) fn restore_share_options(state: &mut State) {
+    let mut renamed = HashMap::new();
+    for saved in &mut state.profiles {
+        if saved.protocol() != "qwdtt" {
+            continue;
+        }
+        let Some(source) = state.subscriptions.iter().find(|subscription| {
+            subscription.kind == SubscriptionKind::Qwdtt
+                && saved.source_id.as_ref() == Some(&subscription.id)
+        }) else {
+            continue;
+        };
+        let Some(device) = saved.options["device_id"]
+            .as_str()
+            .or(state.qwdtt_device_id.as_deref())
+        else {
+            continue;
+        };
+        if let Ok(imported) = profile(&source.url, source.id.clone(), device.to_owned()) {
+            if imported.options != saved.options || imported.outbound != saved.outbound {
+                let previous = saved.key();
+                saved.options = imported.options;
+                saved.outbound = imported.outbound;
+                renamed.insert(previous, saved.key());
+            }
+        }
+    }
+    for key in state
+        .selected
+        .iter_mut()
+        .chain(state.auto_server_result.iter_mut())
+        .chain(state.settings.server_exclusions.iter_mut())
+    {
+        if let Some(updated) = renamed.get(key) {
+            key.clone_from(updated);
+        }
+    }
 }

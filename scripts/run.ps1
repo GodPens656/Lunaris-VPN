@@ -1,13 +1,8 @@
+param([string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'LunarisClient'))
+
 $ErrorActionPreference = 'Stop'
-$lunarisRoot = Split-Path -Parent $PSScriptRoot
-Set-Location -LiteralPath $lunarisRoot
-$lunarisExecutable = Join-Path $lunarisRoot 'dist/windows-0.9.0/LunarisClient.exe'
-if (Test-Path -LiteralPath $lunarisExecutable) {
-    & $lunarisExecutable
-} else {
-    Push-Location app
-    try {
-        & npm.cmd run dev
-        if ($LASTEXITCODE -ne 0) { throw 'Lunaris client failed to start' }
-    } finally { Pop-Location }
+$executable = Join-Path $InstallDir 'LunarisClient.exe'
+if (-not (Test-Path -LiteralPath $executable)) {
+    throw 'Install Lunaris client with the MSI in dist or pass its installation directory.'
 }
+& $executable

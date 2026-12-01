@@ -1,14 +1,18 @@
 [package]
 name = "lunaris-backend"
-version = "0.9.0"
+version = "1.0.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
+
+[features]
+compose = ["dep:jni"]
 
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
 blake2 = "0.10"
 fs2 = "0.4"
+jni = { version = "0.21", optional = true }
 futures-util = "0.3"
 rand = "0.8"
 regex = "1"

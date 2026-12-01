@@ -8,7 +8,7 @@ use crate::{
     subscriptions, updates, Result,
 };
 use async_trait::async_trait;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, stream::BoxStream, StreamExt};
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::{
@@ -42,6 +42,20 @@ pub trait Host: Send + Sync {
     async fn probe(&self, _profile: &Profile, _settings: &Settings) -> Latency {
         Latency::error("Проверка через прокси недоступна")
     }
+    fn probe_many<'a>(
+        &'a self,
+        profiles: Vec<(String, Profile)>,
+        settings: &'a Settings,
+    ) -> BoxStream<'a, (String, Latency)> {
+        let concurrency = profiles.len().max(1);
+        stream::iter(profiles)
+            .map(move |(key, profile)| async move { (key, self.probe(&profile, settings).await) })
+            .buffer_unordered(concurrency)
+            .boxed()
+    }
+    async fn probe_active(&self, settings: &Settings) -> Latency {
+        latency::proxy(settings).await
+    }
     async fn check_http_sites(&self, _site: Option<&str>) -> Result<Value> {
         Err("Проверка сайтов недоступна.".into())
     }
@@ -53,11 +67,17 @@ pub fn secret() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 fn server_candidates(state: &State) -> impl Iterator<Item = (String, &Profile)> {
-    let excluded = state.settings.server_exclusions.iter().collect::<HashSet<_>>();
+    let excluded = state
+        .settings
+        .server_exclusions
+        .iter()
+        .collect::<HashSet<_>>();
+    let source = state.server_source();
     state
         .profiles
         .iter()
-        .filter(|p| p.protocol() != "qwdtt")
+        .filter(move |p| source == "all" || p.source_id.as_deref().unwrap_or("manual") == source)
+        .filter(|p| state.settings.latency_method == "proxy" || p.protocol() != "qwdtt")
         .filter_map(move |p| {
             let key = p.key();
             (!excluded.contains(&key)).then_some((key, p))
@@ -65,17 +85,35 @@ fn server_candidates(state: &State) -> impl Iterator<Item = (String, &Profile)> 
 }
 
 async fn ranked_servers(
+    host: &dyn Host,
     candidates: Vec<(String, Profile)>,
     settings: &Settings,
 ) -> Result<Vec<String>> {
-    let mut measured = stream::iter(candidates.into_iter().enumerate())
-        .map(|(index, (key, profile))| async move {
-            let result = latency::measure(&profile, settings, "tcp", false).await;
-            (result.milliseconds, index, key)
+    let method = settings.latency_method.as_str();
+    let order: BTreeMap<_, _> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _))| (key.clone(), index))
+        .collect();
+    let measurements = if method == "proxy" {
+        host.probe_many(candidates, settings)
+    } else {
+        stream::iter(candidates)
+            .map(|(key, profile)| async move {
+                (
+                    key,
+                    latency::measure(&profile, settings, method, false).await,
+                )
+            })
+            .buffer_unordered(24)
+            .take_until(tokio::time::sleep(Duration::from_secs(15)))
+            .boxed()
+    };
+    let mut measured = measurements
+        .filter_map(|(key, result)| {
+            let index = order[&key];
+            async move { result.milliseconds.map(|ms| (ms, index, key)) }
         })
-        .buffer_unordered(24)
-        .take_until(tokio::time::sleep(Duration::from_secs(15)))
-        .filter_map(|(ms, index, key)| async move { ms.map(|ms| (ms, index, key)) })
         .collect::<Vec<_>>()
         .await;
     if measured.is_empty() {
@@ -121,11 +159,14 @@ impl Engine {
         } else {
             CoreState::default()
         };
+        let active = (core.status == "connected")
+            .then(|| repo.state.selected.clone())
+            .flatten();
         let e = Arc::new(Self {
             inner: Mutex::new(Inner {
                 repo,
                 core,
-                active: None,
+                active,
                 active_dns: None,
                 auto_selecting: false,
                 auto_selection_failed: false,
@@ -231,7 +272,7 @@ impl Engine {
         let state = &i.repo.state;
         json!({"version":crate::VERSION,"platform":if self.host.android(){"android"}else{"windows"},"cores":{"sing-box":crate::SING_BOX,"mihomo":crate::MIHOMO},"status":i.core.status,"error":i.core.error,"stats":i.core.stats,"selected":state.selected,"active":i.active,"settings":state.settings,
             "dns_presets":dns::PRESETS,"active_dns":i.active_dns,"auto_selecting":i.auto_selecting,
-            "auto_server_result":state.auto_server_result,"auto_server_error":i.auto_server_error,
+            "auto_server_result":state.auto_server_result,"auto_server_error":i.auto_server_error,"server_source":state.server_source(),
             "profiles":state.profiles.iter().map(|p|json!({"key":p.key(),"name":p.name,"protocol":p.protocol(),"source_id":p.source_id})).collect::<Vec<_>>(),
             "subscriptions":state.subscriptions.iter().map(|s|json!({"id":s.id,"name":s.name,"kind":s.kind,"description":s.description,"error":s.error,"last_success":s.last_success,"userinfo":s.userinfo,"count":state.profiles.iter().filter(|p|p.source_id.as_ref()==Some(&s.id)).count(),"rejected":s.rejected.len(),"duplicates":s.duplicates})).collect::<Vec<_>>(),
             "logs":self.log.lock().unwrap_or_else(|e|e.into_inner()).lines,"latency":i.results,"measuring":measuring,"measure_total":i.measure_total})
@@ -269,6 +310,8 @@ impl Engine {
                 if i.core.status == "disconnected" {
                     i.active = None;
                     i.active_dns = None;
+                } else if i.core.status == "connected" && i.active.is_none() {
+                    i.active = i.repo.state.selected.clone();
                 }
             }
             Err(error) => {
@@ -335,15 +378,18 @@ impl Engine {
                 .find(|p| Some(p.key()) == state.selected)
                 .cloned();
             let settings = state.settings.clone();
-            let candidates = (settings.auto_server
-                && !(manual.as_ref().is_some_and(|p| p.protocol() == "qwdtt")
-                    && state.profiles.iter().all(|p| p.protocol() == "qwdtt")))
-            .then(|| server_candidates(state).map(|(key, p)| (key, p.clone())).collect::<Vec<_>>());
+            let candidates = settings.auto_server.then(|| {
+                server_candidates(state)
+                    .map(|(key, p)| (key, p.clone()))
+                    .collect::<Vec<_>>()
+            });
             if state.profiles.is_empty() || (candidates.is_none() && manual.is_none()) {
                 return Err("Добавьте подписку или импортируйте сервер.".into());
             }
             if candidates.as_ref().is_some_and(Vec::is_empty) {
-                return Err("Все VPN-серверы исключены из автоподбора.".into());
+                return Err(
+                    "В выбранном источнике нет серверов для этого метода автоподбора.".into(),
+                );
             }
             i.auto_selecting = candidates.is_some() || settings.auto_dns;
             i.active = if !i.auto_selecting {
@@ -380,16 +426,31 @@ impl Engine {
         }));
         Ok(())
     }
-    async fn select_auto_server(self: &Arc<Self>, running: bool) -> Result<()> {
+    async fn select_auto_server(
+        self: &Arc<Self>,
+        running: bool,
+        source: Option<&str>,
+    ) -> Result<()> {
         let (candidates, settings) = {
             let mut i = self.inner.lock().await;
             let mut state = i.repo.state.clone();
-            let candidates = server_candidates(&state).map(|(key, p)| (key, p.clone())).collect::<Vec<_>>();
-            if candidates.is_empty() {
-                return Err("Нет серверов, доступных для автоподбора.".into());
+            if let Some(source) = source {
+                if !state.valid_server_source(source) {
+                    return Err("Источник серверов уже удалён.".into());
+                }
+                state.server_source = Some(source.into());
             }
-            if !state.settings.auto_server {
+            let candidates = server_candidates(&state)
+                .map(|(key, p)| (key, p.clone()))
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                return Err(
+                    "В выбранном источнике нет серверов для этого метода автоподбора.".into(),
+                );
+            }
+            if !state.settings.auto_server || state.server_source != i.repo.state.server_source {
                 state.settings.auto_server = true;
+                state.auto_server_result = None;
                 i.repo.commit(state).await?;
             }
             (candidates, i.repo.state.settings.clone())
@@ -408,12 +469,14 @@ impl Engine {
         }
         let e = self.clone();
         *self.connector.lock().await = Some(tokio::spawn(async move {
-            let ranked = ranked_servers(candidates, &settings).await;
+            let ranked = ranked_servers(e.host.as_ref(), candidates, &settings).await;
             let _gate = e.gate.lock().await;
             let mut i = e.inner.lock().await;
             if i.repo.state.settings.auto_server {
                 let result = match ranked {
-                    Ok(ranked) => Self::save_auto_server(&mut i.repo, &ranked).await.map(|_| ()),
+                    Ok(ranked) => Self::save_auto_server(&mut i.repo, &ranked)
+                        .await
+                        .map(|_| ()),
                     Err(error) => Err(error),
                 };
                 i.auto_server_error = result.err();
@@ -458,7 +521,9 @@ impl Engine {
         };
         let servers = async {
             match candidates {
-                Some(candidates) => ranked_servers(candidates, &settings).await.map(Some),
+                Some(candidates) => ranked_servers(self.host.as_ref(), candidates, &settings)
+                    .await
+                    .map(Some),
                 None => Ok(None),
             }
         };
@@ -475,7 +540,8 @@ impl Engine {
             Self::save_auto_server(&mut i.repo, ranked).await?
         } else {
             let key = manual.as_ref().map(Profile::key);
-            i.repo.state
+            i.repo
+                .state
                 .profiles
                 .iter()
                 .find(|p| Some(p.key()) == key)
@@ -688,7 +754,10 @@ impl Engine {
                         }
                     }
                     "disconnect" => self.disconnect().await?,
-                    "select_auto_server" => self.select_auto_server(running).await?,
+                    "select_auto_server" => {
+                        self.select_auto_server(running, args["source"].as_str())
+                            .await?
+                    }
                     "select" => {
                         let key = string("key");
                         let mut i = self.inner.lock().await;
@@ -758,6 +827,29 @@ impl Engine {
                     }
                 }
             }
+            "set_server_source" => {
+                let source = string("source");
+                let mut i = self.inner.lock().await;
+                if !i.repo.state.valid_server_source(&source) {
+                    return Err("Источник серверов уже удалён.".into());
+                }
+                if i.auto_selecting && i.core.status == "connecting" {
+                    return Err("Дождитесь завершения автоподбора для подключения.".into());
+                }
+                if i.repo.state.server_source.as_deref() != Some(&source) {
+                    let mut state = i.repo.state.clone();
+                    state.server_source = Some(source);
+                    state.auto_server_result = None;
+                    let cancel = i.auto_selecting && i.core.status != "connecting";
+                    i.repo.commit(state).await?;
+                    i.auto_server_error = None;
+                    drop(i);
+                    if cancel {
+                        self.cancel_connector().await;
+                    }
+                    self.cancel_measurement().await;
+                }
+            }
             "import" => {
                 let report = parser::import(&string("text"))?;
                 let mut i = self.inner.lock().await;
@@ -804,12 +896,21 @@ impl Engine {
                     serde_json::from_value(settings).map_err(|_| "Некорректный тип настройки.")?;
                 state.settings.bypass_domains = state.settings.normalized_bypass_domains()?;
                 state.settings.validate()?;
-                let auto_disabled = i.repo.state.settings.auto_server && !state.settings.auto_server;
-                let cancel_autopick = auto_disabled
+                let auto_disabled =
+                    i.repo.state.settings.auto_server && !state.settings.auto_server;
+                let method_changed =
+                    i.repo.state.settings.latency_method != state.settings.latency_method;
+                if method_changed && i.auto_selecting && i.core.status == "connecting" {
+                    return Err("Дождитесь завершения автоподбора для подключения.".into());
+                }
+                let cancel_autopick = (auto_disabled || method_changed)
                     && i.auto_selecting
                     && !matches!(i.core.status.as_str(), "connecting" | "disconnecting");
+                if method_changed {
+                    state.auto_server_result = None;
+                }
                 i.repo.commit(state).await?;
-                if auto_disabled {
+                if auto_disabled || method_changed {
                     i.auto_server_error = None;
                 }
                 drop(i);
@@ -827,11 +928,9 @@ impl Engine {
                     .take(100)
                     .collect::<String>();
                 let id = uuid::Uuid::new_v4().to_string();
-                let is_qwdtt = url
-                    .get(..8)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("qwdtt://"));
+                let is_qwdtt = qwdtt::is_share(&url);
                 match args.get("kind").and_then(Value::as_str) {
-                    Some("qwdtt") | None if is_qwdtt => {
+                    Some("qwdtt" | "http") | None if is_qwdtt => {
                         let mut i = self.inner.lock().await;
                         let mut state = i.repo.state.clone();
                         let device = state
@@ -897,7 +996,7 @@ impl Engine {
             "measure" => {
                 self.cancel_measurement().await;
                 let selected_only = args["selected"].as_bool().unwrap_or(false);
-                let (profiles, settings, connected, active_qwdtt) = {
+                let (profiles, settings, active) = {
                     let i = self.inner.lock().await;
                     if matches!(i.core.status.as_str(), "connecting" | "disconnecting") {
                         return Err("Дождитесь завершения переключения VPN.".into());
@@ -910,31 +1009,15 @@ impl Engine {
                         let keys = keys.as_array().ok_or("Некорректный список серверов.")?;
                         profiles.retain(|p| keys.contains(&json!(p.key())));
                     }
-                    let active_qwdtt = i
-                        .active
-                        .as_ref()
-                        .filter(|key| {
-                            i.repo
-                                .state
-                                .profiles
-                                .iter()
-                                .any(|p| p.protocol() == "qwdtt" && p.key() == **key)
-                        })
-                        .cloned();
                     (
                         profiles,
                         i.repo.state.settings.clone(),
-                        i.core.status == "connected",
-                        active_qwdtt,
+                        i.active.clone().filter(|_| i.core.status == "connected"),
                     )
                 };
                 let method = args["method"]
                     .as_str()
-                    .unwrap_or(if selected_only {
-                        &settings.latency_method
-                    } else {
-                        "tcp"
-                    })
+                    .unwrap_or(&settings.latency_method)
                     .to_string();
                 if !["tcp", "icmp", "proxy"].contains(&method.as_str()) {
                     return Err("Неизвестный метод измерения.".into());
@@ -945,46 +1028,32 @@ impl Engine {
                     i.measure_total = profiles.len();
                 }
                 let e = self.clone();
-                let concurrency = if method == "proxy"
-                    && !selected_only
-                    && (e.host.android() || profiles.iter().any(|p| p.protocol() == "qwdtt"))
-                {
-                    1
-                } else {
-                    8
-                };
                 *self.measurement.lock().await = Some(tokio::spawn(async move {
-                    stream::iter(profiles)
-                        .map(|p| {
-                            let e = e.clone();
-                            let settings = settings.clone();
-                            let method = method.clone();
-                            let active_qwdtt = active_qwdtt.clone();
-                            async move {
-                                let key = p.key();
-                                let use_active = connected
-                                    && p.protocol() == "qwdtt"
-                                    && active_qwdtt.as_ref() == Some(&key);
-                                let result = if method == "proxy" && !selected_only && !use_active {
-                                    if connected
-                                        && active_qwdtt.is_some()
-                                        && p.protocol() == "qwdtt"
-                                    {
-                                        Latency::error(
-                                            "Отключите qWDTT для проверки другого профиля qWDTT",
-                                        )
-                                    } else {
-                                        e.host.probe(&p, &settings).await
-                                    }
-                                } else {
-                                    latency::measure(&p, &settings, &method, connected).await
-                                };
-                                e.inner.lock().await.results.insert(key, result);
-                            }
-                        })
-                        .buffer_unordered(concurrency)
-                        .collect::<Vec<_>>()
-                        .await;
+                    let profiles = profiles.into_iter().map(|p| (p.key(), p));
+                    let mut measurements = if method == "proxy" {
+                        let (mut connected, candidates): (Vec<_>, Vec<_>) =
+                            profiles.partition(|(key, _)| active.as_ref() == Some(key));
+                        let active = stream::iter(connected.pop())
+                            .then(|(key, _)| async { (key, e.host.probe_active(&settings).await) });
+                        stream::select(active, e.host.probe_many(candidates, &settings)).boxed()
+                    } else {
+                        stream::iter(profiles)
+                            .map(|(key, profile)| {
+                                let settings = &settings;
+                                let method = &method;
+                                async move {
+                                    (
+                                        key,
+                                        latency::measure(&profile, settings, method, false).await,
+                                    )
+                                }
+                            })
+                            .buffer_unordered(8)
+                            .boxed()
+                    };
+                    while let Some((key, result)) = measurements.next().await {
+                        e.inner.lock().await.results.insert(key, result);
+                    }
                 }));
             }
             _ => return Err("Неизвестная команда интерфейса.".into()),
@@ -1012,7 +1081,7 @@ impl Engine {
     }
 }
 
-/// Tauri supplies only the platform operations required by Android.
+/// Operations provided by Android for permissions, storage and native VPN services.
 pub type NativeCall = dyn Fn(&str, Value) -> Result<Value> + Send + Sync;
 pub struct AndroidHost {
     pub call: Arc<NativeCall>,
@@ -1057,6 +1126,49 @@ impl Host for AndroidHost {
         self.invoke("open_update_url", json!({"url":url})).await?;
         Ok(())
     }
+    async fn probe_active(&self, settings: &Settings) -> Latency {
+        match self.site_check_route().await {
+            Ok(Some(route @ (port, _))) => {
+                let result = latency::proxy_get(
+                    &settings.probe_url,
+                    &format!("http://127.0.0.1:{port}"),
+                    None,
+                )
+                .await;
+                if self.site_check_route().await.ok() != Some(Some(route)) {
+                    return Latency::error("Подключение изменилось во время проверки");
+                }
+                result
+            }
+            Ok(None) => Latency::error("VPN уже отключён"),
+            Err(error) => Latency::error(&error),
+        }
+    }
+    fn probe_many<'a>(
+        &'a self,
+        profiles: Vec<(String, Profile)>,
+        settings: &'a Settings,
+    ) -> BoxStream<'a, (String, Latency)> {
+        if profiles.len() < 2 {
+            return stream::iter(profiles)
+                .then(move |(key, profile)| async move { (key, self.probe(&profile, settings).await) })
+                .boxed();
+        }
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let results = stream::unfold(receive, |mut receive| async {
+            receive.recv().await.map(|result| (result, receive))
+        });
+        let host = Self {
+            call: self.call.clone(),
+        };
+        let settings = settings.clone();
+        let batch = stream::once(async move {
+            host.run_probe_batch(profiles, settings, send).await;
+            None
+        })
+        .filter_map(std::future::ready);
+        stream::select(results, batch).boxed()
+    }
     async fn probe(&self, profile: &Profile, settings: &Settings) -> Latency {
         let listener = || std::net::TcpListener::bind("127.0.0.1:0");
         let ports = (|| {
@@ -1093,20 +1205,16 @@ impl Host for AndroidHost {
             let result = async {
                 start.await?;
                 Ok::<_, String>(
-                    latency::proxy_get(
-                        &settings.probe_url,
-                        &format!("socks5h://127.0.0.1:{port}"),
-                        Some(&password),
-                    )
-                    .await,
+                    android_proxy_get(&settings.probe_url, port, "lunaris", &password).await,
                 )
             };
             let result = tokio::select! {
                 biased;
                 _ = send.closed() => None,
-                result = tokio::time::timeout(Duration::from_secs(if qwdtt { 132 } else { 30 }), result) => Some(match result {
+                result = tokio::time::timeout(Duration::from_secs(if qwdtt { 145 } else { 40 }), result) => Some(match result {
                     Ok(Ok(result)) => result,
-                    _ => Latency::error("Прокси сервера недоступен"),
+                    Ok(Err(error)) => Latency::error(&error),
+                    Err(_) => Latency::error("Истекло время запуска прокси сервера"),
                 }),
             };
             let _ = host.invoke("proxy_probe_stop", json!({"id": id})).await;
@@ -1120,6 +1228,73 @@ impl Host for AndroidHost {
     }
 }
 impl AndroidHost {
+    async fn run_probe_batch(
+        &self,
+        candidates: Vec<(String, Profile)>,
+        settings: Settings,
+        results: tokio::sync::mpsc::UnboundedSender<(String, Latency)>,
+    ) {
+        let (mihomo, sing_box) =
+            crate::config::android_probe_batch(candidates, &settings, &results);
+        tokio::join!(
+            self.run_probe_group(mihomo, true, &settings.probe_url, &results),
+            self.run_probe_group(sing_box, false, &settings.probe_url, &results),
+        );
+    }
+
+    async fn run_probe_group(
+        &self,
+        group: Option<config::AndroidProbeGroup>,
+        mihomo: bool,
+        url: &str,
+        results: &tokio::sync::mpsc::UnboundedSender<(String, Latency)>,
+    ) {
+        let Some(group) = group else { return };
+        let id = uuid::Uuid::new_v4().to_string();
+        // The lease must stop the service even if the caller drops the result stream.
+        let mut lease = AndroidProbeLease {
+            call: self.call.clone(),
+            id: Some(id.clone()),
+        };
+        let started = self
+            .invoke(
+                "proxy_probe_start",
+                json!({
+                    "id": id, "config": group.config.to_string(), "probe_url": url,
+                    "mihomo": mihomo,
+                }),
+            )
+            .await;
+        match started {
+            Ok(_) => {
+                let password = group.password.as_str();
+                stream::iter(group.probes)
+                    .for_each_concurrent(None, |probe| async move {
+                        let result = if let Some((port, qwdtt)) = probe.sidecar {
+                            if wait_for_probe_port(port, if qwdtt { 120 } else { 12 }).await {
+                                android_proxy_get(url, probe.port, &probe.username, password).await
+                            } else if qwdtt {
+                                Latency::error("Ядро qWDTT не подтвердило подключение")
+                            } else {
+                                Latency::error("Мост Xray не запустился")
+                            }
+                        } else {
+                            android_proxy_get(url, probe.port, &probe.username, password).await
+                        };
+                        let _ = results.send((probe.key, result));
+                    })
+                    .await;
+            }
+            Err(error) => {
+                for probe in group.probes {
+                    let _ = results.send((probe.key, Latency::error(&error)));
+                }
+            }
+        }
+        let _ = self.invoke("proxy_probe_stop", json!({"id": id})).await;
+        lease.id = None;
+    }
+
     async fn site_check_route(&self) -> Result<Option<(u16, u64)>> {
         let snapshot = self.invoke("snapshot", json!({})).await?;
         let port = snapshot["site_proxy_port"]
@@ -1152,4 +1327,50 @@ impl AndroidHost {
             .await?;
         parser::unbase64(value.as_str().ok_or("Android Keystore недоступен.")?)
     }
+}
+
+struct AndroidProbeLease {
+    call: Arc<NativeCall>,
+    id: Option<String>,
+}
+
+impl Drop for AndroidProbeLease {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let call = self.call.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = call("proxy_probe_stop", json!({"id": id}));
+            });
+        }
+    }
+}
+
+async fn wait_for_probe_port(port: u16, seconds: u64) -> bool {
+    let local = (std::net::Ipv4Addr::LOCALHOST, port);
+    tokio::time::timeout(Duration::from_secs(seconds), async {
+        loop {
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::net::TcpStream::connect(local),
+            );
+            if matches!(attempt.await, Ok(Ok(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn android_proxy_get(url: &str, port: u16, username: &str, password: &str) -> Latency {
+    if !wait_for_probe_port(port, 4).await {
+        return Latency::error("Локальный порт проверки Android недоступен.");
+    }
+    latency::proxy_get(
+        url,
+        &format!("socks5h://127.0.0.1:{port}"),
+        Some((username, password)),
+    )
+    .await
 }

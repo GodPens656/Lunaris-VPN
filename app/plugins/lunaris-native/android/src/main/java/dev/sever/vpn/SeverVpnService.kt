@@ -298,48 +298,100 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
 
     private fun startProxyProbe(message: Message) {
         val id = message.data.getString("id") ?: return
-        val config = message.data.getString("config") ?: return
         val url = message.data.getString("probe_url") ?: return
-        val port = message.data.getInt("port")
         val reply = message.replyTo ?: return
-        fun report(ready: Boolean) {
-            runCatching { reply.send(Message.obtain(null, ProxyProbeBinding.READY, if (ready) 1 else 0, 0)) }
+        @Suppress("DEPRECATION")
+        val config = message.data.getParcelable<ParcelFileDescriptor>("config") ?: return
+        fun report(error: String? = null) {
+            runCatching {
+                reply.send(Message.obtain(null, ProxyProbeBinding.READY, if (error == null) 1 else 0, 0).apply {
+                    if (error != null) data.putString("error", error)
+                })
+            }
         }
         startup?.cancel()
         proxyProbeId = id
-        startup = scope.launch {
-            // An immediately rebound service must wait for the previous instance's cleanup.
-            proxyCore.withLock {
-                try {
-                    val doc = JSONObject(config)
-                    withTimeout(if (doc.has("sever_qwdtt")) 130_000 else 30_000) {
-                        val mihomo = doc.optJSONObject("sever_mihomo")
-                        check((this@SeverVpnService is MihomoProxyProbeService) == (mihomo != null))
-                        if (mihomo != null) {
-                            mihomoActive = true
-                            MihomoNative.configure(File(filesDir, "probe-mh"), mihomo, url)
-                        } else {
-                            startXrayBridge(doc)
-                            startQwdttBridge(doc)
-                            startSingBox(doc)
-                        }
-                        ensureActive()
-                        Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 500) }
-                        report(true)
-                        awaitCancellation()
-                    }
-                } catch (_: TimeoutCancellationException) {
-                    report(false)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    report(false)
-                } catch (_: LinkageError) {
-                    report(false)
-                } finally {
-                    cleanup()
+        startup = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val document = withContext(Dispatchers.IO) {
+                    ParcelFileDescriptor.AutoCloseInputStream(config).bufferedReader().use { it.readText() }
                 }
+                // A rebound service waits for its previous core and sidecars to stop.
+                proxyCore.withLock {
+                    try {
+                        val doc = JSONObject(document)
+                        supervisorScope {
+                            withTimeout(if (doc.has("sever_qwdtt")) 130_000 else 26_000) {
+                                val underlying = physicalNetwork()
+                                    ?: throw ProbeFailure("Нет активной сети для проверки прокси")
+                                if (!connectivity.bindProcessToNetwork(underlying))
+                                    throw ProbeFailure("Не удалось привязать проверку прокси к активной сети")
+                                val mihomo = doc.optJSONObject("sever_mihomo")
+                                check((this@SeverVpnService is MihomoProxyProbeService) == (mihomo != null))
+                                if (mihomo != null) {
+                                    mihomoActive = true
+                                    MihomoNative.configure(File(filesDir, "probe-mh"), mihomo, url)
+                                    MihomoNative.startProbeListener()
+                                } else {
+                                    val sidecars = doc.remove("sever_probe_sidecars") as? org.json.JSONArray
+                                    if (sidecars != null) {
+                                        repeat(sidecars.length()) { index ->
+                                            val sidecar = sidecars.getJSONObject(index)
+                                            this@supervisorScope.launch { runProbeSidecar(sidecar) }
+                                        }
+                                    }
+                                    startXrayBridge(doc)
+                                    startQwdttBridge(doc)
+                                    startSingBox(doc)
+                                }
+                                ensureActive()
+                                report()
+                            }
+                            awaitCancellation()
+                        }
+                    } finally {
+                        cleanup()
+                        connectivity.bindProcessToNetwork(null)
+                    }
+                }
+            } catch (_: TimeoutCancellationException) {
+                report("Истекло время запуска локального прокси")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: ProbeFailure) {
+                report(failure.safeMessage)
+            } catch (_: Exception) {
+                report("Ядро Android не смогло запустить прокси для этого профиля")
+            } catch (_: LinkageError) {
+                report("Ядро проверки прокси отсутствует в сборке Android")
+            } finally {
+                runCatching { config.close() }
             }
+        }
+    }
+
+    private suspend fun runProbeSidecar(sidecar: JSONObject) {
+        var process: java.lang.Process? = null
+        var logs: Job? = null
+        val start: (String, ProcessBuilder) -> java.lang.Process = { _, builder ->
+            builder.redirectErrorStream(true).start().also {
+                process = it
+                logs = drainSidecar(it)
+            }
+        }
+        try {
+            val port = sidecar.getInt("port")
+            val config = sidecar.getJSONObject("config")
+            if (sidecar.getBoolean("qwdtt")) startQwdtt(config, port, start)
+            else startXray(config.toString(), port, start)
+            awaitCancellation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // This candidate's unresponsive SOCKS port is observed by its checker.
+        } finally {
+            runCatching { process?.destroyForcibly() }
+            logs?.cancel()
         }
     }
 
@@ -351,7 +403,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         startXray(config.toString(), port)
     }
 
-    private suspend fun startXray(config: String, port: Int) {
+    private suspend fun startXray(
+        config: String, port: Int,
+        start: (String, ProcessBuilder) -> java.lang.Process = ::startSidecar,
+    ) {
         // An executable in nativeLibraryDir is permitted by Android 10+ W^X policy.
         // Keep it in a separate process: libbox and Xray each embed a Go runtime.
         val executable = File(applicationInfo.nativeLibraryDir, "libxray.so")
@@ -363,7 +418,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         } finally {
             if (version.isAlive) version.destroyForcibly()
         }
-        val process = startSidecar("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"))
+        val process = start("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"))
         process.outputStream.use { it.write(config.toByteArray(Charsets.UTF_8)) }
         repeat(80) {
             if (!process.isAlive) throw IllegalStateException()
@@ -375,23 +430,43 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
 
     private suspend fun startQwdttBridge(doc: JSONObject) {
         val config = doc.remove("sever_qwdtt") as? JSONObject ?: return
+        val loopback = java.net.InetAddress.getByName("127.0.0.1")
+        val port = ServerSocket(0, 1, loopback).use { it.localPort }
+        doc.getJSONArray("outbounds").getJSONObject(0).put("server_port", port)
+        startQwdtt(config, port)
+    }
+
+    private suspend fun startQwdtt(
+        config: JSONObject, port: Int,
+        start: (String, ProcessBuilder) -> java.lang.Process = ::startSidecar,
+    ) {
         val core = File(applicationInfo.nativeLibraryDir, "libqwdtt.so")
         if (!core.canExecute()) throw ProbeFailure("Ядро qWDTT отсутствует в этой сборке Android.")
         val loopback = java.net.InetAddress.getByName("127.0.0.1")
-        val port = ServerSocket(0, 1, loopback).use { it.localPort }
         val udpPort = DatagramSocket(0, loopback).use { it.localPort }
         config.put("listen", "127.0.0.1:$udpPort")
         config.put("socks", "127.0.0.1:$port")
-        doc.getJSONArray("outbounds").getJSONObject(0).put("server_port", port)
+        config.put("probe_only", proxyOnly)
+        val underlying = physicalNetwork()
+        val dns = underlying?.let(connectivity::getLinkProperties)?.dnsServers.orEmpty()
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+        val fallbackDns = config.optJSONArray("network_dns")?.let { fallback ->
+            (0 until fallback.length()).map(fallback::getString)
+        }.orEmpty()
+        config.put("network_dns", org.json.JSONArray((dns + fallbackDns).distinct().take(32)))
         val directory = File(noBackupFilesDir, if (proxyOnly) "qwdtt-probe" else "qwdtt-vpn").apply { mkdirs() }
-        directory.listFiles { _, name -> name.startsWith("qwdtt-") && name.endsWith(".json") }
-            ?.forEach { it.delete() }
         val file = File.createTempFile("qwdtt-", ".json", directory)
         try {
             file.writeText(config.toString())
             val command = ProcessBuilder(core.absolutePath, "-config", file.absolutePath)
-            command.environment()["XDG_CACHE_HOME"] = directory.absolutePath
-            val process = startSidecar("qWDTT", command)
+            val peer = config.getString("peer").encodeToByteArray()
+            val cacheKey = java.security.MessageDigest.getInstance("SHA-256").digest(peer)
+                .take(12).joinToString("") { "%02x".format(it) }
+            command.environment()["XDG_CACHE_HOME"] = File(directory, cacheKey).absolutePath
+            if (proxyOnly && underlying != null) {
+                command.environment()["LUNARIS_QWDTT_NETWORK"] = java.lang.Long.toUnsignedString(underlying.networkHandle)
+            }
+            val process = start("qWDTT", command)
             val ready = withTimeoutOrNull(120_000) {
                 while (process.isAlive) {
                     val open = runCatching {
@@ -413,14 +488,16 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         val process = builder.redirectErrorStream(true).start()
         sidecar = process
         sidecarLabel = label
-        sidecarLogs = scope.launch {
-            // Drain provider diagnostics without retaining credentials or sending them to Logcat.
-            runCatching { process.inputStream.use { input ->
-                val discard = ByteArray(4096)
-                while (input.read(discard) != -1) { }
-            } }
-        }
+        sidecarLogs = drainSidecar(process)
         return process
+    }
+
+    private fun drainSidecar(process: java.lang.Process): Job = scope.launch {
+        // Drain provider diagnostics without retaining credentials or sending them to Logcat.
+        runCatching { process.inputStream.use { input ->
+            val discard = ByteArray(4096)
+            while (input.read(discard) != -1) { }
+        } }
     }
 
     private fun hasCore() = command != null || mihomoActive
@@ -614,12 +691,15 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         connectivity.requestNetwork(NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), networkCallback)
         // Seed a physical network before the asynchronous callback arrives.
+        network = physicalNetwork()
+    }
+    private fun physicalNetwork(): Network? {
         fun physical(candidate: Network): Boolean {
             val caps = connectivity.getNetworkCapabilities(candidate) ?: return false
             return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }
-        network = connectivity.activeNetwork?.takeIf(::physical) ?: connectivity.allNetworks
+        return connectivity.activeNetwork?.takeIf(::physical) ?: connectivity.allNetworks
             .filter(::physical).maxByOrNull {
                 if (connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) 1 else 0
             }

@@ -38,6 +38,12 @@ internal object MihomoNative {
         }
     }
 
+    fun startProbeListener() {
+        // Android applies config without opening listeners. The VPN path
+        // starts them in StartTun, which an isolated probe never calls.
+        request("listener.start")
+    }
+
     fun attach(service: VpnService, descriptor: ParcelFileDescriptor, addresses: List<String>, dns: String) {
         val fd = ParcelFileDescriptor.dup(descriptor.fileDescriptor).detachFd()
         check(startTun(service, fd, addresses.joinToString(","), dns))
@@ -55,13 +61,16 @@ internal object MihomoNative {
     }
 
     fun stop(proxyOnly: Boolean = false) {
-        if (!proxyOnly) stopTun()
         try {
-            request("connection.closeAll")
+            if (proxyOnly) request("listener.stop") else stopTun()
         } finally {
-            val changes = JSONObject().put("external-controller", "").put("secret", "")
-            if (proxyOnly) changes.put("mixed-port", 0)
-            request("config.update", changes)
+            try {
+                request("connection.closeAll")
+            } finally {
+                val changes = JSONObject().put("external-controller", "").put("secret", "")
+                if (proxyOnly) changes.put("mixed-port", 0)
+                request("config.update", changes)
+            }
         }
     }
 }

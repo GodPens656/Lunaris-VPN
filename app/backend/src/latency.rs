@@ -79,11 +79,15 @@ pub async fn proxy(s: &Settings) -> Latency {
     .await
 }
 
-pub(crate) async fn proxy_get(url: &str, proxy_url: &str, password: Option<&str>) -> Latency {
+pub(crate) async fn proxy_get(
+    url: &str,
+    proxy_url: &str,
+    credentials: Option<(&str, &str)>,
+) -> Latency {
     let result = async {
         let mut proxy = reqwest::Proxy::all(proxy_url).map_err(|_| ())?;
-        if let Some(password) = password {
-            proxy = proxy.basic_auth("lunaris", password);
+        if let Some((username, password)) = credentials {
+            proxy = proxy.basic_auth(username, password);
         }
         let client = reqwest::Client::builder()
             .no_proxy()

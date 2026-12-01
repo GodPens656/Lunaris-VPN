@@ -1,0 +1,67 @@
+package dev.sever.client
+
+import android.content.Intent
+import android.os.Bundle
+import android.os.Looper
+import android.text.format.DateFormat
+import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.ui.platform.ComposeView
+import dev.sever.vpn.NativeBridge
+import org.json.JSONObject
+import java.io.File
+import java.util.Date
+
+class MainActivity : ComponentActivity() {
+    private lateinit var bridge: NativeBridge
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        bridge = NativeBridge(this)
+        AndroidHost.attach(bridge)
+        val candidates = listOf(File(filesDir, "sever"), File(filesDir.parentFile, "app_flutter/sever"),
+            File(filesDir, "flet/sever"))
+        val directory = candidates.firstOrNull { File(it, "state.enc").isFile } ?: candidates.first()
+        val client = NativeEngine.client(directory.absolutePath, bridge = AndroidHost)
+        val appearance = getSharedPreferences("compose-appearance", MODE_PRIVATE)
+        val platform = object : AppPlatform {
+            override val desktop = false
+            override fun readAppearance() = appearance.getString("settings", null)
+            override fun saveAppearance(value: String) { appearance.edit().putString("settings", value).apply() }
+            override fun dateTime(epochSeconds: Double): String {
+                val date = Date((epochSeconds * 1000).toLong())
+                return DateFormat.getDateFormat(this@MainActivity).format(date) + " " +
+                    DateFormat.getTimeFormat(this@MainActivity).format(date)
+            }
+        }
+        setContentView(ComposeView(this).apply {
+            setContent { LunarisApp(client, platform, System::currentTimeMillis) }
+        })
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        bridge.acceptIntent(intent)
+    }
+
+    override fun onDestroy() {
+        AndroidHost.detach(bridge)
+        bridge.close()
+        super.onDestroy()
+    }
+}
+
+// The Rust engine can outlive an Activity while the foreground VPN continues.
+object AndroidHost {
+    @Volatile private var bridge: NativeBridge? = null
+    fun attach(value: NativeBridge) { bridge = value }
+    fun detach(value: NativeBridge) { if (bridge === value) bridge = null }
+
+    fun call(method: String, arguments: String): String {
+        check(Looper.myLooper() != Looper.getMainLooper())
+        return bridge?.call(method, arguments)
+            ?: JSONObject().put("error", "Откройте интерфейс Lunaris client.").toString()
+    }
+}

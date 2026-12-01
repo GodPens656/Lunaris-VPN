@@ -146,6 +146,7 @@ class NativeBridge(private val activity: Activity) {
                     "permission_denied" -> "Разрешение VPN не выдано. Проверьте режим постоянной VPN другого клиента."
                     "stop_timeout" -> "VPN-служба не подтвердила отключение. Повторите попытку."
                     "update_download_unavailable" -> "Не удалось открыть браузер для скачивания обновления."
+                    "proxy_probe_failed" -> message
                     else -> "Android VPN-служба недоступна. Повторите попытку."
                 }
                 future.complete(JSONObject().put("error", safe).toString())
@@ -158,7 +159,8 @@ class NativeBridge(private val activity: Activity) {
             }
             catch (_: Exception) { result.error("unavailable", "Native bridge unavailable", null) }
         }
-        return try { future.get(120, TimeUnit.SECONDS) }
+        val timeout = if (method == "proxy_probe_start") 140L else 120L
+        return try { future.get(timeout, TimeUnit.SECONDS) }
         catch (_: Exception) {
             if (method == "connect") handler.post { permissionRequest.cancel("permission_denied") }
             JSONObject().put("error", "Android VPN-служба не ответила вовремя.").toString()
@@ -239,15 +241,14 @@ class NativeBridge(private val activity: Activity) {
                 val id = call.argument<String>("id")
                 val config = call.argument<String>("config")
                 val url = call.argument<String>("probe_url")
-                val port = call.argument<Int>("port")
-                if (id == null || config == null || config.length > 262144 || url == null || port == null || port !in 1..65535) {
+                if (id == null || config == null || url == null) {
                     result.error("unavailable", "Invalid proxy probe configuration", null)
                     return
                 }
-                proxyProbe.start(id, config, url, port, call.argument<Boolean>("mihomo") == true,
-                    call.argument<Boolean>("qwdtt") == true) { ready ->
-                    if (ready) result.success(null)
-                    else result.error("unavailable", "Proxy probe could not start", null)
+                proxyProbe.start(id, config, url, call.argument<Boolean>("mihomo") == true,
+                    call.argument<Boolean>("qwdtt") == true) { error ->
+                    if (error == null) result.success(null)
+                    else result.error("proxy_probe_failed", error, null)
                 }
             }
             "proxy_probe_stop" -> {

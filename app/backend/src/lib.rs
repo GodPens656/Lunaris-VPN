@@ -1,5 +1,7 @@
 //! Shared application backend. No Python interpreter or WebView credentials.
 pub mod bootstrap;
+#[cfg(all(feature = "compose", any(windows, target_os = "android")))]
+mod compose;
 pub mod config;
 mod dns;
 pub mod engine;

@@ -1,0 +1,834 @@
+package dev.sever.client
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.sever.client.resources.Res
+import dev.sever.client.resources.lunaris_brand
+import kotlinx.serialization.json.*
+import org.jetbrains.compose.resources.painterResource
+import kotlin.math.ceil
+
+private enum class Page(val title: String, val icon: Glyph) {
+    Home("Подключение", Glyph.Shield), Servers("Серверы", Glyph.Servers),
+    Subscriptions("Подписки", Glyph.Link), Settings("Настройки", Glyph.Settings), Logs("Журнал", Glyph.Log)
+}
+
+internal val probeMethods = listOf("tcp" to "TCP/UDP", "icmp" to "ICMP", "proxy" to "PROXY GET")
+internal val connectionModes = listOf("proxy" to "Системный прокси", "tun" to "TUN · весь трафик")
+private val statusLabels = mapOf(
+    "disconnected" to "Отключено", "connected" to "Подключено", "connecting" to "Подключается…",
+    "disconnecting" to "Отключается…", "error" to "Ошибка подключения"
+)
+
+private data class Appearance(
+    val theme: String = "glass",
+    val scheme: String = "system",
+    val accent: String = "",
+    val wallpaper: String = "waves",
+    val intensity: Float = 0.6f
+) {
+    fun encode() = json(
+        "theme" to JsonPrimitive(theme), "scheme" to JsonPrimitive(scheme),
+        "accent" to JsonPrimitive(accent), "wallpaper" to JsonPrimitive(wallpaper),
+        "intensity" to JsonPrimitive(intensity)
+    ).toString()
+
+    companion object {
+        fun decode(value: String?): Appearance {
+            val data = runCatching { Json.parseToJsonElement(value.orEmpty()).jsonObject }.getOrNull() ?: return Appearance()
+            return Appearance(
+                data.text("theme") ?: "glass", data.text("scheme") ?: "system",
+                data.text("accent").orEmpty(), data.text("wallpaper") ?: "waves",
+                data.number("intensity")?.toFloat()?.coerceIn(0.1f, 1f) ?: 0.6f
+            )
+        }
+    }
+}
+
+@Composable
+fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSettings: Int = 0, animateWallpaper: Boolean = true) {
+    val scope = rememberCoroutineScope()
+    val model = remember(client) { LunarisModel(client, scope) }
+    var page by rememberSaveable { mutableStateOf(Page.Home) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var appearance by remember(platform) { mutableStateOf(Appearance.decode(platform.readAppearance())) }
+    var appearanceOpen by remember { mutableStateOf(false) }
+    var importMode by remember { mutableStateOf<String?>(null) }
+    var confirmation by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    val snackbars = remember { SnackbarHostState() }
+    LaunchedEffect(model.retry) { model.poll(now) }
+    LaunchedEffect(openSettings) { if (openSettings > 0) page = Page.Settings }
+    LaunchedEffect(model.notice) {
+        val message = model.notice ?: return@LaunchedEffect
+        snackbars.showSnackbar(message)
+        model.clearNotice(message)
+    }
+    LaunchedEffect(model.importLink) { if (model.importLink != null) platform.reveal() }
+    SideEffect {
+        if (model.snapshot != null) platform.windowPreferences(
+            model.settings.flag("minimize_to_tray"), model.settings.flag("close_to_tray")
+        )
+    }
+
+    val dark = appearance.theme == "amoled" || when (appearance.scheme) {
+        "dark" -> true
+        "light" -> false
+        else -> isSystemInDarkTheme()
+    }
+    val violet = appearance.theme == "glass"
+    val accent = accentColor(appearance.accent) ?: if (dark) {
+        if (violet) Color(0xFFAA9AFF) else Color(0xFF399D83)
+    } else {
+        if (violet) Color(0xFF5941B2) else Color(0xFF167663)
+    }
+    val look = remember(appearance.theme, dark, accent) { Chrome(appearance.theme, dark, accent) }
+    val snapshot = model.snapshot
+    val selectedKey = snapshot?.text("selected")
+    val selectedName = if (selectedKey == null) null else snapshot.objects("profiles")
+        .firstOrNull { it.text("key") == selectedKey }?.text("name")
+    val flag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
+    MaterialTheme(colorScheme = look.scheme(), shapes = Shapes(
+        small = RoundedCornerShape(11.dp), medium = RoundedCornerShape(17.dp),
+        large = RoundedCornerShape(look.radius), extraLarge = RoundedCornerShape(28.dp)
+    )) {
+        CompositionLocalProvider(LocalChrome provides look, LocalContentColor provides look.ink) {
+            BoxWithConstraints(Modifier.fillMaxSize().background(look.base)) {
+                Wallpaper(appearance.wallpaper, appearance.intensity, animateWallpaper)
+                FlagBackdrop(flag, Modifier.matchParentSize())
+                val wide = maxWidth >= 680.dp
+                val narrowSidebar = maxWidth <= 900.dp
+                val sidePadding = if (wide) 32.dp else 14.dp
+                Row(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    if (wide) Sidebar(page, snapshot?.text("version"), narrowSidebar) { page = it }
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        Header(page, snapshot, sidePadding, wide,
+                            if (platform.desktop && model.settings.flag("minimize_to_tray")) platform::minimize else null,
+                            { appearanceOpen = true })
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            if (snapshot == null) {
+                                Column(Modifier.align(Alignment.Center).padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val error = model.startupError
+                                    if (error == null) {
+                                        CircularProgressIndicator(Modifier.size(25.dp), strokeWidth = 2.dp)
+                                        Caption("Открываем защищённое хранилище…")
+                                    } else {
+                                        Text(error)
+                                        ChromeButton("Повторить", model::retry)
+                                    }
+                                }
+                            } else AnimatedContent(page, Modifier.fillMaxSize(),
+                                transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "Раздел Lunaris") { destination ->
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                    LazyColumn(
+                                        Modifier.widthIn(max = 1100.dp).fillMaxWidth().fillMaxHeight(),
+                                        contentPadding = PaddingValues(start = sidePadding, end = sidePadding, bottom = 24.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        when (destination) {
+                                            Page.Home -> {
+                                                home(model, snapshot, platform, now, { page = Page.Servers })
+                                                servers(model, snapshot, null, {}, { importMode = "manual" }, { confirmation = it })
+                                            }
+                                            Page.Servers -> servers(model, snapshot, search, { search = it },
+                                                { importMode = "manual" }, { confirmation = it })
+                                            Page.Subscriptions -> subscriptions(model, snapshot, platform, now,
+                                                { importMode = "subscription" }, { confirmation = it })
+                                            Page.Settings -> settings(model, snapshot, platform, now)
+                                            Page.Logs -> items(snapshot.strings("logs").ifEmpty { listOf("Записей пока нет.") }) {
+                                                Panel { Caption(it) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp))
+                        }
+                        if (!wide) BottomNavigation(page) { page = it }
+                    }
+                }
+            }
+            val mode = importMode
+            val link = model.importLink
+            if (mode != null || link != null) ImportDialog(if (link != null) "subscription" else mode.orEmpty(), link, model) {
+                model.importLink = null
+                importMode = null
+            }
+            confirmation?.let { (message, action) ->
+                ChromeDialog(message, Glyph.Trash, { confirmation = null }, "Удалить",
+                    { confirmation = null; action() }, cancel = "Отмена") {
+                    Caption("Активное подключение к удаляемому серверу будет остановлено.")
+                }
+            }
+            if (appearanceOpen) AppearanceDialog(appearance, {
+                appearance = it
+                platform.saveAppearance(it.encode())
+            }, { appearanceOpen = false })
+            model.update?.let { update ->
+                ChromeDialog("Доступно обновление", Glyph.Down, { model.update = null }, "Скачать", {
+                    model.command("download_app_update", arg("version", update.text("version").orEmpty())) { model.update = null }
+                }, cancel = "Позже", enabled = !model.busy) {
+                    Text("Lunaris client " + update.text("version").orEmpty())
+                    update.text("asset_name")?.let { Caption(it) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Header(page: Page, snapshot: JsonObject?, horizontal: Dp, wide: Boolean,
+    minimize: (() -> Unit)?, appearance: () -> Unit) {
+    val look = LocalChrome.current
+    val status = snapshot?.text("status")
+    val tone = when (status) {
+        "connected" -> Color(0xFF45B98B)
+        "connecting", "disconnecting" -> Color(0xFFE2AD4F)
+        "error" -> MaterialTheme.colorScheme.error
+        else -> look.muted
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = if (wide) 23.dp else 15.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(page.title, Modifier.weight(1f), color = look.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontSize = if (wide) 32.sp else 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.75).sp)
+        if (snapshot != null || wide) {
+            val caption = if (snapshot?.flag("auto_selecting") == true) "Автоподбор…" else
+                statusLabels[status] ?: "Открываем хранилище…"
+            ChromeBadge(if (!wide && status == "error") "Ошибка" else caption, dot = tone)
+        }
+        val buttonSize = if (wide) 38.dp else 34.dp
+        if (minimize != null) ChromeIconButton(Glyph.Tray, "Свернуть в трей", minimize, size = buttonSize)
+        ChromeIconButton(Glyph.Moon, "Внешний вид", appearance, size = buttonSize)
+    }
+}
+
+@Composable
+private fun Sidebar(page: Page, version: String?, narrow: Boolean, select: (Page) -> Unit) {
+    val look = LocalChrome.current
+    ChromeSurface(Modifier.width(if (narrow) 184.dp else 234.dp).fillMaxHeight()
+        .padding(start = if (look.glass) 16.dp else 0.dp, top = if (look.glass) 16.dp else 0.dp,
+            bottom = if (look.glass) 16.dp else 0.dp),
+        radius = if (look.glass) 30.dp else 0.dp,
+        brush = if (look.glass) Brush.verticalGradient(listOf(look.shine.copy(alpha = 0.25f), Color.Transparent)) else null) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 22.dp)) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).chromeClick(role = Role.Button) { select(Page.Home) }
+                .padding(horizontal = 10.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Image(painterResource(Res.drawable.lunaris_brand), null, Modifier.size(40.dp))
+                Column {
+                    Text("Lunaris", fontSize = 23.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp)
+                    Text("client", fontSize = 10.sp, letterSpacing = 3.sp, color = look.muted, lineHeight = 13.sp)
+                }
+            }
+            Spacer(Modifier.height(30.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Page.entries.forEach { destination ->
+                    NavigationItem(destination, page == destination, false, Modifier.fillMaxWidth()) { select(destination) }
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            if (version != null) Caption("Версия $version", Modifier.padding(start = 12.dp))
+        }
+    }
+}
+
+@Composable
+private fun BottomNavigation(page: Page, select: (Page) -> Unit) {
+    val look = LocalChrome.current
+    ChromeSurface(Modifier.fillMaxWidth().padding(horizontal = if (look.glass) 8.dp else 0.dp)
+        .padding(bottom = if (look.glass) 8.dp else 0.dp),
+        radius = if (look.glass) 24.dp else 0.dp,
+        brush = if (look.glass) Brush.verticalGradient(listOf(look.shine.copy(alpha = 0.30f), Color.Transparent)) else null) {
+        Row(Modifier.fillMaxWidth().padding(5.dp)) {
+            Page.entries.forEach { destination ->
+                NavigationItem(destination, page == destination, true, Modifier.weight(1f)) { select(destination) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NavigationItem(page: Page, selected: Boolean, small: Boolean, modifier: Modifier, action: () -> Unit) {
+    val look = LocalChrome.current
+    val ink by animateColorAsState(if (selected) look.accentInk else look.muted, tween(170))
+    val shape = RoundedCornerShape(16.dp)
+    val selection by animateFloatAsState(if (selected) 1f else 0f, tween(190))
+    Box(modifier.clip(shape).background(look.accent.copy(alpha = 0.13f * selection))
+        .border(1.dp, look.accent.copy(alpha = 0.20f * selection), shape)
+        .chromeSelect(selected, role = Role.Tab, onClick = action)) {
+        if (small) {
+            Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 1.dp, vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                LineIcon(page.icon, 20.dp, ink)
+                Spacer(Modifier.height(3.dp))
+                Text(page.title, fontSize = 9.sp, lineHeight = 11.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, color = ink)
+            }
+        } else {
+            Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 15.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.CenterVertically) {
+                LineIcon(page.icon, 20.dp, ink)
+                Text(page.title, color = ink, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    val look = LocalChrome.current
+    ChromeSurface(modifier.fillMaxWidth(), brush = if (look.glass)
+        Brush.linearGradient(listOf(look.shine.copy(alpha = 0.23f), Color.Transparent)) else null) {
+        Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    }
+}
+
+@Composable
+internal fun Caption(value: String, modifier: Modifier = Modifier) {
+    Text(value, modifier, fontSize = 11.sp, lineHeight = 16.sp, color = LocalChrome.current.muted)
+}
+
+@Composable
+internal fun Heading(value: String) {
+    Text(value, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+}
+
+@Composable
+internal fun Picker(
+    label: String, value: String, options: List<Pair<String, String>>, modifier: Modifier = Modifier,
+    enabled: Boolean = true, onSelect: (String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Column(modifier) {
+        if (label.isNotEmpty()) Caption(label, Modifier.padding(bottom = 4.dp))
+        Box {
+            val look = LocalChrome.current
+            ChromeSurface(Modifier.fillMaxWidth(), radius = 12.dp, color = look.field) {
+                val angle by animateFloatAsState(if (expanded) 180f else 0f, tween(190))
+                Row(Modifier.fillMaxWidth().chromeClick(enabled && options.isNotEmpty(), role = Role.DropdownList) {
+                    expanded = true
+                }.heightIn(min = 40.dp).padding(horizontal = 11.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(options.firstOrNull { it.first == value }?.second ?: "Выбрать",
+                        color = if (enabled) look.ink else look.muted, fontSize = 12.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Box(Modifier.graphicsLayer { rotationZ = angle }) {
+                        LineIcon(Glyph.Chevron, 15.dp, look.muted)
+                    }
+                }
+            }
+            DropdownMenu(expanded, { expanded = false }, modifier = Modifier.heightIn(max = 360.dp),
+                shape = RoundedCornerShape(look.radius), containerColor = look.scheme().surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, look.line)) {
+                options.forEach { (key, name) ->
+                    DropdownMenuItem(text = { Text(name) }, onClick = { expanded = false; onSelect(key) })
+                }
+            }
+        }
+    }
+}
+
+private fun accentColor(value: String) =
+    value.removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)?.let { Color(0xFF000000 or it) }
+
+@Composable
+private fun AppearanceDialog(appearance: Appearance, change: (Appearance) -> Unit, dismiss: () -> Unit) {
+    ChromeDialog("Внешний вид", Glyph.Moon, dismiss, "Готово", dismiss) {
+            Picker("Оформление", appearance.theme,
+                listOf("glass" to "Liquid Glass", "material" to "Material", "amoled" to "AMOLED", "simple" to "Simple")) {
+                change(appearance.copy(theme = it))
+            }
+            Picker("Цветовая схема", appearance.scheme,
+                listOf("system" to "Как на устройстве", "light" to "Светлая", "dark" to "Тёмная")) {
+                change(appearance.copy(scheme = it))
+            }
+            Caption("Акцентный цвет")
+            ChromeField(appearance.accent, { if (it.length <= 7) change(appearance.copy(accent = it)) }, "#6244B4")
+            Picker("Анимированные обои", appearance.wallpaper,
+                listOf("waves" to "Волны", "aurora" to "Северное сияние", "bubbles" to "Пузыри",
+                    "stars" to "Звёзды", "gradient" to "Переливы", "none" to "Отключены")) {
+                change(appearance.copy(wallpaper = it))
+            }
+            Caption("Яркость обоев")
+            Slider(appearance.intensity, { change(appearance.copy(intensity = it)) }, valueRange = 0.1f..1f,
+                enabled = appearance.wallpaper != "none")
+    }
+}
+
+private fun LazyListScope.home(
+    model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, onServers: () -> Unit
+) {
+    val profile = state.objects("profiles").find { it.text("key") == state.text("selected") }
+    val status = state.text("status")
+    item {
+        ConnectionCard(model, state, profile, platform.desktop, onServers)
+    }
+    state.text("error")?.let { error ->
+        item { Panel { Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) } }
+    }
+    item {
+        val stats = state.obj("stats")
+        val seconds = stats.number("duration")?.toInt() ?: 0
+        val sessionTime = listOf(seconds / 3600, seconds % 3600 / 60, seconds % 60)
+            .joinToString(":") { it.toString().padStart(2, '0') }
+        BoxWithConstraints {
+            val mobile = maxWidth < 520.dp
+            if (mobile && !LocalChrome.current.glass) {
+                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                        Metric("Отправлено", formatBytes(stats.number("upload")), Glyph.Up, Modifier.weight(1f), true)
+                        Metric("Получено", formatBytes(stats.number("download")), Glyph.Down, Modifier.weight(1f), true)
+                    }
+                    Metric("Время сессии", sessionTime, Glyph.Clock, Modifier.fillMaxWidth(), true)
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (mobile) 6.dp else 12.dp)) {
+                    Metric("Отправлено", formatBytes(stats.number("upload")), Glyph.Up, Modifier.weight(1f), mobile)
+                    Metric("Получено", formatBytes(stats.number("download")), Glyph.Down, Modifier.weight(1f), mobile)
+                    Metric("Время сессии", sessionTime, Glyph.Clock, Modifier.weight(1f), mobile)
+                }
+            }
+        }
+    }
+    item {
+        Panel {
+            if (platform.desktop) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Picker("Способ подключения", model.settings.text("mode").orEmpty(), connectionModes, Modifier.weight(1f)) {
+                        model.save("mode", JsonPrimitive(it))
+                    }
+                    Picker("Способ проверки задержки", model.settings.text("latency_method").orEmpty(), probeMethods,
+                        Modifier.weight(1f), status !in listOf("connecting", "disconnecting")) {
+                        model.save("latency_method", JsonPrimitive(it))
+                    }
+                }
+                Caption("Способ подключения применится при следующем сеансе. TUN требует прав администратора.")
+            } else Picker("Способ проверки задержки", model.settings.text("latency_method").orEmpty(), probeMethods,
+                enabled = status !in listOf("connecting", "disconnecting")) {
+                model.save("latency_method", JsonPrimitive(it))
+            }
+        }
+    }
+    val current = state.objects("subscriptions").find { it.text("id") == profile?.text("source_id") }
+    if (current != null && current.text("kind") != "qwdtt") {
+        item {
+            Panel {
+                Caption("Описание подписки · " + current.text("name").orEmpty())
+                Text(current.text("description") ?: "Создатель подписки не добавил описание.", fontSize = 13.sp)
+            }
+        }
+    }
+    state.objects("subscriptions").forEach { subscription ->
+        val remaining = subscription.obj("userinfo").number("expire")?.takeIf { it > 0 }?.minus(now() / 1000.0)
+        if (remaining != null && remaining <= 259200) item {
+            Panel {
+                Text(subscription.text("name").orEmpty())
+                val statusText = if (remaining <= 0) "Подписка истекла" else "До окончания — " + ceil(remaining / 86400).toInt() + " дн."
+                Caption(statusText + " · " + platform.dateTime(subscription.obj("userinfo").number("expire")!!))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionCard(
+    model: LunarisModel, state: JsonObject, profile: JsonObject?, desktop: Boolean, onServers: () -> Unit,
+) {
+    val look = LocalChrome.current
+    val status = state.text("status")
+    val choosing = state.flag("auto_selecting")
+    val running = status in listOf("connecting", "connected", "disconnecting")
+    val measureEnabled = profile != null && !model.busy && status !in listOf("connecting", "disconnecting")
+    val latency = state.obj("latency").obj(profile?.text("key").orEmpty())
+    val toggle = { model.command("toggle") }
+    ChromeSurface(Modifier.fillMaxWidth(), brush = if (look.glass) Brush.linearGradient(
+        listOf(look.shine, look.lens, Color.Transparent)
+    ) else null) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(if (desktop) 24.dp else 17.dp)) {
+            val sideBySideSites = desktop && maxWidth >= 440.dp
+            val orbSize = if (desktop) (maxWidth / 4).coerceIn(112.dp, 144.dp) else 120.dp
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ChromeIconButton(Glyph.Speed, "Проверить задержку выбранного сервера",
+                            { model.command("measure", json("selected" to JsonPrimitive(true))) },
+                            size = 60.dp, iconSize = 29.dp, circular = true, enabled = measureEnabled, accent = true)
+                        Text(latency.text("label") ?: if (state.flag("measuring")) "…" else "—", fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold, color = when {
+                                latency.number("milliseconds") != null -> look.accentInk
+                                latency.text("error") != null -> MaterialTheme.colorScheme.error
+                                else -> look.muted
+                            })
+                        if (sideBySideSites) HttpSiteCheck(model, custom = false)
+                    }
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        PowerOrb(status, !model.busy && status != "disconnecting" &&
+                            (running || (profile != null && !choosing)), toggle, size = orbSize)
+                    }
+                }
+                if (desktop && !sideBySideSites) HttpSiteCheck(model, custom = false)
+
+                val selectedServer: @Composable () -> Unit = {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = if (look.glass) 12.dp else 0.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
+                        ChromeSurface(Modifier.size(38.dp), radius = 11.dp, color = look.field) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                LineIcon(Glyph.Servers, 19.dp, look.accentInk)
+                            }
+                        }
+                        Column(Modifier.weight(1f)) {
+                            ServerName(if (choosing) "Подбираем сервер…" else profile?.text("name") ?: "Сервер не выбран")
+                            Caption(if (choosing) "Автовыбор" else profile?.text("protocol")?.uppercase()
+                                ?: "Начните с добавления подписки")
+                        }
+                        Row(Modifier.clip(RoundedCornerShape(6.dp)).chromeClick(role = Role.Button, onClick = onServers)
+                            .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Изменить", color = look.accentInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            LineIcon(Glyph.Arrow, 15.dp, look.accentInk)
+                        }
+                    }
+                }
+                if (look.glass) ChromeSurface(Modifier.fillMaxWidth(), radius = 17.dp, color = look.field) { selectedServer() }
+                else {
+                    HorizontalDivider()
+                    selectedServer()
+                }
+                if (!desktop) {
+                    HorizontalDivider()
+                    HttpSiteCheck(model, custom = true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HttpSiteCheck(model: LunarisModel, custom: Boolean) {
+    var address by rememberSaveable { mutableStateOf("") }
+    val results = model.siteResults.orEmpty().filterIsInstance<JsonObject>()
+    Column(
+        if (custom) Modifier.fillMaxWidth() else Modifier.widthIn(max = 278.dp).fillMaxWidth(),
+        horizontalAlignment = if (custom) Alignment.Start else Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        ChromeButton(if (model.siteChecking) "Проверяем…" else "Проверить HTTP", { model.checkSite() },
+            enabled = !model.siteChecking)
+        results.chunked(2).forEach { pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                pair.forEach { result ->
+                    ChromeSurface(Modifier.weight(1f), radius = 8.dp, color = LocalChrome.current.field) {
+                        Column(Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+                            Text(result.text("domain").orEmpty(), fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val label = result.number("milliseconds")?.let { (kotlin.math.round(it * 10) / 10).toString() + " мс" }
+                                ?: result.number("status")?.let { "HTTP " + it.toInt() }
+                                ?: if (result.text("error") == "timeout") "Тайм-аут" else "Сайт недоступен"
+                            Caption(label)
+                        }
+                    }
+                }
+            }
+        }
+        if (custom) {
+            Caption("Задержка до другого сайта")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChromeField(address, { address = it.take(2048) }, "example.com", Modifier.weight(1f))
+                ChromeButton("Проверить", { model.checkSite(address) }, enabled = !model.siteChecking && address.isNotBlank())
+            }
+        }
+    }
+}
+
+@Composable
+private fun Metric(label: String, value: String, glyph: Glyph, modifier: Modifier, compact: Boolean) {
+    val look = LocalChrome.current
+    ChromeSurface(modifier, radius = if (look.glass) 19.dp else look.radius) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                LineIcon(glyph, if (compact) 11.dp else 14.dp, look.accentInk)
+                Text(label, color = look.muted, fontSize = if (compact) 10.sp else 11.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(value, fontWeight = FontWeight.SemiBold, fontSize = if (compact) 16.sp else 21.sp,
+                lineHeight = 23.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+private fun formatBytes(raw: Double?): String {
+    var count = raw ?: 0.0
+    val units = listOf("Б", "КБ", "МБ", "ГБ", "ТБ")
+    var unit = 0
+    while (count >= 1000 && unit < units.lastIndex) { count /= 1000; unit++ }
+    val value = if (unit == 0) count.toLong().toString() else (kotlin.math.round(count * 10) / 10).toString()
+    return "$value " + units[unit]
+}
+
+private fun LazyListScope.servers(
+    model: LunarisModel, state: JsonObject, search: String?, changeSearch: (String) -> Unit, onImport: () -> Unit,
+    confirm: (Pair<String, () -> Unit>) -> Unit
+) {
+    val source = state.text("server_source") ?: "manual"
+    val subscriptions = state.objects("subscriptions")
+    val sources = subscriptions.associate { it.text("id").orEmpty() to it.text("name").orEmpty() }
+    val latency = state.obj("latency")
+    val scoped = state.objects("profiles").filter { source == "all" || (it.text("source_id") ?: "manual") == source }
+    val profiles = scoped.filter { visibleProfile(it, search.orEmpty()) }
+    val visible = if (model.settings.flag("auto_sort_ping")) profiles.sortedBy {
+        latency.obj(it.text("key").orEmpty()).number("milliseconds") ?: Double.POSITIVE_INFINITY
+    } else profiles
+    item {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            val switching = state.text("status") in listOf("connecting", "disconnecting")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (search == null) "Серверы" else "Все серверы", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        ChromeBadge(visible.size.toString())
+                    }
+                    if (search == null && profiles.isNotEmpty()) {
+                        Caption(sources[source] ?: if (source == "all") "Все источники" else "Добавлены вручную")
+                    }
+                }
+                ChromeButton(if (search == null) "Добавить" else "Импорт", onImport, glyph = Glyph.Plus, primary = search != null)
+            }
+            if (search != null) ChromeField(search, changeSearch, "Поиск по названию и протоколу")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Picker("Источник", source, listOf("all" to "Все источники", "manual" to "Вручную") +
+                    sources.toList(), Modifier.weight(1f), !switching && !model.busy) {
+                    model.command("set_server_source", arg("source", it))
+                }
+                Picker("Метод проверки", model.settings.text("latency_method").orEmpty(), probeMethods,
+                    Modifier.weight(1f), !switching) { model.save("latency_method", JsonPrimitive(it)) }
+            }
+            ServerControls(model, state, visible, search != null, scoped.isNotEmpty())
+        }
+    }
+    items(visible, key = { it.text("key").orEmpty() }) { profile ->
+        val key = profile.text("key").orEmpty()
+        val profileSource = profile.text("source_id")
+        val selected = !model.settings.flag("auto_server") && state.text("selected") == key
+        val look = LocalChrome.current
+        val result = latency.obj(key)
+        ServerRow(selected, !model.busy, { model.command("select", arg("key", key)) }, modifier = Modifier.animateItem(),
+            delete = if (search != null && profileSource == null) {
+                { confirm("Удалить сервер?" to { model.command("remove_profile", arg("key", key)) }) }
+            } else null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                        ServerName(profile.text("name").orEmpty())
+                        Caption(sources[profileSource] ?: "Добавлен вручную")
+                    }
+                    ChromeBadge(profile.text("protocol").orEmpty().uppercase())
+                    Text(result.text("label") ?: if (state.flag("measuring")) "…" else "—",
+                        Modifier.widthIn(max = 104.dp), fontSize = 10.sp, lineHeight = 12.sp,
+                        color = if (result.number("milliseconds") != null) look.accentInk else look.muted,
+                        maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+        }
+    }
+}
+
+private fun visibleProfile(profile: JsonObject, search: String): Boolean =
+    (profile.text("name").orEmpty() + " " + profile.text("protocol").orEmpty()).contains(search, ignoreCase = true)
+
+@Composable
+private fun ServerRow(
+    selected: Boolean, enabled: Boolean, action: () -> Unit, modifier: Modifier = Modifier, delete: (() -> Unit)? = null,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val look = LocalChrome.current
+    val border by animateColorAsState(if (selected) look.accent.copy(alpha = 0.58f) else look.line, tween(220))
+    val tint by animateFloatAsState(if (selected) 0.15f else 0.04f, tween(220))
+    ChromeSurface(modifier.fillMaxWidth(), radius = if (look.glass) 19.dp else 13.dp,
+        border = border, brush = Brush.linearGradient(listOf(look.accent.copy(alpha = tint), Color.Transparent))) {
+        Row(Modifier.fillMaxWidth().padding(end = 11.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).chromeSelect(selected, enabled = enabled, role = Role.RadioButton, onClick = action)
+                .heightIn(min = 54.dp).padding(horizontal = 11.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                ChromeRadio(selected)
+                Box(Modifier.weight(1f), content = content)
+            }
+            if (delete != null) ChromeIconButton(Glyph.Trash, "Удалить сервер", delete, size = 31.dp, iconSize = 15.dp)
+        }
+    }
+}
+
+@Composable
+private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: List<JsonObject>,
+    all: Boolean, sourceHasServers: Boolean) {
+    val latency = state.obj("latency")
+    val switching = state.text("status") in listOf("connecting", "disconnecting")
+    val auto = model.settings.flag("auto_server")
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        val sort = model.settings.flag("auto_sort_ping")
+        Row(Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).chromeToggle(sort) { model.save("auto_sort_ping", JsonPrimitive(it)) }
+            .padding(end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(sort, onCheckedChange = null, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(7.dp))
+            Caption("Автосортировка по пингу")
+        }
+        ChromeButton(
+            if (state.flag("measuring")) "Остановить" else if (all) "Проверить все" else "Проверить", {
+                if (state.flag("measuring")) model.command("cancel_measure") else
+                    model.command("measure", json("keys" to strings(profiles.mapNotNull { it.text("key") })))
+            }, glyph = Glyph.Speed, enabled = !model.busy && !switching && (profiles.isNotEmpty() || state.flag("measuring"))
+        )
+    }
+    if (state.flag("measuring")) {
+        val total = state.number("measure_total")?.coerceAtLeast(1.0) ?: 1.0
+        LinearProgressIndicator(progress = { (latency.size / total).toFloat().coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
+    }
+    val winner = state.objects("profiles").find { it.text("key") == state.text("auto_server_result") }
+    ServerRow(auto, !model.busy && !switching && !state.flag("auto_selecting") && sourceHasServers,
+        { model.command("select_auto_server") }) {
+        Column(Modifier.padding(vertical = 8.dp)) {
+            Text("Автовыбор", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Caption(when {
+                state.flag("auto_selecting") -> "Подбираем сервер…"
+                auto && state.text("auto_server_error") != null -> state.text("auto_server_error").orEmpty()
+                auto && winner != null -> winner.text("name").orEmpty()
+                else -> "По выбранному источнику и методу"
+            })
+        }
+    }
+    if (profiles.isEmpty()) Caption("В этом списке пока нет серверов.")
+}
+
+private fun LazyListScope.subscriptions(
+    model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, onAdd: () -> Unit,
+    confirm: (Pair<String, () -> Unit>) -> Unit
+) {
+    val subscriptions = state.objects("subscriptions")
+    item {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Ваши подписки", Modifier.weight(1f), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            if (subscriptions.any { it.text("kind") != "qwdtt" }) {
+                ChromeIconButton(Glyph.Refresh, "Обновить все подписки", { model.updateSubscription("all") },
+                    enabled = model.subscriptionUpdates.isEmpty())
+            }
+            ChromeButton("Добавить", onAdd, glyph = Glyph.Plus, primary = true)
+        }
+    }
+    if (subscriptions.isEmpty()) item {
+        Panel {
+            Heading("Все серверы по одной ссылке")
+            Caption("Добавьте подписку HTTP(S) или профиль qWDTT.")
+            ChromeButton("Добавить подписку", onAdd, glyph = Glyph.Plus, primary = true)
+        }
+    }
+    items(subscriptions, key = { it.text("id").orEmpty() }) { subscription ->
+        val id = subscription.text("id").orEmpty()
+        val qwdtt = subscription.text("kind") == "qwdtt"
+        val info = subscription.obj("userinfo")
+        Panel {
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.Top) {
+                Column(Modifier.weight(1f)) {
+                    Heading(subscription.text("name").orEmpty())
+                    Caption(if (qwdtt) "qWDTT · Локальный профиль" else
+                        (subscription.number("count")?.toInt() ?: 0).toString() + " серверов · " +
+                            (subscription.number("last_success")?.let { "Обновлено " + platform.dateTime(it) } ?: "Ещё не обновлялась"))
+                }
+                if (!qwdtt) ChromeIconButton(Glyph.Refresh, "Обновить подписку", { model.updateSubscription(id) },
+                    enabled = id !in model.subscriptionUpdates && "all" !in model.subscriptionUpdates)
+                ChromeIconButton(Glyph.Trash, "Удалить подписку", { confirm("Удалить подписку?" to {
+                    model.command("remove_subscription", arg("id", id))
+                }) })
+            }
+            subscription.text("description")?.let { Text(it) }
+            if (!qwdtt) {
+                val expiry = info.number("expire")?.takeIf { it > 0 }
+                Caption(if (expiry == null) "Срок действия не указан" else
+                    (if (expiry <= now() / 1000.0) "Срок действия истёк " else "Действует до ") + platform.dateTime(expiry))
+            }
+            if (info.number("upload") != null || info.number("download") != null || info.number("total") != null) {
+                Caption("Использовано " + formatBytes((info.number("upload") ?: 0.0) + (info.number("download") ?: 0.0)) +
+                    (info.number("total")?.takeIf { it > 0 }?.let { " из " + formatBytes(it) } ?: ""))
+            }
+            subscription.number("rejected")?.takeIf { it > 0 }?.let { Caption("Отклонено профилей " + it.toInt()) }
+            subscription.text("error")?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+@Composable
+private fun ImportDialog(initialMode: String, link: String?, model: LunarisModel, dismiss: () -> Unit) {
+    var mode by remember(initialMode, link) { mutableStateOf(initialMode) }
+    var input by remember(link) { mutableStateOf(link.orEmpty()) }
+    var name by remember { mutableStateOf("") }
+    var kind by remember(link) { mutableStateOf(if (link.orEmpty().startsWith("qwdtt:", true)) "qwdtt" else "http") }
+    var adding by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
+    ChromeDialog("Добавить серверы", Glyph.Plus, dismiss, "Добавить", onConfirm = {
+        importError = null
+        val value = input.trim()
+        val qwdtt = value.startsWith("qwdtt:", true) && value.lineSequence().count() == 1
+        if (mode == "manual" && !qwdtt) {
+            model.command("import", arg("text", value)) { result ->
+                val report = result as JsonObject
+                model.notify("Импортировано " + report.text("imported").orEmpty() + " · Отклонено " +
+                    report.array("rejected").size + " · Дубликаты " + report.text("duplicates").orEmpty())
+                dismiss()
+            }
+        } else {
+            adding = true
+            model.addSubscription(json("url" to JsonPrimitive(value), "name" to JsonPrimitive(name),
+                "kind" to JsonPrimitive(if (qwdtt) "qwdtt" else kind)), onError = {
+                adding = false
+                importError = it
+            }, after = dismiss)
+        }
+    }, cancel = "Отмена", enabled = input.isNotBlank() && !model.busy && !adding) {
+        Row {
+            FilterChip(mode == "subscription", { mode = "subscription" }, label = { Text("Подписка") })
+            Spacer(Modifier.width(8.dp))
+            FilterChip(mode == "manual", { mode = "manual" }, label = { Text("Вставить серверы") })
+        }
+        if (mode == "subscription") Picker("Тип подписки", kind, listOf("http" to "HTTP(S)", "qwdtt" to "qWDTT")) {
+            kind = it
+            importError = null
+        }
+        ChromeField(input, {
+            input = it
+            importError = null
+            if (it.trimStart().startsWith("qwdtt:", true)) kind = "qwdtt"
+        }, if (mode == "manual") "Ссылки или JSON" else "Ссылка на подписку",
+            minLines = if (mode == "manual") 4 else 1, maxLines = 8, invalid = importError != null)
+        if (mode == "subscription") ChromeField(name, { name = it.take(100) }, "Название (необязательно)")
+        importError?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
+    }
+}

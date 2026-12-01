@@ -49,8 +49,9 @@ impl Repository {
                         .or_insert(serde_json::json!("mihomo"));
                 }
             }
-            let state: State = serde_json::from_value(value)
+            let mut state: State = serde_json::from_value(value)
                 .map_err(|_| "Хранилище повреждено. Исходный файл сохранён.")?;
+            crate::qwdtt::restore_share_options(&mut state);
             state.settings.validate()?;
             state
         } else {

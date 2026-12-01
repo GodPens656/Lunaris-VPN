@@ -20,6 +20,8 @@ struct Fake {
     state: Mutex<CoreState>,
     fail: AtomicBool,
     starts: Mutex<Vec<String>>,
+    probes: Mutex<Vec<String>>,
+    probe_barrier: Option<tokio::sync::Barrier>,
     stop: tokio::sync::Notify,
     wait_stop: AtomicBool,
 }
@@ -52,6 +54,17 @@ impl Host for Fake {
     }
     async fn snapshot(&self) -> Result<CoreState> {
         Ok(self.state.lock().unwrap().clone())
+    }
+    async fn probe(&self, profile: &Profile, _: &Settings) -> latency::Latency {
+        self.probes.lock().unwrap().push(profile.key());
+        if let Some(barrier) = &self.probe_barrier {
+            barrier.wait().await;
+        }
+        latency::Latency::ok(if profile.name == "Быстрый" {
+            1.0
+        } else {
+            10.0
+        })
     }
 }
 fn uri() -> &'static str {
@@ -648,7 +661,7 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
         .await
         .unwrap();
-    let link = "qwdtt://config?name=Home+VPN&peer=%5B2001%3Adb8%3A%3A5%5D%3A80&hashes=first_hash,https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Fsecond_hash&workers=18&port=9000&pass=p%2Bss%26secret&turn_transport=udp";
+    let link = "qwdtt:config?peer=%5B2001%3Adb8%3A%3A5%5D%3A80&hashes=first_hash,https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Fsecond_hash&workers=18&port=9000&pass=p%2Bss%26secret&turn_transport=udp&device_id=bound-device&obfs=video&vk_anon_path=legacy&go_dns=doh-yandex&custom_turn_ips=192.0.2.9%3A443#Home%20VPN";
     assert!(engine
         .dispatch(
             "add_subscription",
@@ -703,6 +716,10 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     .await
     .unwrap();
     assert_eq!(engine.snapshot().await["active"], initial["selected"]);
+    assert_eq!(
+        *host.probes.lock().unwrap(),
+        [initial["selected"].as_str().unwrap()]
+    );
     engine.shutdown().await.unwrap();
     drop(engine);
 
@@ -719,10 +736,12 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     assert_eq!(qwdtt["hashes"], json!(["first_hash", "second_hash"]));
     assert_eq!(qwdtt["mode"], "wg");
     assert_eq!(qwdtt["turn_transport"], "udp");
-    assert_eq!(
-        qwdtt["device_id"],
-        repo.state.qwdtt_device_id.as_ref().unwrap().as_str()
-    );
+    assert_eq!(qwdtt["device_id"], "bound-device");
+    assert_eq!(qwdtt["obfs"], "video");
+    assert_eq!(qwdtt["vk_anon_path"], "legacy");
+    assert_eq!(qwdtt["go_dns"], "doh-yandex");
+    assert_eq!(qwdtt["custom_turn_ips"], "192.0.2.9:443");
+    assert_eq!(config["dns"]["strategy"], "ipv4_only");
     assert_eq!(config["outbounds"][0]["type"], "socks");
     assert_eq!(config["outbounds"][0]["password"], "bridge");
     assert!(config.get("sever_mihomo").is_none());
@@ -739,6 +758,199 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
         desktop["route"]["rules"][0]["process_name"],
         json!(["qwdtt.exe"])
     );
+}
+
+#[tokio::test]
+async fn proxy_get_starts_every_candidate_before_waiting_for_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake {
+        probe_barrier: Some(tokio::sync::Barrier::new(12)),
+        ..Default::default()
+    });
+    let engine = Engine::new(dir.path().into(), host, Default::default())
+        .await
+        .unwrap();
+    let links = (0..11)
+        .map(|i| format!("trojan://fixture@proxy-{i}.example"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine
+        .dispatch("import", json!({"text":links}))
+        .await
+        .unwrap();
+    engine
+        .dispatch(
+            "add_subscription",
+            json!({
+                "url":"qwdtt://config?peer=192.0.2.8:56000&hashes=fixture&pass=fixture"
+            }),
+        )
+        .await
+        .unwrap();
+    engine
+        .dispatch("measure", json!({"method":"proxy"}))
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.snapshot().await;
+            if snapshot["measuring"] == false {
+                break snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["latency"].as_object().unwrap().len(), 12);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn android_proxy_batch_uses_distinct_routes_and_opens_both_cores_in_parallel() {
+    let state = Arc::new((Mutex::new(Vec::new()), std::sync::Condvar::new()));
+    let native = state.clone();
+    let host = AndroidHost {
+        call: Arc::new(move |method, args| match method {
+            "proxy_probe_start" => {
+                let config: serde_json::Value =
+                    serde_json::from_str(args["config"].as_str().unwrap()).unwrap();
+                let (lock, ready) = &*native;
+                let mut configs = lock.lock().unwrap();
+                configs.push(config);
+                ready.notify_all();
+                let (_guard, timeout) = ready
+                    .wait_timeout_while(configs, std::time::Duration::from_secs(2), |configs| {
+                        configs.len() < 2
+                    })
+                    .unwrap();
+                assert!(!timeout.timed_out());
+                Err("Локальная проверка запуска".into())
+            }
+            "proxy_probe_stop" => Ok(serde_json::Value::Null),
+            _ => panic!("Unexpected native operation"),
+        }),
+    };
+    let mihomo_settings = Settings {
+        core: "mihomo".into(),
+        ..Default::default()
+    };
+    let candidates = [
+        "trojan://fixture@first.example",
+        "trojan://fixture@second.example",
+    ]
+    .map(|link| parser::parse_uri(link, None).unwrap());
+    let qwdtt = Profile {
+        name: "qWDTT".into(),
+        source_id: None,
+        outbound: json!({"type":"qwdtt","server":"192.0.2.1","server_port":56000}),
+        options: json!({"password":"fixture","hashes":["fixture"],"workers":9,"mode":"wg",
+            "raw_port":56003,"turn_transport":"tcp","device_id":"fixture"}),
+    };
+    let profiles = candidates
+        .into_iter()
+        .chain([qwdtt])
+        .map(|profile| (profile.key(), profile))
+        .collect();
+    use futures_util::StreamExt;
+    let results = host
+        .probe_many(profiles, &mihomo_settings)
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(results.len(), 3);
+    assert!(results
+        .iter()
+        .all(|(_, result)| result.label == "Локальная проверка запуска"));
+    let configs = state.0.lock().unwrap();
+    let mihomo = configs
+        .iter()
+        .find_map(|config| config.get("sever_mihomo"))
+        .unwrap();
+    let users = mihomo["authentication"].as_array().unwrap();
+    assert_eq!(users.len(), 2);
+    assert_ne!(users[0], users[1]);
+    for (index, outbound) in mihomo["proxies"].as_array().unwrap().iter().enumerate() {
+        let tag = outbound["name"].as_str().unwrap();
+        let (username, _) = users[index].as_str().unwrap().split_once(':').unwrap();
+        assert_eq!(username, tag);
+        assert_eq!(mihomo["rules"][index], format!("IN-USER,{tag},{tag}"));
+    }
+    assert_eq!(mihomo["rules"][2], "MATCH,REJECT");
+    let sing_box = configs
+        .iter()
+        .find(|config| config.get("sever_probe_sidecars").is_some())
+        .unwrap();
+    assert_eq!(
+        sing_box["sever_probe_sidecars"][0]["port"],
+        sing_box["outbounds"][1]["server_port"]
+    );
+}
+
+#[tokio::test]
+async fn android_selected_proxy_check_starts_the_candidate_when_disconnected() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let native_calls = calls.clone();
+    let host = Arc::new(AndroidHost {
+        call: Arc::new(move |method, args| match method {
+            "snapshot" => Ok(json!({"status":"disconnected"})),
+            "vault_encrypt" => Ok(args["data"].clone()),
+            "proxy_probe_start" => {
+                native_calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), args["id"].clone()));
+                let config: serde_json::Value =
+                    serde_json::from_str(args["config"].as_str().unwrap()).unwrap();
+                assert_eq!(config["inbounds"][0]["listen_port"], args["port"]);
+                assert_eq!(
+                    config["sever_xray"]["outbounds"][0]["settings"]["servers"][0]["address"],
+                    "proxy.example"
+                );
+                Err("Диагностика сервиса проверки".into())
+            }
+            "proxy_probe_stop" => {
+                native_calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), args["id"].clone()));
+                Ok(serde_json::Value::Null)
+            }
+            _ => Err("Unexpected Android operation".into()),
+        }),
+    });
+    let engine = Engine::new(dir.path().into(), host, Default::default())
+        .await
+        .unwrap();
+    let imported = engine
+        .dispatch("import", json!({"text":"trojan://fixture@proxy.example"}))
+        .await
+        .unwrap();
+    let key = imported["snapshot"]["selected"].as_str().unwrap();
+    engine
+        .dispatch("measure", json!({"selected":true}))
+        .await
+        .unwrap();
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.snapshot().await;
+            if snapshot["measuring"] == false {
+                break snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot["latency"][key]["error"],
+        "Диагностика сервиса проверки"
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "proxy_probe_start");
+    assert_eq!(calls[1].0, "proxy_probe_stop");
+    assert_eq!(calls[0].1, calls[1].1);
 }
 
 #[tokio::test]
@@ -770,11 +982,14 @@ async fn automatic_server_selection_skips_exclusions_and_saves_the_result() {
     engine
         .dispatch(
             "settings",
-            json!({"server_exclusions":[excluded_key]}),
+            json!({"server_exclusions":[excluded_key],"latency_method":"tcp"}),
         )
         .await
         .unwrap();
-    engine.dispatch("select_auto_server", json!({})).await.unwrap();
+    engine
+        .dispatch("select_auto_server", json!({}))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.snapshot().await["auto_selecting"] == true {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -835,6 +1050,76 @@ async fn automatic_server_selection_skips_exclusions_and_saves_the_result() {
         repo.state.settings.server_exclusions,
         [excluded_key.as_str().unwrap()]
     );
+}
+
+#[tokio::test]
+async fn automatic_server_selection_keeps_scope_and_uses_selected_proxy_method() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let mut repo = Repository::open(dir.path().into(), host.clone())
+        .await
+        .unwrap();
+    let mut state = State {
+        subscriptions: ["one", "two"]
+            .map(|id| Subscription {
+                id: id.into(),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let choices = [
+        (Some("one"), "Медленный"),
+        (Some("two"), "Быстрый"),
+        (None, "Ручной"),
+    ];
+    for (source, name) in choices {
+        let mut profile = parser::parse_uri("trojan://fixture@127.0.0.1:9", source).unwrap();
+        profile.name = name.into();
+        state.profiles.push(profile);
+    }
+    state.selected = Some(state.profiles[0].key());
+    let keys = state.profiles.iter().map(Profile::key).collect::<Vec<_>>();
+    repo.commit(state).await.unwrap();
+    drop(repo);
+
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(engine.snapshot().await["server_source"], "one");
+    for (source, expected, probed) in [
+        ("one", &keys[0], &keys[..1]),
+        ("manual", &keys[2], &keys[2..]),
+        ("all", &keys[1], &keys[..]),
+    ] {
+        host.probes.lock().unwrap().clear();
+        engine
+            .dispatch("set_server_source", json!({"source":source}))
+            .await
+            .unwrap();
+        engine
+            .dispatch("select_auto_server", json!({}))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let snapshot = engine.snapshot().await;
+                if snapshot["auto_selecting"] == false {
+                    break snapshot;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["auto_server_result"], expected.as_str());
+        assert_eq!(result["server_source"], source);
+        assert_eq!(*host.probes.lock().unwrap(), probed);
+    }
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    assert_eq!(repo.state.server_source(), "all");
 }
 
 #[tokio::test]

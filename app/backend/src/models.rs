@@ -255,10 +255,38 @@ pub struct State {
     pub selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_server_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_source: Option<String>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwdtt_device_id: Option<String>,
+}
+
+impl State {
+    pub fn valid_server_source(&self, source: &str) -> bool {
+        matches!(source, "all" | "manual") || self.subscriptions.iter().any(|s| s.id == source)
+    }
+
+    pub fn server_source(&self) -> &str {
+        if let Some(source) = self
+            .server_source
+            .as_deref()
+            .filter(|s| self.valid_server_source(s))
+        {
+            return source;
+        }
+        if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| Some(p.key()) == self.selected)
+        {
+            return profile.source_id.as_deref().unwrap_or("manual");
+        }
+        self.subscriptions
+            .first()
+            .map_or("manual", |source| source.id.as_str())
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Rejection {

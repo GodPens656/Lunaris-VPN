@@ -50,6 +50,33 @@ def prepare_android_source(package):
     end = code.index('\tif len(os.Args) == 3 && os.Args[1] == "-csqtt-config"', start)
     main.write_text(code[:start] + code[end:], encoding="utf-8", newline="\n")
     (package / "mrtt_bridge.go").unlink()
+    (package / "lunaris_network_android.go").write_text(
+        """package main
+
+/*
+#cgo LDFLAGS: -landroid
+#include <android/multinetwork.h>
+*/
+import "C"
+
+import (
+    "log"
+    "os"
+    "strconv"
+)
+
+// A separately exec'd carrier does not share the VPN service's network binding.
+func init() {
+    if value := os.Getenv("LUNARIS_QWDTT_NETWORK"); value != "" {
+        handle, err := strconv.ParseUint(value, 10, 64)
+        if err != nil || handle == 0 || C.android_setprocnetwork(C.net_handle_t(handle)) != 0 {
+            log.Fatal("[qWDTT] Cannot bind carrier to the physical network")
+        }
+    }
+}
+""",
+        encoding="utf-8", newline="\n",
+    )
 
 
 def build(target, ndk):

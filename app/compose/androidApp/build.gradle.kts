@@ -1,0 +1,64 @@
+plugins {
+    id("com.android.application")
+    kotlin("android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val repository = rootDir.resolve("../..").canonicalFile
+val native = repository.resolve("app/plugins/lunaris-native/android")
+val branding = tasks.register<Copy>("generateLauncherIcon") {
+    from(repository.resolve("src/assets/icon_android.png"))
+    into(layout.buildDirectory.dir("launcher/drawable-nodpi"))
+    rename { "lunaris.png" }
+}
+
+android {
+    namespace = "dev.sever.client"
+    compileSdk = 36
+    defaultConfig {
+        applicationId = "dev.sever.sever_client"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = providers.gradleProperty("lunaris.androidVersionCode").get().toInt()
+        versionName = providers.gradleProperty("lunaris.version").get()
+        ndk { abiFilters.add("arm64-v8a") }
+    }
+    buildTypes {
+        release { signingConfig = signingConfigs.getByName("debug") }
+    }
+    sourceSets["main"].apply {
+        res.srcDir(native.resolve("src/main/res"))
+        res.srcDir(layout.buildDirectory.dir("launcher"))
+        assets.srcDir(native.resolve("src/main/assets"))
+        jniLibs.srcDir(native.resolve("src/main/jniLibs"))
+        jniLibs.srcDir(layout.buildDirectory.dir("rust-jni"))
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += setOf("**/libxray.so", "**/liblunaris_mihomo.so", "**/libqwdtt.so")
+        }
+    }
+}
+
+kotlin {
+    jvmToolchain(17)
+    sourceSets.named("main") {
+        kotlin.srcDir(native.resolve("src/main/java"))
+        kotlin.exclude("**/LunarisPlugin.kt")
+    }
+}
+
+tasks.named("preBuild") { dependsOn(branding) }
+
+dependencies {
+    implementation(project(":ui"))
+    implementation("androidx.activity:activity:1.10.1")
+    implementation("org.jetbrains.compose.ui:ui:1.9.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation(files(native.resolve("libs/libbox.aar")))
+}

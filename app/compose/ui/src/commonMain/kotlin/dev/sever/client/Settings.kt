@@ -1,0 +1,189 @@
+package dev.sever.client
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+internal fun LazyListScope.settings(model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long) {
+    item("connection") {
+        SettingsSection("Подключение", Glyph.Shield) {
+            if (platform.desktop) SettingPicker(model, "Режим", "mode", connectionModes)
+            val cores = listOf("sing-box" to "sing-box / Xray", "mihomo" to "Mihomo")
+            SettingPicker(model, "Ядро", "core", if (platform.desktop) cores + ("xray" to "Xray") else cores)
+            if (platform.desktop) {
+                TextSetting(model, "Порт прокси", "mixed_port", numeric = true)
+                TextSetting(model, "Порт управления", "api_port", numeric = true)
+            }
+            Toggle(model, "Поддержка IPv6", "ipv6")
+            Toggle(model, "Проверять HTTPS при подключении", "verify_connection")
+            SettingPicker(model, "Метод проверки серверов", "latency_method", probeMethods,
+                !state.flag("auto_selecting") || state.text("status") != "connecting")
+            TextSetting(model, "Адрес проверки HTTPS", "probe_url")
+            if (platform.desktop) {
+                TextSetting(model, "Путь к sing-box (необязательно)", "core_path")
+                TextSetting(model, "Путь к Mihomo (необязательно)", "mihomo_path")
+                Caption("Для режима TUN запустите приложение от имени администратора.")
+            }
+        }
+    }
+    item("routing") {
+        SettingsSection("Маршрутизация", Glyph.Routing) {
+            Toggle(model, "Напрямую для доменов .ru, .su и .рф", "bypass_russian_domains")
+            var entry by rememberSaveable { mutableStateOf(model.settings.strings("bypass_domains").joinToString("\n")) }
+            Caption("Свои домены в обход VPN")
+            ChromeField(entry, {
+                entry = it
+                model.save("bypass_domains", strings(it.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()), true)
+            }, "example.com\nпример.рф", minLines = 5, maxLines = 7, invalid = "bypass_domains" in model.settingsErrors)
+            Caption(model.settingsErrors["bypass_domains"]
+                ?: "По одному домену на строку, без https:// и путей. Домен и его поддомены будут открываться напрямую.")
+        }
+    }
+    item("servers") {
+        SettingsSection("Серверы", Glyph.Servers) {
+            Toggle(model, "Автоподбор VPN-сервера", "auto_server")
+            Toggle(model, "Автосортировка по пингу", "auto_sort_ping")
+            val sourceNames = state.objects("subscriptions").associate { it.text("id") to it.text("name") }
+            Exclusions(model, "Исключения автоподбора", "server_exclusions", state.objects("profiles").map {
+                it.text("key").orEmpty() to (it.text("name").orEmpty() + " · " + (sourceNames[it.text("source_id")] ?: "Вручную"))
+            })
+        }
+    }
+    if (platform.desktop) item("tray") {
+        SettingsSection("Окно и трей", Glyph.Tray) {
+            Toggle(model, "Сворачивать в трей", "minimize_to_tray")
+            Toggle(model, "Оставлять в трее при закрытии окна", "close_to_tray")
+        }
+    }
+    item("dns") {
+        SettingsSection("DNS", Glyph.Servers) {
+            val presets = state.objects("dns_presets")
+            val keys = listOf("dns_server", "bootstrap_dns", "dns_tls_name")
+            var custom by remember { mutableStateOf(false) }
+            val preset = presets.firstOrNull { preset -> keys.all { model.settings.text(it) == preset.text(it) } }
+            Picker("DNS-сервис", if (custom) "custom" else preset?.text("id") ?: "custom",
+                presets.map { it.text("id").orEmpty() to it.text("label").orEmpty() } + ("custom" to "Свой вариант")) { id ->
+                custom = id == "custom"
+                presets.find { it.text("id") == id }?.let { entry ->
+                    model.save(JsonObject(keys.associateWith { JsonPrimitive(entry.text(it).orEmpty()) }))
+                }
+            }
+            SettingPicker(model, "Протокол DNS", "dns_kind", listOf("https" to "HTTPS", "tls" to "TLS", "udp" to "UDP"))
+            if (custom || preset == null) {
+                TextSetting(model, "IP-адрес DNS", "dns_server")
+                TextSetting(model, "Bootstrap DNS", "bootstrap_dns")
+                TextSetting(model, "TLS-имя DNS", "dns_tls_name")
+            }
+            Toggle(model, "Автоподбор DNS", "auto_dns")
+            state.text("active_dns")?.let { active -> Caption("Активный DNS · " +
+                (presets.find { it.text("id") == active }?.text("label") ?: active)) }
+            Exclusions(model, "Исключения DNS", "dns_exclusions",
+                presets.map { it.text("id").orEmpty() to it.text("label").orEmpty() })
+        }
+    }
+    item("subscription-updates") {
+        SettingsSection("Обновление подписок", Glyph.Link) {
+            Toggle(model, "Обновлять подписки при запуске", "update_on_start")
+            TextSetting(model, "Интервал обновления подписок, минуты", "update_minutes", numeric = true,
+                help = "0 отключает автоматическое обновление.")
+        }
+    }
+    item("app-updates") {
+        SettingsSection("Обновление приложения", Glyph.Refresh) {
+            ChromeButton(if (model.updateChecking) "Проверяем…" else "Проверить обновление",
+                { model.checkUpdates(true, now()) }, enabled = !model.updateChecking)
+            Caption("Версия " + state.text("version").orEmpty())
+        }
+    }
+    item("settings-note") { Caption("Настройки сохраняются автоматически.", Modifier.padding(top = 5.dp)) }
+}
+
+@Composable
+private fun SettingsSection(title: String, glyph: Glyph, content: @Composable ColumnScope.() -> Unit) {
+    val look = LocalChrome.current
+    var open by rememberSaveable { mutableStateOf(false) }
+    ChromeSurface(Modifier.fillMaxWidth()) {
+        Column {
+            val angle by animateFloatAsState(if (open) 180f else 0f, tween(190))
+            Row(Modifier.fillMaxWidth().chromeClick(role = Role.Button) { open = !open }
+                .heightIn(min = 60.dp).padding(horizontal = 18.dp, vertical = 11.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                LineIcon(glyph, color = look.accentInk)
+                Text(title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.graphicsLayer { rotationZ = angle }) {
+                    LineIcon(Glyph.Chevron, 17.dp, look.muted)
+                }
+            }
+            AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+                Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingPicker(model: LunarisModel, label: String, key: String,
+    options: List<Pair<String, String>>, enabled: Boolean = true) {
+    Picker(label, model.settings.text(key).orEmpty(), options, enabled = enabled) { model.save(key, JsonPrimitive(it)) }
+}
+
+@Composable
+private fun Toggle(model: LunarisModel, label: String, key: String) {
+    val checked = model.settings.flag(key)
+    Row(Modifier.fillMaxWidth().chromeToggle(checked) { model.save(key, JsonPrimitive(it)) }
+        .heightIn(min = 34.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+        Checkbox(checked, onCheckedChange = null, modifier = Modifier.size(22.dp))
+        Text(label, fontSize = 13.sp, lineHeight = 17.sp)
+    }
+}
+
+@Composable
+private fun TextSetting(model: LunarisModel, label: String, key: String, numeric: Boolean = false, help: String? = null) {
+    var invalidNumber by remember(key) { mutableStateOf<String?>(null) }
+    val value = invalidNumber ?: model.settings.text(key).orEmpty()
+    val error = if (invalidNumber != null) "Введите целое число." else model.settingsErrors[key]
+    Caption(label)
+    ChromeField(value, {
+        val next: JsonElement? = if (numeric) it.toIntOrNull()?.let(::JsonPrimitive) else JsonPrimitive(it)
+        invalidNumber = if (next == null) it else null
+        if (next != null) model.save(key, next, true)
+    }, "", invalid = error != null, keyboard = KeyboardOptions(keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text))
+    if (error != null) Text(error, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+    else if (help != null) Caption(help)
+}
+
+@Composable
+private fun Exclusions(model: LunarisModel, label: String, key: String, options: List<Pair<String, String>>) {
+    val selected = model.settings.strings(key)
+    Picker(label, "", options.filterNot { it.first in selected }) {
+        model.save(key, strings(selected + it))
+    }
+    selected.forEach { id ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(options.firstOrNull { it.first == id }?.second ?: "Недоступный сервер", Modifier.weight(1f))
+            TextButton(onClick = { model.save(key, strings(selected - id)) }) { Text("Убрать") }
+        }
+    }
+}

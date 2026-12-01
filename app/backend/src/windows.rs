@@ -415,6 +415,40 @@ pub fn free_port(excluded: &[u16]) -> Result<u16> {
     }
     Err("Не удалось выбрать свободный TCP/UDP-порт.".into())
 }
+
+static PROBE_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+struct ProbePort(u16);
+
+impl ProbePort {
+    fn reserve(excluded: &[u16]) -> Result<Self> {
+        let mut reserved = PROBE_PORTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let unavailable = [reserved.as_slice(), excluded].concat();
+        let port = free_port(&unavailable)?;
+        reserved.push(port);
+        Ok(Self(port))
+    }
+}
+
+impl Drop for ProbePort {
+    fn drop(&mut self) {
+        let mut reserved = PROBE_PORTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reserved.retain(|port| *port != self.0);
+    }
+}
+
+struct ProbeDirectory(PathBuf);
+
+impl Drop for ProbeDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 enum CoreApi {
     FlClash(flclash::Core),
     Xray {
@@ -798,13 +832,15 @@ impl WindowsHost {
         if !exe.is_file() {
             return Err("Ядро qWDTT отсутствует в комплекте приложения.".into());
         }
-        let socks_port = free_port(&[settings.mixed_port, settings.api_port])?;
+        let socks = ProbePort::reserve(&[settings.mixed_port, settings.api_port])?;
+        let socks_port = socks.0;
         let udp_port = std::net::UdpSocket::bind(("127.0.0.1", 0))
             .and_then(|socket| socket.local_addr())
             .map_err(|_| "Не удалось выделить UDP-порт для qWDTT.")?
             .port();
         let password = secret();
         let mut config = qwdtt::bridge(profile, &settings.bootstrap_dns, &password)?;
+        config["probe_only"] = json!(self.probe);
         config["listen"] = json!(format!("127.0.0.1:{udp_port}"));
         config["socks"] = json!(format!("127.0.0.1:{socks_port}"));
         let path = session.config(&self.directory, "qwdtt", &config, &self.log)?;
@@ -923,7 +959,8 @@ impl WindowsHost {
             } else if let Some(mut config) =
                 config::xray_for_sing_box(p, &secret, s, hosts.as_ref())?
             {
-                let port = free_port(&[s.mixed_port, s.api_port])?;
+                let reserved = ProbePort::reserve(&[s.mixed_port, s.api_port])?;
+                let port = reserved.0;
                 config["inbounds"][0]["port"] = json!(port);
                 let adjacent = exe.parent().unwrap_or(&self.assets).join("xray.exe");
                 let xray = if adjacent.is_file() {
@@ -1284,22 +1321,38 @@ impl Host for WindowsHost {
         }
         Ok(())
     }
+    async fn probe_active(&self, settings: &Settings) -> Latency {
+        let mut connection = self.session.lock().await.http_check_proxy.subscribe();
+        let port = *connection.borrow_and_update();
+        let Some(port) = port else {
+            return Latency::error("VPN уже отключён");
+        };
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        tokio::select! {
+            biased;
+            _ = connection.changed() => Latency::error("Подключение изменилось во время проверки"),
+            result = latency::proxy_get(&settings.probe_url, &proxy_url, None) => result,
+        }
+    }
     async fn probe(&self, p: &Profile, s: &Settings) -> Latency {
-        let directory = self
-            .directory
-            .join(format!("probe-{}", uuid::Uuid::new_v4()));
+        let directory = ProbeDirectory(
+            self.directory
+                .join(format!("probe-{}", uuid::Uuid::new_v4())),
+        );
         let mut settings = s.clone();
         settings.mode = "proxy".into();
-        let Ok(port) = free_port(&[]) else {
+        settings.bypass_russian_domains = false;
+        settings.bypass_domains.clear();
+        let Ok(mixed) = ProbePort::reserve(&[]) else {
             return Latency::error("Нет свободного порта");
         };
-        settings.mixed_port = port;
-        let Ok(port) = free_port(&[port]) else {
+        settings.mixed_port = mixed.0;
+        let Ok(api) = ProbePort::reserve(&[]) else {
             return Latency::error("Нет свободного порта");
         };
-        settings.api_port = port;
+        settings.api_port = api.0;
         let host = WindowsHost::isolated_probe(
-            directory.clone(),
+            directory.0.clone(),
             self.assets.clone(),
             Arc::new(std::sync::Mutex::new(Default::default())),
         );
@@ -1310,9 +1363,9 @@ impl Host for WindowsHost {
         })
         .await;
         let _ = host.disconnect().await;
-        let _ = fs::remove_dir(&directory);
         match result {
             Ok(Ok(result)) => result,
+            Ok(Err(error)) if p.protocol() == "qwdtt" => Latency::error(&error),
             _ => Latency::error("Прокси сервера недоступен"),
         }
     }

@@ -9,28 +9,30 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Message
 import android.os.Messenger
-import android.os.RemoteException
+import android.os.ParcelFileDescriptor
+import java.io.File
 
-/** Owns the binding to a proxy-only core for one measurement. Runs on the UI looper. */
+/** Owns one proxy-only core lease per engine. Runs on the UI looper. */
 internal class ProxyProbeBinding(private val context: Context, private val handler: Handler) {
-    private var active: Session? = null
+    private val active = mutableMapOf<Boolean, Session>()
     private val cancelled = LinkedHashSet<String>()
 
-    fun start(id: String, config: String, url: String, port: Int, mihomo: Boolean, qwdtt: Boolean, ready: (Boolean) -> Unit) {
-        if (cancelled.remove(id)) { ready(false); return }
-        close()
+    fun start(id: String, config: String, url: String, mihomo: Boolean, qwdtt: Boolean, ready: (String?) -> Unit) {
+        if (cancelled.remove(id)) { ready("Проверка отменена"); return }
+        active[mihomo]?.let { close(it, "Проверка заменена новым запуском") }
         val type = if (mihomo) MihomoProxyProbeService::class.java else SingBoxProxyProbeService::class.java
-        val session = Session(id, config, url, port, ready)
-        active = session
+        val session = Session(id, mihomo, config, url, ready)
+        active[mihomo] = session
         session.bound = runCatching {
             context.bindService(Intent(context, type), session, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
-        if (session.bound) handler.postDelayed(session.timeout, if (qwdtt) 125_000 else 24_000)
-        else close()
+        if (session.bound) handler.postDelayed(session.timeout, if (qwdtt) 136_000 else 30_000)
+        else close(session)
     }
 
     fun stop(id: String) {
-        if (active?.id == id) close()
+        val session = active.values.firstOrNull { it.id == id }
+        if (session != null) close(session)
         else {
             // A cancellation can arrive before a queued start reaches the UI looper.
             cancelled.add(id)
@@ -38,58 +40,76 @@ internal class ProxyProbeBinding(private val context: Context, private val handl
         }
     }
 
-    fun close() {
-        val session = active ?: return
-        active = null
-        session.close()
+    fun close() = active.values.toList().forEach { close(it) }
+
+    private fun close(session: Session, reason: String = "Не удалось запустить прокси-сервис Android") {
+        if (active[session.mihomo] !== session) return
+        active.remove(session.mihomo)
+        session.close(reason)
     }
 
     private inner class Session(
-        val id: String, config: String, url: String, port: Int, private var ready: ((Boolean) -> Unit)?,
+        val id: String, val mihomo: Boolean, private var config: String?, private val url: String,
+        private var ready: ((String?) -> Unit)?,
     ) : ServiceConnection {
         var bound = false
         private var service: Messenger? = null
-        private val payload = Bundle().apply {
-            putString("id", id)
-            putString("config", config)
-            putString("probe_url", url)
-            putInt("port", port)
+        val timeout = Runnable {
+            close(this, "Истекло время запуска прокси-сервиса Android")
         }
-        val timeout = Runnable { if (active === this) this@ProxyProbeBinding.close() }
         private val reply = Messenger(Handler(handler.looper) { message ->
-            if (active === this && message.what == READY) {
+            if (active[mihomo] === this && message.what == READY) {
                 handler.removeCallbacks(timeout)
-                if (message.arg1 == 1) report(true) else this@ProxyProbeBinding.close()
+                if (message.arg1 == 1) report(null)
+                else close(this, message.data.getString("error") ?: "Прокси-сервис Android остановился")
             }
             true
         })
 
-        private fun report(success: Boolean) {
+        private fun report(error: String?) {
             val callback = ready
             ready = null
-            callback?.invoke(success)
+            callback?.invoke(error)
         }
 
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (active !== this) return
+            if (active[mihomo] !== this) return
+            val document = config ?: return
+            config = null
             try {
-                service = Messenger(binder).also { core ->
-                    core.send(Message.obtain(null, START).apply { data = payload; replyTo = reply })
+                val file = File.createTempFile("probe-", ".json", context.cacheDir)
+                try {
+                    file.writeText(document)
+                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                        file.delete()
+                        service = Messenger(binder).also { core ->
+                            core.send(Message.obtain(null, START).apply {
+                                data = Bundle().apply {
+                                    putString("id", id)
+                                    putString("probe_url", url)
+                                    putParcelable("config", descriptor)
+                                }
+                                replyTo = reply
+                            })
+                        }
+                    }
+                } finally {
+                    file.delete()
                 }
-            } catch (_: RemoteException) { this@ProxyProbeBinding.close() }
+            } catch (_: Exception) { close(this) }
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            if (active === this) this@ProxyProbeBinding.close()
+            close(this)
         }
         override fun onBindingDied(name: ComponentName) = onServiceDisconnected(name)
         override fun onNullBinding(name: ComponentName) = onServiceDisconnected(name)
 
-        fun close() {
+        fun close(reason: String) {
             handler.removeCallbacks(timeout)
             runCatching { service?.send(Message.obtain(null, STOP).apply { data.putString("id", id) }) }
-            if (bound) context.unbindService(this)
-            report(false)
+            if (bound) runCatching { context.unbindService(this) }
+            report(reason)
         }
     }
 

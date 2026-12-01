@@ -108,7 +108,7 @@ fn sing_box_config(
         .map(|h| json!({"type":"hosts","tag":"bootstrap","predefined":h}))
         .unwrap_or_else(|| json!({"type":"udp","tag":"bootstrap","server":settings.bootstrap_dns}));
     Ok(
-        json!({"log":{"level":"info","timestamp":false},"dns":{"servers":[bootstrap,remote],"final":"remote","strategy":if settings.ipv6{"prefer_ipv4"}else{"ipv4_only"}},"inbounds":inbounds,"outbounds":[proxy,direct],"route":{"auto_detect_interface":settings.mode=="tun","default_domain_resolver":"bootstrap","final":"proxy","rules":rules},"experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{}",settings.api_port),"secret":secret}}}),
+        json!({"log":{"level":"info","timestamp":false},"dns":{"servers":[bootstrap,remote],"final":"remote","strategy":if settings.ipv6 && p.protocol() != "qwdtt" {"prefer_ipv4"}else{"ipv4_only"}},"inbounds":inbounds,"outbounds":[proxy,direct],"route":{"auto_detect_interface":settings.mode=="tun","default_domain_resolver":"bootstrap","final":"proxy","rules":rules},"experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{}",settings.api_port),"secret":secret}}}),
     )
 }
 pub fn xray(
@@ -557,6 +557,182 @@ pub fn android_proxy_probe(
         config["inbounds"][0]["users"] = json!([{"username":"lunaris","password":password}]);
     }
     Ok(config)
+}
+
+pub(crate) struct AndroidProbe {
+    pub key: String,
+    pub port: u16,
+    pub username: String,
+    pub sidecar: Option<(u16, bool)>,
+}
+
+pub(crate) struct AndroidProbeGroup {
+    pub config: Value,
+    pub password: String,
+    pub probes: Vec<AndroidProbe>,
+}
+
+pub(crate) fn android_probe_batch(
+    candidates: Vec<(String, Profile)>,
+    settings: &Settings,
+    results: &tokio::sync::mpsc::UnboundedSender<(String, crate::latency::Latency)>,
+) -> (Option<AndroidProbeGroup>, Option<AndroidProbeGroup>) {
+    let password = crate::engine::secret();
+    let mut settings = settings.clone();
+    let mut reserved = Vec::new();
+    let mut port = || -> Result<u16> {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "Нет свободного порта")?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| "Нет свободного порта")?
+            .port();
+        reserved.push(listener);
+        Ok(port)
+    };
+    let mut mihomo: Option<AndroidProbeGroup> = None;
+    let mut sing_box = None;
+    let api_port = port();
+    let mixed_port = port();
+    let api_secret = crate::engine::secret();
+    for (index, (key, profile)) in candidates.into_iter().enumerate() {
+        let added = (|| -> Result<()> {
+            settings.api_port = *api_port.as_ref().map_err(Clone::clone)?;
+            settings.mixed_port = *mixed_port.as_ref().map_err(Clone::clone)?;
+            let mut config = android_proxy_probe(&profile, &settings, &api_secret, &password)?;
+            let tag = format!("probe-{index}");
+            let mut probe = AndroidProbe {
+                key: key.clone(),
+                port: settings.mixed_port,
+                username: "lunaris".to_owned(),
+                sidecar: None,
+            };
+            if let Some(mut doc) = config
+                .as_object_mut()
+                .and_then(|doc| doc.remove("sever_mihomo"))
+            {
+                probe.port = match &mihomo {
+                    Some(group) => group.probes[0].port,
+                    None => settings.mixed_port,
+                };
+                let mut proxy = doc["proxies"][0].clone();
+                let group = mihomo.get_or_insert_with(|| {
+                    doc["mixed-port"] = json!(probe.port);
+                    doc["external-controller"] = json!("");
+                    doc["authentication"] = json!([]);
+                    doc["proxies"] = json!([]);
+                    doc["dns"]["nameserver"] = doc["dns"]["proxy-server-nameserver"].clone();
+                    doc["rules"] = json!([]);
+                    AndroidProbeGroup {
+                        config: json!({"sever_mihomo":doc}),
+                        password: password.clone(),
+                        probes: Vec::new(),
+                    }
+                });
+                let doc = &mut group.config["sever_mihomo"];
+                probe.username = tag.clone();
+                proxy["name"] = json!(tag);
+                doc["proxies"].as_array_mut().unwrap().push(proxy);
+                doc["authentication"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!("{tag}:{password}")));
+                doc["rules"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!("IN-USER,{tag},{tag}")));
+                group.probes.push(probe);
+            } else {
+                let mut outbound = config["outbounds"][0].clone();
+                let mut inbound = config["inbounds"][0].clone();
+                probe.port = port()?;
+                inbound["listen_port"] = json!(probe.port);
+                let mut remote_dns = config["dns"]["servers"][1].clone();
+                let sidecar =
+                    if let Some(doc) = config.as_object_mut().unwrap().remove("sever_qwdtt") {
+                        Some((doc, true))
+                    } else {
+                        config
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("sever_xray")
+                            .map(|doc| (doc, false))
+                    };
+                let sidecar = if let Some((mut doc, qwdtt)) = sidecar {
+                    let sidecar_port = port()?;
+                    outbound["server_port"] = json!(sidecar_port);
+                    if qwdtt {
+                        doc["socks"] = json!(format!("127.0.0.1:{sidecar_port}"));
+                    } else {
+                        doc["inbounds"][0]["port"] = json!(sidecar_port);
+                    }
+                    probe.sidecar = Some((sidecar_port, qwdtt));
+                    Some(json!({"qwdtt":qwdtt,"port":sidecar_port,"config":doc}))
+                } else {
+                    None
+                };
+                let group = sing_box.get_or_insert_with(|| {
+                    config["inbounds"] = json!([]);
+                    config["outbounds"] = json!([config["outbounds"][1]]);
+                    config["route"]["final"] = json!("direct");
+                    config["dns"]["servers"].as_array_mut().unwrap().truncate(1);
+                    config["dns"]["final"] = json!("bootstrap");
+                    config["dns"]["strategy"] = json!(if settings.ipv6 {
+                        "prefer_ipv4"
+                    } else {
+                        "ipv4_only"
+                    });
+                    config["dns"]["rules"] = json!([]);
+                    config["sever_probe_sidecars"] = json!([]);
+                    AndroidProbeGroup {
+                        config,
+                        password: password.clone(),
+                        probes: Vec::new(),
+                    }
+                });
+                let in_tag = format!("{tag}-in");
+                let dns_tag = format!("{tag}-dns");
+                inbound["tag"] = json!(in_tag);
+                outbound["tag"] = json!(tag);
+                remote_dns["tag"] = json!(dns_tag);
+                remote_dns["detour"] = json!(tag);
+                let doc = &mut group.config;
+                doc["inbounds"].as_array_mut().unwrap().push(inbound);
+                doc["outbounds"].as_array_mut().unwrap().push(outbound);
+                doc["dns"]["servers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(remote_dns);
+                let mut dns_rule = json!({"inbound":[in_tag],"action":"route","server":dns_tag});
+                if profile.protocol() == "qwdtt" {
+                    dns_rule["strategy"] = json!("ipv4_only");
+                }
+                doc["dns"]["rules"].as_array_mut().unwrap().push(dns_rule);
+                doc["route"]["rules"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"inbound":[in_tag],"action":"route","outbound":tag}));
+                if let Some(sidecar) = sidecar {
+                    doc["sever_probe_sidecars"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(sidecar);
+                }
+                group.probes.push(probe);
+            }
+            Ok(())
+        })();
+        if let Err(error) = added {
+            let _ = results.send((key, crate::latency::Latency::error(&error)));
+        }
+    }
+    if let Some(group) = &mut mihomo {
+        group.config["sever_mihomo"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("MATCH,REJECT"));
+    }
+    (mihomo, sing_box)
 }
 
 fn android_config(
