@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     net::windows::named_pipe::ServerOptions,
     process::{Child, Command},
     sync::{watch, Mutex},
@@ -515,22 +515,25 @@ impl Session {
         self.state = CoreState::default();
         Ok(())
     }
-    async fn spawn(&mut self, exe: &Path, args: &[&str], log: &Log) -> Result<()> {
-        // The carrier logs provider diagnostics that can contain temporary credentials.
-        let output = || {
-            if exe
-                .file_name()
-                .is_some_and(|name| name == qwdtt::WINDOWS_CORE)
-            {
-                std::process::Stdio::null()
-            } else {
-                std::process::Stdio::piped()
-            }
+    async fn spawn(
+        &mut self,
+        exe: &Path,
+        args: &[&str],
+        log: &Log,
+    ) -> Result<Option<watch::Receiver<Option<&'static str>>>> {
+        let carrier = exe
+            .file_name()
+            .is_some_and(|name| name == qwdtt::WINDOWS_CORE);
+        let (diagnostics, receiver) = if carrier {
+            let (sender, receiver) = watch::channel(None);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
         };
         let mut child = command(exe)
             .args(args)
-            .stdout(output())
-            .stderr(output())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|_| "Не удалось запустить процесс ядра.")?;
         self.job
@@ -538,25 +541,15 @@ impl Session {
             .ok_or("Job Object не создан.")?
             .assign(child.id().ok_or("Процесс ядра завершился.")?)?;
         if let Some(stdout) = child.stdout.take() {
-            let log = log.clone();
-            self.readers.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    log.lock().unwrap_or_else(|e| e.into_inner()).add(&line);
-                }
-            }));
+            self.readers
+                .push(read_core_output(stdout, log.clone(), diagnostics.clone()));
         }
         if let Some(stderr) = child.stderr.take() {
-            let log = log.clone();
-            self.readers.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    log.lock().unwrap_or_else(|e| e.into_inner()).add(&line);
-                }
-            }));
+            self.readers
+                .push(read_core_output(stderr, log.clone(), diagnostics));
         }
         self.children.push(child);
-        Ok(())
+        Ok(receiver)
     }
     fn config(
         &mut self,
@@ -628,6 +621,31 @@ impl Session {
             duration: self.started.map_or(0, |time| time.elapsed().as_secs()),
         })
     }
+}
+
+fn read_core_output(
+    stream: impl AsyncRead + Send + Unpin + 'static,
+    log: Log,
+    diagnostics: Option<watch::Sender<Option<&'static str>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(sender) = &diagnostics {
+                if let Some(error) = qwdtt::startup_error(&line) {
+                    sender.send_if_modified(|previous| {
+                        if previous.is_some() {
+                            return false;
+                        }
+                        *previous = Some(error);
+                        true
+                    });
+                }
+            } else {
+                log.lock().unwrap_or_else(|e| e.into_inner()).add(&line);
+            }
+        }
+    })
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -844,16 +862,21 @@ impl WindowsHost {
         config["listen"] = json!(format!("127.0.0.1:{udp_port}"));
         config["socks"] = json!(format!("127.0.0.1:{socks_port}"));
         let path = session.config(&self.directory, "qwdtt", &config, &self.log)?;
-        session
+        let mut diagnostics = session
             .spawn(&exe, &["-config", &path.to_string_lossy()], &self.log)
-            .await?;
-        let deadline = Instant::now() + Duration::from_secs(120);
+            .await?
+            .ok_or("Не удалось отследить запуск qWDTT.")?;
+        let deadline = Instant::now() + qwdtt::STARTUP_TIMEOUT;
         loop {
+            if let Some(error) = *diagnostics.borrow() {
+                return Err(error.into());
+            }
             if !session.alive() {
-                return Err(
-                    "Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков."
-                        .into(),
-                );
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(150), diagnostics.changed()).await;
+                return Err(diagnostics.borrow().unwrap_or(
+                    "Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков.",
+                ).into());
             }
             if tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
                 .await
@@ -863,7 +886,7 @@ impl WindowsHost {
                 return Ok(config::sidecar(socks_port, &password));
             }
             if Instant::now() >= deadline {
-                return Err("Ядро qWDTT не подтвердило подключение за 120 секунд.".into());
+                return Err("qWDTT не получил конфигурацию туннеля за 120 секунд. Проверьте адрес сервера и хеши VK-звонков.".into());
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
@@ -1264,7 +1287,15 @@ impl Host for WindowsHost {
     async fn connect(&self, p: &Profile, s: &Settings) -> Result<CoreState> {
         let mut session = self.session.lock().await;
         session.stop().await?;
-        match self.start(&mut session, p, s).await {
+        let start = self.start(&mut session, p, s);
+        let result = if p.protocol() == "qwdtt" {
+            tokio::time::timeout(qwdtt::STARTUP_TIMEOUT + Duration::from_secs(45), start)
+                .await
+                .unwrap_or_else(|_| Err("Истекло время запуска подключения qWDTT.".into()))
+        } else {
+            start.await
+        };
+        match result {
             Ok(s) => Ok(s),
             Err(e) => {
                 let cleanup = session.stop().await;
@@ -1396,6 +1427,21 @@ fn register_protocol(_directory: &Path) -> Result<()> {
         .set_value("", &command)
         .map_err(|_| "Не удалось зарегистрировать URL-протокол.".into())
 }
+pub(crate) fn application_data_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("LUNARIS_DATA_DIR") {
+        return PathBuf::from(path);
+    }
+    let configured = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\LunarisClient")
+        .and_then(|key| key.get_value::<String, _>("DataDirectory"))
+        .ok()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    configured.unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("SeverVPN")
+    })
+}
+
 pub fn import_from_args() -> bool {
     let args = std::env::args().collect::<Vec<_>>();
     if args.get(1).is_none_or(|v| v != "--import-link") {
@@ -1407,11 +1453,7 @@ pub fn import_from_args() -> bool {
     else {
         return true;
     };
-    let directory = std::env::var_os("LUNARIS_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("SeverVPN")
-        });
+    let directory = application_data_dir();
     let inbox = directory.join("imports");
     let save = || -> Result<()> {
         fs::create_dir_all(&inbox).map_err(|_| "Не удалось создать каталог импорта.")?;

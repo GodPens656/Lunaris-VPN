@@ -1,7 +1,13 @@
 package dev.sever.client
 
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.*
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,8 +36,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -40,10 +44,12 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.TextStyle
@@ -51,57 +57,60 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import dev.sever.client.resources.Res
-import dev.sever.client.resources.lunaris_flags
-import org.jetbrains.compose.resources.imageResource
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.roundToInt
+import kotlin.math.exp
+
+internal enum class GlassEffect(val id: String, val title: String) {
+    Off("none", "Нет"), Light("half", "Liquid Glass"), Full("full", "Liquid Glass с размытием"),
+}
 
 internal data class Chrome(
     val theme: String,
     val dark: Boolean,
     val accent: Color,
+    val effect: GlassEffect = GlassEffect.Light,
+    val iconWidth: Float = 1.55f,
 ) {
-    val glass = theme == "glass"
+    val glass = effect != GlassEffect.Off
+    val violet = theme == "glass"
     val radius = if (theme == "simple") 12.dp else if (glass) 26.dp else 22.dp
     val ink = when {
-        glass && dark -> Color(0xFFF0EFFF)
-        glass -> Color(0xFF23243C)
+        violet && dark -> Color(0xFFF0EFFF)
+        violet -> Color(0xFF23243C)
         dark -> Color(0xFFF0F5F1)
         else -> Color(0xFF19312C)
     }
     val muted = when {
-        glass && dark -> Color(0xFFB2B3CE)
-        glass -> Color(0xFF5C5E76)
+        violet && dark -> Color(0xFFB2B3CE)
+        violet -> Color(0xFF5C5E76)
         dark -> Color(0xFFAABBB0)
         else -> Color(0xFF596D66)
     }
     val base = when {
         theme == "amoled" -> Color.Black
-        glass && dark -> Color(0xFF111422)
-        glass -> Color(0xFFEDEFF9)
+        violet && dark -> Color(0xFF111422)
+        violet -> Color(0xFFEDEFF9)
         dark -> Color(0xFF101D19)
         else -> Color(0xFFEEF4F1)
     }
-    val panel = when {
-        glass && dark -> Color(0x99212437)
-        glass -> Color(0x8FF6F7FF)
+    private val solidPanel = when {
+        violet && dark -> Color(0xFF212437)
+        violet -> Color(0xFFF6F7FF)
         theme == "amoled" -> Color(0xFF090D0B)
         theme == "simple" -> base
         dark -> Color(0xFF172622)
         else -> Color.White
     }
+    val panel = if (glass) solidPanel.copy(alpha = if (dark) 0.60f else 0.56f) else solidPanel
     val field = when {
-        glass && dark -> Color(0x33A7ABED)
+        violet && glass && dark -> Color(0x33A7ABED)
+        glass && dark -> accent.copy(alpha = 0.17f)
         glass -> Color(0xAEFFFFFF)
+        violet && dark -> Color(0xFF30344B)
+        violet -> Color(0xFFFFFBFF)
         dark -> Color(0xFF24352E)
         else -> Color(0xFFE6EFEB)
     }
@@ -109,27 +118,32 @@ internal data class Chrome(
         if (dark) Color(0x36BFC0ED) else Color(0x28525D86)
     } else if (dark) Color(0xFF2D4037) else Color(0xFFD9E5DF)
     val popup = if (glass) {
-        if (dark) Color(0xF2222539) else Color(0xF5F5F6FF)
-    } else panel
+        solidPanel.copy(alpha = if (dark) 0.95f else 0.96f)
+    } else solidPanel
     val shine = if (dark) Color(0x42868AC9) else Color(0xCBFFFFFF)
-    val lens = if (dark) Color(0x80524591) else Color(0xBFD9D3FF)
+    val lens = if (violet) {
+        if (dark) Color(0x80524591) else Color(0xBFD9D3FF)
+    } else lerp(base, accent, if (dark) 0.35f else 0.16f)
     val accentInk = if (dark) accent else lerp(accent, ink, 0.22f)
-    val primary = if (glass && dark) lerp(accent, Color(0xFF392A65), 0.48f) else accent
+    val primary = if (violet && dark) lerp(accent, Color(0xFF392A65), 0.48f) else accent
     val onPrimary = if (theme != "glass" && dark) Color(0xFF08251B) else Color.White
 
     fun scheme(): ColorScheme {
         val scheme = if (dark) darkColorScheme() else lightColorScheme()
+        val accentContainer = lerp(solidPanel, accent, if (dark) 0.24f else 0.18f)
         return scheme.copy(
-            primary = accentInk, onPrimary = onPrimary, primaryContainer = accent.copy(alpha = 0.17f),
-            onPrimaryContainer = accentInk, background = base, onBackground = ink,
-            surface = if (dark && glass) Color(0xFF22263C) else if (glass) Color(0xFFF8F8FF) else panel,
-            onSurface = ink, surfaceVariant = if (dark && glass) Color(0xFF2C304C) else lerp(base, ink, 0.06f),
+            primary = primary, onPrimary = onPrimary, primaryContainer = accentContainer, onPrimaryContainer = ink,
+            secondary = accentInk, onSecondary = onPrimary, secondaryContainer = accentContainer, onSecondaryContainer = ink,
+            tertiary = accentInk, onTertiary = onPrimary, tertiaryContainer = accentContainer, onTertiaryContainer = ink,
+            background = base, onBackground = ink, surface = solidPanel, surfaceTint = accent,
+            onSurface = ink, surfaceVariant = if (dark && violet) Color(0xFF2C304C) else lerp(base, ink, 0.06f),
             onSurfaceVariant = muted, outline = line, outlineVariant = line,
         )
     }
 }
 
 internal val LocalChrome = staticCompositionLocalOf { Chrome("glass", false, Color(0xFF5941B2)) }
+internal val LocalScreenTransitions = staticCompositionLocalOf { true }
 
 @Composable
 private fun Modifier.chromeFeedback(interactions: MutableInteractionSource): Modifier {
@@ -165,22 +179,25 @@ internal fun Modifier.chromeSelect(selected: Boolean, enabled: Boolean = true, r
 }
 
 @Composable
-internal fun Modifier.chromeToggle(checked: Boolean, onChange: (Boolean) -> Unit): Modifier {
+internal fun Modifier.chromeToggle(checked: Boolean, role: Role = Role.Checkbox, onChange: (Boolean) -> Unit): Modifier {
     val interactions = remember { MutableInteractionSource() }
-    return chromeFeedback(interactions).toggleable(checked, interactions, ripple(), role = Role.Checkbox, onValueChange = onChange)
+    return chromeFeedback(interactions).toggleable(checked, interactions, ripple(), role = role, onValueChange = onChange)
 }
 
-internal enum class Glyph(vararg val paths: String) {
-    Shield("M12 3 4.5 6v5c0 5 7.5 10 7.5 10s7.5-5 7.5-10V6Z", "m9 12 2 2 4-4"),
+internal enum class Glyph(vararg val paths: String, val filledPaths: IntRange = IntRange.EMPTY) {
+    Shield("M12 3 4.5 6v5c0 5 7.5 10 7.5 10s7.5-5 7.5-10V6Z", "m9 12 2 2 4-4", filledPaths = 0..0),
     Power("M12 3v8 M7 6a8 8 0 1 0 10 0"),
     Servers("M6 3h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z",
         "M6 14h12a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2Z",
-        "M8 6.5h.01 M8 17.5h.01 M12 6.5h4 M12 17.5h4"),
+        "M8 6.5h.01 M8 17.5h.01 M12 6.5h4 M12 17.5h4", filledPaths = 0..1),
     Link("m10 13 4-4m-7 6-1 1a4 4 0 0 0 6 6l4-4a4 4 0 0 0 0-6 M17 9l1-1a4 4 0 0 0-6-6L8 6a4 4 0 0 0 0 6"),
+    Copy("M8 16H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v3", "M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"),
     Settings("M4 6h5m4 0h7 M4 12h9m4 0h3 M4 18h3m4 0h9",
-        "M9 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M13 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M7 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0"),
+        "M9 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M13 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M7 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+        filledPaths = 1..1),
     Routing("M12 8v5 M5 16v-3h14v3 M12 2a3 3 0 1 0 0 6 3 3 0 1 0 0-6 M2 16h6v5H2z M16 16h6v5h-6z"),
-    Log("M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z", "M9 8h6 M9 12h6 M9 16h4"),
+    Log("M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z", "M9 8h6 M9 12h6 M9 16h4",
+        filledPaths = 0..0),
     Moon("M20.8 13A9 9 0 0 1 11 3.2 9 9 0 1 0 20.8 13Z"),
     Tray("M12 3v11m-4-4 4 4 4-4 M4 15v5h16v-5"),
     Plus("M12 5v14 M5 12h14"),
@@ -197,12 +214,23 @@ internal enum class Glyph(vararg val paths: String) {
 }
 
 @Composable
-internal fun LineIcon(glyph: Glyph, size: Dp = 20.dp, color: Color = LocalContentColor.current) {
+internal fun LineIcon(glyph: Glyph, size: Dp = 20.dp, color: Color = LocalContentColor.current, fill: Color = Color.Unspecified) {
     val paths = remember(glyph) { glyph.paths.map { PathParser().parsePathString(it).toPath() } }
+    val stroke = Stroke(LocalChrome.current.iconWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    val filledLink = glyph == Glyph.Link && fill != Color.Unspecified
     Canvas(Modifier.size(size)) {
         val factor = this.size.minDimension / 24f
         scale(factor, factor, Offset.Zero) {
-            paths.forEach { drawPath(it, color, style = Stroke(1.55f, cap = StrokeCap.Round, join = StrokeJoin.Round)) }
+            if (filledLink) {
+                // The links are open strokes, so draw the colored chain inside a contrasting stroke.
+                val rim = Stroke(stroke.width + 2.8f, cap = stroke.cap, join = stroke.join)
+                val body = Stroke(stroke.width + 1.1f, cap = stroke.cap, join = stroke.join)
+                paths.forEach { drawPath(it, color, style = rim) }
+                paths.forEach { drawPath(it, fill, style = body) }
+            } else {
+                if (fill != Color.Unspecified) glyph.filledPaths.forEach { drawPath(paths[it], fill) }
+                paths.forEach { drawPath(it, color, style = stroke) }
+            }
         }
     }
 }
@@ -218,7 +246,7 @@ internal fun ChromeSurface(
 ) {
     val look = LocalChrome.current
     val shape = RoundedCornerShape(radius)
-    val frosted = look.glass && color == look.panel
+    val frosted = look.effect == GlassEffect.Full && color == look.panel
     val backdrop = if (frosted) LocalGlassBackdrop.current else null
     val tint = if (frosted && backdrop == null) lerp(color, look.base, 0.39f) else color
     val finish = brush ?: if (look.glass) null else remember(look) {
@@ -238,17 +266,43 @@ internal fun ChromeSurface(
     }
 }
 
+private const val dialogMotionMillis = 404
+private val dialogMotion = Easing { fraction ->
+    val time = fraction * 9.23f
+    val settled = 1f - (1f + 9.23f) * exp(-9.23f)
+    (1f - (1f + time) * exp(-time)) / settled
+}
+private val LocalDialogInteractive = staticCompositionLocalOf { true }
+
 @Composable
-internal fun FlagBackdrop(flag: IntOffset?, modifier: Modifier = Modifier) {
-    Crossfade(flag, modifier, animationSpec = tween(260)) { source ->
-        if (source != null) {
-            val atlas = imageResource(Res.drawable.lunaris_flags)
-            Canvas(Modifier.fillMaxSize()) {
-                val bounds = IntSize(size.width.roundToInt(), size.height.roundToInt())
-                if (bounds.width > 0 && bounds.height > 0) {
-                    drawImage(atlas, srcOffset = source + IntOffset(2, 1), srcSize = IntSize(32, 24),
-                        dstSize = bounds,
-                        alpha = 0.35f, filterQuality = FilterQuality.High)
+internal fun <T : Any> ChromeDialogHost(value: T?, dismiss: () -> Unit, content: @Composable (T) -> Unit) {
+    val animated = LocalScreenTransitions.current
+    val transitionState = remember { MutableTransitionState<T?>(null) }
+    transitionState.targetState = value
+    val transition = rememberTransition(transitionState, label = "Диалог Lunaris")
+    if (value == null && transitionState.currentState == null && transitionState.isIdle) return
+
+    // The modal has its own layout owner. Keep its text metrics aligned with the restored app theme.
+    val look = LocalChrome.current
+    val scheme = MaterialTheme.colorScheme
+    val typography = MaterialTheme.typography
+    val shapes = MaterialTheme.shapes
+    val textDensity = LocalDensity.current
+    val textStyle = LocalTextStyle.current
+    Dialog(onDismissRequest = { if (value != null) dismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        MaterialTheme(colorScheme = scheme, typography = typography, shapes = shapes) {
+            CompositionLocalProvider(LocalChrome provides look, LocalContentColor provides look.ink,
+                LocalDensity provides textDensity, LocalTextStyle provides textStyle) {
+                transition.AnimatedContent(contentKey = { it != null }, contentAlignment = Alignment.Center, transitionSpec = {
+                    val enter = if (animated) fadeIn(tween(dialogMotionMillis, easing = dialogMotion)) +
+                        scaleIn(tween(dialogMotionMillis, easing = dialogMotion), initialScale = 1.2f) else EnterTransition.None
+                    val exit = if (animated) fadeOut(tween(dialogMotionMillis, easing = dialogMotion)) else ExitTransition.None
+                    (enter togetherWith exit).using(null)
+                }) { shown ->
+                    if (shown != null) CompositionLocalProvider(LocalDialogInteractive provides (value != null)) {
+                        content(shown)
+                    }
                 }
             }
         }
@@ -267,34 +321,24 @@ internal fun ChromeDialog(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val look = LocalChrome.current
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val entrance = remember { Animatable(0f) }
-        LaunchedEffect(Unit) { entrance.animateTo(1f, tween(210, easing = FastOutSlowInEasing)) }
-        Box(Modifier.padding(20.dp).widthIn(max = 450.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            ChromeSurface(
-                Modifier.fillMaxWidth().graphicsLayer {
-                    alpha = entrance.value
-                    scaleX = 0.96f + entrance.value * 0.04f
-                    scaleY = scaleX
-                },
-                color = look.popup,
-            ) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        ChromeSurface(Modifier.size(40.dp), radius = 13.dp, color = look.field) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                LineIcon(glyph, 20.dp, look.accentInk)
-                            }
+    val interactive = LocalDialogInteractive.current
+    Box(Modifier.padding(20.dp).widthIn(max = 450.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
+        ChromeSurface(Modifier.fillMaxWidth(), color = look.popup) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    ChromeSurface(Modifier.size(40.dp), radius = 13.dp, color = look.field) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            LineIcon(glyph, 20.dp, look.accentInk)
                         }
-                        Text(title, Modifier.semantics { heading() }, color = look.ink,
-                            fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                        if (cancel != null) ChromeButton(cancel, dismiss)
-                        ChromeButton(confirm, onConfirm, primary = true, enabled = enabled)
-                    }
+                    Text(title, Modifier.semantics { heading() }, color = look.ink,
+                        fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                    if (cancel != null) ChromeButton(cancel, dismiss, enabled = interactive)
+                    ChromeButton(confirm, onConfirm, primary = true, enabled = enabled && interactive)
                 }
             }
         }
@@ -346,14 +390,10 @@ internal fun ChromeIconButton(
 }
 
 @Composable
-internal fun ChromeBadge(text: String, modifier: Modifier = Modifier, dot: Color? = null) {
+internal fun ChromeBadge(text: String) {
     val look = LocalChrome.current
-    ChromeSurface(modifier, radius = 20.dp, color = look.field) {
-        Row(Modifier.padding(horizontal = 9.dp, vertical = if (dot != null) 6.dp else 3.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (dot != null) Box(Modifier.size(6.dp).background(dot, CircleShape))
-            Text(text, fontSize = 10.sp, color = if (dot == null) look.muted else look.ink, maxLines = 1)
-        }
+    ChromeSurface(radius = 20.dp, color = look.field) {
+        Text(text, Modifier.padding(horizontal = 9.dp, vertical = 3.dp), fontSize = 10.sp, color = look.muted, maxLines = 1)
     }
 }
 
@@ -364,31 +404,17 @@ internal fun ChromeRadio(selected: Boolean) {
     Box(Modifier.size(16.dp).border(ring, if (selected) look.accentInk else look.line, CircleShape))
 }
 
-private fun String.regionLetter(index: Int): Int? {
-    if (getOrNull(index) != '\uD83C') return null
-    return getOrNull(index + 1)?.let { it.code - 0xDDE6 }?.takeIf { it in 0..25 }
-}
-
-private fun String.flagAt(index: Int): IntOffset? {
-    val row = regionLetter(index) ?: return null
-    val column = regionLetter(index + 2) ?: return null
-    return IntOffset(column * 36, row * 36 + 5)
-}
-
-internal fun firstServerFlag(name: String): IntOffset? =
-    name.indices.firstNotNullOfOrNull { name.flagAt(it) }
-
 @Composable
 internal fun ServerName(name: String) {
     val (text, flags) = remember(name) {
-        val offsets = mutableMapOf<String, IntOffset>()
+        val images = mutableMapOf<String, CountryFlag>()
         val annotated = buildAnnotatedString {
             var index = 0
             while (index < name.length) {
                 val source = name.flagAt(index)
                 if (source != null) {
                     val flag = name.substring(index, index + 4)
-                    offsets[flag] = source
+                    images[flag] = source
                     appendInlineContent(flag, flag)
                     index += 4
                 } else {
@@ -397,16 +423,12 @@ internal fun ServerName(name: String) {
                 }
             }
         }
-        annotated to offsets
+        annotated to images
     }
-    val atlas = if (flags.isNotEmpty()) imageResource(Res.drawable.lunaris_flags) else null
-    val inline = remember(flags, atlas) {
-        if (atlas == null) emptyMap() else flags.mapValues { (_, source) ->
+    val inline = remember(flags) {
+        flags.mapValues { (_, source) ->
             InlineTextContent(Placeholder(22.sp, 16.sp, PlaceholderVerticalAlign.Center)) {
-                Canvas(Modifier.fillMaxSize()) {
-                    drawImage(atlas, srcOffset = source, srcSize = IntSize(36, 26),
-                        dstSize = IntSize(size.width.toInt(), size.height.toInt()))
-                }
+                FlagThumbnail(source, Modifier.fillMaxSize())
             }
         }
     }
@@ -427,9 +449,10 @@ internal fun ChromeField(
         focused -> look.accentInk
         else -> look.line
     }
+    val fontFamily = LocalTextStyle.current.fontFamily
     ChromeSurface(modifier.fillMaxWidth(), radius = 12.dp, color = look.field, border = color) {
         BasicTextField(value, change, Modifier.fillMaxWidth().heightIn(min = 40.dp),
-            textStyle = TextStyle(color = look.ink, fontSize = 13.sp, lineHeight = 19.sp),
+            textStyle = TextStyle(color = look.ink, fontSize = 13.sp, lineHeight = 19.sp, fontFamily = fontFamily),
             cursorBrush = SolidColor(look.accentInk), singleLine = maxLines == 1, minLines = minLines, maxLines = maxLines,
             interactionSource = interactions, keyboardOptions = keyboard, decorationBox = { field ->
                 Box(Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
@@ -488,50 +511,26 @@ internal fun PowerOrb(
 }
 
 @Composable
-internal fun Wallpaper(mode: String, strength: Float, animated: Boolean) {
+internal fun MiniPowerButton(status: String?, caption: String, enabled: Boolean, action: () -> Unit, size: Dp) {
     val look = LocalChrome.current
-    val angle = if (animated && mode != "none") rememberInfiniteTransition().animateFloat(
-        0f, (2 * PI).toFloat(), infiniteRepeatable(tween(36_000, easing = LinearEasing))
-    ) else null
-    Canvas(Modifier.fillMaxSize()) {
-        fun haze(x: Float, y: Float, extent: Float, color: Color) {
-            val position = Offset(size.width * x, size.height * y)
-            val radius = (size.maxDimension * extent).coerceAtLeast(1f)
-            drawCircle(Brush.radialGradient(listOf(color, Color.Transparent), position, radius), radius, position)
-        }
-        if (look.glass) {
-            haze(0.76f, -0.12f, 0.62f, look.lens)
-            haze(0f, 0.28f, 0.55f, if (look.dark) Color(0x80254465) else Color(0x99BFD6F0))
-            haze(1f, 1f, 0.52f, look.accent.copy(alpha = if (look.dark) 0.18f else 0.13f))
-        }
-        val time = angle?.value ?: 0f
-        val colors = listOf(look.accent, lerp(look.accent, Color(0xFF548DDB), 0.55f),
-            lerp(look.accent, Color(0xFF8CC9B7), 0.6f))
-        when (mode) {
-            "waves" -> colors.forEachIndexed { index, color ->
-                val wave = Path().apply {
-                    moveTo(0f, size.height)
-                    for (point in 0..24) {
-                        val ratio = point / 24f
-                        val depth = 0.67f + index * 0.085f + sin(time + ratio * 2.8f + index) * 0.052f
-                        lineTo(ratio * size.width, depth * size.height)
-                    }
-                    lineTo(size.width, size.height)
-                    close()
-                }
-                drawPath(wave, color.copy(alpha = strength * (if (look.dark) 0.18f else 0.20f)))
-            }
-            "aurora", "gradient" -> colors.forEachIndexed { index, color ->
-                haze((0.2f + index * 0.33f) + cos(time + index) * 0.14f,
-                    0.25f + index * 0.23f, 0.56f, color.copy(alpha = strength * 0.49f))
-            }
-            "stars", "bubbles" -> repeat(if (mode == "stars") 80 else 30) { index ->
-                val x = ((index + 1) * 0.381966f) % 1
-                val y = (((index + 1) * 0.682328f) % 1 + 0.09f * sin(time + index)) * size.height
-                val radius = if (mode == "stars") (0.7f + index % 3 * 0.35f).dp.toPx() else (8 + index % 19).dp.toPx()
-                drawCircle(colors[index % 3].copy(alpha = strength * (0.25f + 0.12f * cos(time + index))),
-                    radius, Offset(x * size.width, y))
-            }
+    val switching = status == "connecting" || status == "disconnecting"
+    val tone = when (status) {
+        "connected" -> if (look.dark) Color(0xFF6DDFB6) else Color(0xFF116B51)
+        "connecting", "disconnecting" -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFF7E4B08)
+        "error" -> MaterialTheme.colorScheme.error
+        else -> look.muted
+    }
+    val active = status == "connected" || switching || status == "error"
+    val name = if (status == "connected" || switching) "Отключить VPN" else "Подключить VPN"
+    ChromeSurface(Modifier.size(size), radius = size / 2,
+        color = if (active) lerp(look.field, tone, 0.17f) else look.field,
+        border = if (active) tone.copy(alpha = 0.42f) else look.line) {
+        Box(Modifier.fillMaxSize().semantics {
+            contentDescription = name
+            stateDescription = caption
+        }.chromeClick(enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
+            if (switching) CircularProgressIndicator(Modifier.size(26.dp), color = tone, strokeWidth = 1.5.dp)
+            LineIcon(Glyph.Power, if (switching) 14.dp else 19.dp, tone.copy(alpha = if (enabled || active) 1f else 0.55f))
         }
     }
 }

@@ -22,6 +22,7 @@ interface AppPlatform {
     val desktop: Boolean
     fun readAppearance(): String?
     fun saveAppearance(value: String)
+    fun copySubscriptionLink(link: String)
     fun dateTime(epochSeconds: Double): String
     fun minimize() {}
     fun reveal() {}
@@ -47,6 +48,8 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
     var notice by mutableStateOf<String?>(null)
         private set
     var busy by mutableStateOf(false)
+        private set
+    var togglePending by mutableStateOf(false)
         private set
     var siteChecking by mutableStateOf(false)
         private set
@@ -114,7 +117,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
     fun command(method: String, args: JsonObject = json(), after: (JsonElement) -> Unit = {}) {
         scope.launch {
             try {
-                if (method in listOf("toggle", "select", "select_auto_server", "measure")) {
+                if (method in listOf("select", "select_auto_server", "measure")) {
                     settingJobs.values.toList().forEach { it.join() }
                 }
                 val result = commandGate.withLock {
@@ -124,6 +127,24 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
                 after(result)
             } catch (error: Exception) {
                 notify(fail(error))
+            }
+        }
+    }
+
+    fun toggleConnection() {
+        if (togglePending || busy) return
+        togglePending = true
+        scope.launch {
+            try {
+                settingJobs.values.toList().forEach { it.join() }
+                commandGate.withLock {
+                    busy = true
+                    try { callAndApply("toggle", json()) } finally { busy = false }
+                }
+            } catch (error: Exception) {
+                notify(fail(error))
+            } finally {
+                togglePending = false
             }
         }
     }
@@ -176,6 +197,19 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
                 notify(fail(error))
             } finally {
                 subscriptionUpdates = subscriptionUpdates - id
+            }
+        }
+    }
+
+    fun copySubscriptionLink(id: String, copy: (String) -> Unit) {
+        scope.launch {
+            try {
+                val link = (client.request("get_subscription_link", arg("id", id)) as? JsonPrimitive)?.contentOrNull
+                    ?: error("Ссылка подписки недоступна.")
+                try { copy(link) } catch (_: Exception) { error("Не удалось записать ссылку в буфер обмена.") }
+                notify("Ссылка подписки скопирована.")
+            } catch (error: Exception) {
+                notify(fail(error))
             }
         }
     }

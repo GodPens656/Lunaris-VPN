@@ -146,3 +146,13 @@ pub extern "system" fn Java_dev_sever_client_NativeEngine_runBackgroundCommand(
     #[cfg(target_os = "android")]
     return 0;
 }
+
+#[cfg(windows)]
+#[no_mangle]
+pub extern "system" fn Java_dev_sever_client_NativeEngine_desktopDataDirectory(
+    env: JNIEnv,
+    _object: JObject,
+) -> jstring {
+    env.new_string(crate::windows::application_data_dir().to_string_lossy())
+        .map_or(std::ptr::null_mut(), JString::into_raw)
+}

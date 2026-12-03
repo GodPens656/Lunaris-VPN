@@ -6,6 +6,8 @@ import androidx.compose.ui.window.*
 import dev.sever.client.resources.Res
 import dev.sever.client.resources.lunaris_brand
 import java.awt.SystemTray
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -21,7 +23,7 @@ fun main() {
         System.setProperty("lunaris.native.library", File(bundled, "lunaris_backend.dll").absolutePath)
     }
     if (NativeEngine.runBackgroundCommand()) return
-    val directory = File(System.getenv("LUNARIS_DATA_DIR") ?: File(System.getenv("LOCALAPPDATA"), "SeverVPN").path)
+    val directory = File(NativeEngine.desktopDataDirectory())
     val assets = File(bundled.orEmpty(), "assets")
     val client = NativeEngine.client(directory.absolutePath, assets.absolutePath)
 
@@ -42,6 +44,9 @@ fun main() {
                 override fun readAppearance() = runCatching { appearance.readText() }.getOrNull()
                 override fun saveAppearance(value: String) {
                     runCatching { appearance.parentFile.mkdirs(); appearance.writeText(value) }
+                }
+                override fun copySubscriptionLink(link: String) {
+                    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(link), null)
                 }
                 override fun dateTime(epochSeconds: Double): String = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")
                     .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(epochSeconds.toLong()))

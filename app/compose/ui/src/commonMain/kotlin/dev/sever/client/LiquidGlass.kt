@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,7 +32,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 
 internal class GlassBackdrop(val source: GraphicsLayer, val blurred: GraphicsLayer) {
@@ -42,14 +42,15 @@ internal val LocalGlassBackdrop = staticCompositionLocalOf<GlassBackdrop?> { nul
 
 @Composable
 internal fun GlassScene(
-    wallpaper: String,
+    wallpaper: WallpaperMode,
     intensity: Float,
-    animated: Boolean,
-    flag: IntOffset?,
+    time: FloatState,
+    flag: CountryFlag?,
+    desktop: Boolean,
     content: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
     val look = LocalChrome.current
-    val backdrop = if (look.glass) {
+    val backdrop = if (look.effect == GlassEffect.Full) {
         val radius = with(LocalDensity.current) { 22.dp.toPx() }
         val effect = remember(radius) { BlurEffect(radius, radius, TileMode.Clamp) }
         if (effect.isSupported()) {
@@ -63,6 +64,7 @@ internal fun GlassScene(
     } else null
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val portrait = !desktop && maxHeight > maxWidth
         val capture = if (backdrop == null) Modifier else Modifier
             .onGloballyPositioned { backdrop.origin = it.positionInRoot() }
             .drawWithContent {
@@ -72,8 +74,8 @@ internal fun GlassScene(
                 drawLayer(backdrop.source)
             }
         Box(Modifier.matchParentSize().then(capture).background(look.base)) {
-            Wallpaper(wallpaper, intensity, animated)
-            FlagBackdrop(flag, Modifier.matchParentSize())
+            FlagBackdrop(flag, portrait, Modifier.matchParentSize())
+            Wallpaper(wallpaper, intensity, time)
         }
         CompositionLocalProvider(LocalGlassBackdrop provides backdrop) { content() }
     }

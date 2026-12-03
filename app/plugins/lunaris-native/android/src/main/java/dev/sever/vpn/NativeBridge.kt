@@ -85,8 +85,11 @@ class NativeBridge(private val activity: Activity) {
         override fun onServiceDisconnected(name: ComponentName) {
             if (name.className != vpnServiceClass().name) return
             service = null
-            snapshot = if (pendingStops.isNotEmpty()) mapOf("status" to "disconnected", "site_proxy_port" to 0)
-                else mapOf("status" to "error", "error" to "VPN service process stopped", "site_proxy_port" to 0)
+            snapshot = when {
+                pendingStops.isNotEmpty() -> mapOf("status" to "disconnected", "site_proxy_port" to 0)
+                snapshot["status"] == "error" -> snapshot
+                else -> mapOf("status" to "error", "error" to "VPN service process stopped", "site_proxy_port" to 0)
+            }
             pendingSnapshots.toList().forEach { it.success(snapshot) }
             pendingSnapshots.clear()
             completeStops()
@@ -234,7 +237,10 @@ class NativeBridge(private val activity: Activity) {
                 pendingSnapshots.add(result)
                 requestSnapshot()
                 handler.postDelayed({
-                    if (pendingSnapshots.remove(result)) result.success(mapOf("status" to "error", "error" to "VPN service did not respond"))
+                    if (pendingSnapshots.remove(result)) {
+                        result.success(if (snapshot["status"] == "error") snapshot
+                            else mapOf("status" to "error", "error" to "VPN service did not respond"))
+                    }
                 }, 5000)
             }
             "proxy_probe_start" -> {

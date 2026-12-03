@@ -8,6 +8,45 @@ use std::collections::HashMap;
 use url::Url;
 
 pub(crate) const WINDOWS_CORE: &str = "qwdtt.exe";
+#[cfg(windows)]
+pub(crate) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(windows)]
+pub(crate) fn startup_error(line: &str) -> Option<&'static str> {
+    // The carrier can print secrets. Only return fixed messages for terminal failures.
+    if let Some(reason) = line.strip_prefix("LUNARIS_QWDTT_VK_ERROR ") {
+        return match reason.trim() {
+            "invalid_room_code" => Some("VK отклонил код комнаты звонка."),
+            "room_unavailable" => Some("VK не нашёл комнату звонка или она закрыта."),
+            "room_rejected" => Some("VK отказал во входе в комнату звонка."),
+            "verification_required" => Some("Для входа в комнату VK требуется подтверждение."),
+            "network" => Some("qWDTT не удалось связаться с VK для получения параметров звонка."),
+            "credentials_unavailable" => Some("VK не вернул данные TURN для комнаты звонка."),
+            _ => None,
+        };
+    }
+    if let Some((_, reason)) = line.split_once("FATAL_AUTH: ") {
+        return Some(match reason.trim() {
+            "неверный пароль подключения" => {
+                "Сервер qWDTT отклонил пароль подключения."
+            }
+            "срок действия пароля истёк" => {
+                "Срок действия пароля qWDTT истёк."
+            }
+            "пароль привязан к другому устройству" => {
+                "Пароль qWDTT привязан к другому устройству."
+            }
+            _ => "Сервер qWDTT отказал в доступе.",
+        });
+    }
+    if line.contains("[КЛИЕНТ] Ошибка разбора пира:") {
+        Some("Не удалось разрешить адрес сервера qWDTT.")
+    } else if line.contains("[qWDTT] Config:") {
+        Some("Ядро qWDTT не смогло загрузить конфигурацию.")
+    } else {
+        None
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Options {
@@ -388,5 +427,54 @@ pub(crate) fn restore_share_options(state: &mut State) {
         if let Some(updated) = renamed.get(key) {
             key.clone_from(updated);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bridge, profile};
+
+    #[test]
+    fn bare_vk_room_code_matches_an_invite_url_and_reaches_the_carrier_unchanged() {
+        let code = "oa_Room-name_with_ID";
+        let invite = "https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Foa_Room-name_with_ID";
+        let link = |hashes| {
+            format!("qwdtt://config?peer=qwdtt.example%3A56002&hashes={hashes}&workers=18&port=9000&pass=fixture")
+        };
+        for value in [code, invite] {
+            let imported = profile(&link(value), "source".into(), "local-device".into()).unwrap();
+            let config = bridge(&imported, "1.1.1.1", "local-password").unwrap();
+            assert_eq!(config["hashes"], serde_json::json!([code]));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn carrier_diagnostics_return_fixed_messages_without_provider_secrets() {
+        use super::startup_error;
+        assert_eq!(
+            startup_error("LUNARIS_QWDTT_VK_ERROR invalid_room_code"),
+            Some("VK отклонил код комнаты звонка.")
+        );
+        assert_eq!(
+            startup_error("LUNARIS_QWDTT_VK_ERROR private provider output"),
+            None
+        );
+        assert_eq!(
+            startup_error("[ВОРКЕР #1] Фатальная ошибка: FATAL_AUTH: неверный пароль подключения"),
+            Some("Сервер qWDTT отклонил пароль подключения.")
+        );
+        assert_eq!(
+            startup_error("[КЛИЕНТ] Ошибка разбора пира: lookup private.example: host not found"),
+            Some("Не удалось разрешить адрес сервера qWDTT.")
+        );
+        assert_eq!(
+            startup_error("FATAL_AUTH: доступ запрещён (private provider reason)"),
+            Some("Сервер qWDTT отказал в доступе.")
+        );
+        assert_eq!(
+            startup_error("[TURN] Retry with private provider credentials"),
+            None
+        );
     }
 }

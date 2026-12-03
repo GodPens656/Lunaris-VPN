@@ -26,11 +26,14 @@ pub enum Platform {
     AndroidArm64,
 }
 impl Platform {
-    fn asset_name(self, version: &str, new_packaging: bool) -> String {
+    fn asset_names(self, version: &str, new_packaging: bool) -> Vec<String> {
         match self {
-            Self::WindowsX64 if new_packaging => format!("LunarisClient-{version}-windows-x64.msi"),
-            Self::WindowsX64 => format!("LunarisClient-{version}-windows-x64.zip"),
-            Self::AndroidArm64 => format!("LunarisClient-{version}-arm64.apk"),
+            Self::WindowsX64 if new_packaging => vec![
+                format!("LunarisClient-{version}-windows-x64.exe"),
+                format!("LunarisClient-{version}-windows-x64.msi"),
+            ],
+            Self::WindowsX64 => vec![format!("LunarisClient-{version}-windows-x64.zip")],
+            Self::AndroidArm64 => vec![format!("LunarisClient-{version}-arm64.apk")],
         }
     }
 }
@@ -106,11 +109,14 @@ fn select_release(data: &[u8], current: &str, platform: Platform) -> Result<Opti
     if latest <= installed {
         return Ok(None);
     }
-    let expected = platform.asset_name(latest_text, latest[0] >= 1);
-    let Some(asset) = release
-        .assets
-        .into_iter()
-        .find(|a| a.name == expected && a.state == "uploaded" && a.size > 0)
+    let Some(asset) = platform
+        .asset_names(latest_text, latest[0] >= 1)
+        .iter()
+        .find_map(|expected| {
+            release.assets.iter().find(|asset| {
+                &asset.name == expected && asset.state == "uploaded" && asset.size > 0
+            })
+        })
     else {
         // A release may be published before both platform files are uploaded.
         return Ok(None);
@@ -119,7 +125,7 @@ fn select_release(data: &[u8], current: &str, platform: Platform) -> Result<Opti
     let url = url::Url::parse(&asset.browser_download_url).unwrap();
     let expected_path = format!(
         "/GodPens656/Lunaris-VPN/releases/download/{}/{}",
-        release.tag_name, expected
+        release.tag_name, asset.name
     );
     if url.path() != expected_path {
         return Err("Файл обновления не соответствует опубликованной версии.".into());
@@ -127,9 +133,9 @@ fn select_release(data: &[u8], current: &str, platform: Platform) -> Result<Opti
     Ok(Some(Update {
         version: latest_text.into(),
         current_version: current.into(),
-        asset_name: asset.name,
+        asset_name: asset.name.clone(),
         size: asset.size,
-        download_url: asset.browser_download_url,
+        download_url: asset.browser_download_url.clone(),
     }))
 }
 
@@ -189,7 +195,9 @@ mod tests {
         let assets: Vec<_> = [Platform::WindowsX64, Platform::AndroidArm64]
             .into_iter()
             .map(|platform| {
-                let name = platform.asset_name(text, version(text).is_some_and(|(v, _)| v[0] >= 1));
+                let name = platform
+                    .asset_names(text, version(text).is_some_and(|(v, _)| v[0] >= 1))
+                    .remove(0);
                 json!({"name":name,"size":4096,"state":"uploaded",
                     "browser_download_url":format!("{DOWNLOAD_PREFIX}{tag}/{name}")})
             })
@@ -267,11 +275,22 @@ mod tests {
     #[test]
     fn windows_1_0_updates_use_the_installer() {
         let mut data = release("v1.0.0");
-        let name = "LunarisClient-1.0.0-windows-x64.msi";
+        let name = "LunarisClient-1.0.0-windows-x64.exe";
         let update = select(&data, "0.9.0", Platform::WindowsX64)
             .unwrap()
             .unwrap();
         assert_eq!(update.asset_name, name);
+        let legacy = "LunarisClient-1.0.0-windows-x64.msi";
+        data["assets"][0]["name"] = json!(legacy);
+        data["assets"][0]["browser_download_url"] =
+            json!(format!("{DOWNLOAD_PREFIX}v1.0.0/{legacy}"));
+        assert_eq!(
+            select(&data, "0.9.0", Platform::WindowsX64)
+                .unwrap()
+                .unwrap()
+                .asset_name,
+            legacy
+        );
         data["assets"][0]["name"] = json!("LunarisClient-1.0.0-windows-x64.zip");
         assert!(select(&data, "0.9.0", Platform::WindowsX64)
             .unwrap()

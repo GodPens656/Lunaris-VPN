@@ -128,8 +128,8 @@ struct Inner {
     active: Option<String>,
     active_dns: Option<&'static str>,
     auto_selecting: bool,
-    auto_selection_failed: bool,
     auto_server_error: Option<String>,
+    keep_connection_error: bool,
     results: BTreeMap<String, Latency>,
     measure_total: usize,
 }
@@ -169,8 +169,8 @@ impl Engine {
                 active,
                 active_dns: None,
                 auto_selecting: false,
-                auto_selection_failed: false,
                 auto_server_error: None,
+                keep_connection_error: false,
                 results: BTreeMap::new(),
                 measure_total: 0,
             }),
@@ -293,11 +293,11 @@ impl Engine {
         match self.host.snapshot().await {
             Ok(core) => {
                 let mut i = self.inner.lock().await;
-                if i.auto_selection_failed && core.status == "disconnected" && core.error.is_none()
+                if i.keep_connection_error && core.status == "disconnected" && core.error.is_none()
                 {
                     return;
                 }
-                i.auto_selection_failed = false;
+                i.keep_connection_error = core.status == "error" && core.error.is_some();
                 if core.error != i.core.error {
                     if let Some(error) = &core.error {
                         self.log
@@ -307,7 +307,7 @@ impl Engine {
                     }
                 }
                 i.core = core;
-                if i.core.status == "disconnected" {
+                if matches!(i.core.status.as_str(), "disconnected" | "error") {
                     i.active = None;
                     i.active_dns = None;
                 } else if i.core.status == "connected" && i.active.is_none() {
@@ -316,8 +316,10 @@ impl Engine {
             }
             Err(error) => {
                 let mut i = self.inner.lock().await;
-                i.core.status = "error".into();
-                i.core.error = Some(error);
+                if !i.keep_connection_error {
+                    i.core.status = "error".into();
+                    i.core.error = Some(error);
+                }
             }
         }
     }
@@ -339,7 +341,7 @@ impl Engine {
         self.cancel_connector().await;
         {
             let mut i = self.inner.lock().await;
-            i.auto_selection_failed = false;
+            i.keep_connection_error = false;
             i.core.status = "disconnecting".into();
         }
         let result = self.host.disconnect().await;
@@ -398,7 +400,7 @@ impl Engine {
                 None
             };
             i.active_dns = None;
-            i.auto_selection_failed = false;
+            i.keep_connection_error = false;
             i.auto_server_error = None;
             i.core = CoreState {
                 status: "connecting".into(),
@@ -413,14 +415,19 @@ impl Engine {
                 Err(error) => Err(error),
             };
             let mut i = e.inner.lock().await;
-            i.auto_selection_failed = i.auto_selecting && result.is_err();
             i.auto_selecting = false;
             match result {
-                Ok(core) => i.core = core,
+                Ok(core) => {
+                    i.keep_connection_error = core.status == "error" && core.error.is_some();
+                    i.core = core;
+                }
                 Err(error) => {
                     e.log.lock().unwrap_or_else(|e| e.into_inner()).add(&error);
+                    i.keep_connection_error = true;
                     i.core.status = "error".into();
                     i.core.error = Some(error);
+                    i.active = None;
+                    i.active_dns = None;
                 }
             }
         }));
@@ -654,6 +661,21 @@ impl Engine {
         }
         if method == "take_import_link" {
             return self.host.take_import_link().await;
+        }
+        if method == "get_subscription_link" {
+            let id = args["id"].as_str().ok_or("Не указана подписка.")?;
+            let i = self.inner.lock().await;
+            let subscription = i
+                .repo
+                .state
+                .subscriptions
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or("Подписка уже удалена.")?;
+            return Ok(json!(subscription
+                .original_link
+                .as_ref()
+                .unwrap_or(&subscription.url)));
         }
         if method == "check_http_sites" {
             let site = args
@@ -967,9 +989,12 @@ impl Engine {
                     Some("http") | None => {}
                     _ => return Err("Неизвестный тип подписки.".into()),
                 }
-                if url.to_lowercase().starts_with("lunaris:") {
-                    url = subscriptions::subscription_url(&url)?;
-                }
+                let original_link = if url.to_lowercase().starts_with("lunaris:") {
+                    let decoded = subscriptions::subscription_url(&url)?;
+                    Some(std::mem::replace(&mut url, decoded))
+                } else {
+                    None
+                };
                 let parsed = subscriptions::validate_url(&url)?;
                 let sub = Subscription {
                     id: id.clone(),
@@ -980,6 +1005,7 @@ impl Engine {
                         name
                     },
                     url,
+                    original_link,
                     userinfo: json!({}),
                     ..Default::default()
                 };

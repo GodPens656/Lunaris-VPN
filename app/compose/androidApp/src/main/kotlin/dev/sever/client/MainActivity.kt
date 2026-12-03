@@ -1,11 +1,19 @@
 package dev.sever.client
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
+import android.os.PersistableBundle
 import android.text.format.DateFormat
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import dev.sever.vpn.NativeBridge
 import org.json.JSONObject
@@ -14,6 +22,7 @@ import java.util.Date
 
 class MainActivity : ComponentActivity() {
     private lateinit var bridge: NativeBridge
+    private var wallpaperVisible by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,6 +38,15 @@ class MainActivity : ComponentActivity() {
             override val desktop = false
             override fun readAppearance() = appearance.getString("settings", null)
             override fun saveAppearance(value: String) { appearance.edit().putString("settings", value).apply() }
+            override fun copySubscriptionLink(link: String) {
+                val clip = ClipData.newPlainText("Ссылка подписки", link)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+            }
             override fun dateTime(epochSeconds: Double): String {
                 val date = Date((epochSeconds * 1000).toLong())
                 return DateFormat.getDateFormat(this@MainActivity).format(date) + " " +
@@ -36,8 +54,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContentView(ComposeView(this).apply {
-            setContent { LunarisApp(client, platform, System::currentTimeMillis) }
+            setContent { LunarisApp(client, platform, System::currentTimeMillis, animateWallpaper = wallpaperVisible) }
         })
+    }
+
+    override fun onStart() {
+        super.onStart()
+        wallpaperVisible = true
+    }
+
+    override fun onStop() {
+        wallpaperVisible = false
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

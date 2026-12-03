@@ -41,6 +41,58 @@ def verify(path):
             raise SystemExit(f"qWDTT source archive checksum mismatch: {path}")
 
 
+def patch_source(package, filename, before, after):
+    path = package / filename
+    code = path.read_text(encoding="utf-8")
+    if code.count(before) != 1:
+        raise SystemExit(f"qWDTT source patch no longer matches {filename}")
+    path.write_text(code.replace(before, after), encoding="utf-8", newline="\n")
+
+
+def prepare_vk_source(package):
+    for source in (ROOT / "scripts/qwdtt_bridge").glob("*.go"):
+        shutil.copyfile(source, package / f"lunaris_{source.name}")
+    patch_source(
+        package, "creds_vkcalls.go",
+        'step5URL := fmt.Sprintf(\n'
+        '\t\t"https://calls.okcdn.ru/fb.do?joinLink=%s&isVideo=false&protocolVersion=5&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s",\n'
+        '\t\tlink, okAnonymToken, sessionKey,\n\t)',
+        'step5URL := "https://calls.okcdn.ru/fb.do?" + lunarisVKJoinForm(link, okAnonymToken, sessionKey, false)',
+    )
+    patch_source(
+        package, "creds.go",
+        'data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&capabilities=2F7F&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s", link, token2, token3)',
+        'data = lunarisVKJoinForm(link, token2, token3, true)',
+    )
+    patch_source(
+        package, "creds.go",
+        'data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&fields=photo_200&access_token=%s", link, token1)',
+        'joinURL := neturl.QueryEscape("https://vk.com/call/join/" + link)\n\t'
+        'accessToken := neturl.QueryEscape(token1)\n\t'
+        'data = fmt.Sprintf("vk_join_link=%s&fields=photo_200&access_token=%s", joinURL, accessToken)',
+    )
+    patch_source(
+        package, "creds.go",
+        'originalData := fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&name=%s&access_token=%s", link, escapedName, token1)',
+        'originalData := fmt.Sprintf("vk_join_link=%s&name=%s&access_token=%s", joinURL, escapedName, accessToken)',
+    )
+    patch_source(
+        package, "creds.go",
+        'data = fmt.Sprintf("vk_join_link=https://vk.com/call/join/%s&name=%s&captcha_key=&captcha_sid=%s&is_sound_captcha=0&success_token=%s&captcha_ts=%s&captcha_attempt=%s&access_token=%s",\n'
+        '\t\t\t\t\tlink, escapedName, captchaErr.CaptchaSid, neturl.QueryEscape(successToken), captchaErr.CaptchaTs, captchaAttempt, token1)',
+        'data = fmt.Sprintf("vk_join_link=%s&name=%s&captcha_key=&captcha_sid=%s&is_sound_captcha=0&success_token=%s&captcha_ts=%s&captcha_attempt=%s&access_token=%s",\n'
+        '\t\t\t\t\tjoinURL, escapedName, captchaErr.CaptchaSid, neturl.QueryEscape(successToken), captchaErr.CaptchaTs, captchaAttempt, accessToken)',
+    )
+    patch_source(
+        package, "group.go",
+        'if getConfig && desktopBridgeMode && bridgeCancel != nil {\n\t\t\tbridgeCancel()\n\t\t}',
+        'if getConfig && desktopBridgeMode && bridgeCancel != nil {\n'
+        '\t\t\tif ctx.Err() == nil {\n'
+        '\t\t\t\tlunarisReportVKFailure(err)\n'
+        '\t\t\t}\n\t\t\tbridgeCancel()\n\t\t}',
+    )
+
+
 def prepare_android_source(package):
     # The desktop snapshot dispatches MRTT from main.go, but its implementation
     # is excluded on Android. Lunaris invokes only the qWDTT configuration mode.
@@ -106,6 +158,7 @@ def build(target, ndk):
         with zipfile.ZipFile(archive) as source:
             source.extractall(work, [name for name in source.namelist() if name.startswith(prefix)])
         package = work / prefix
+        prepare_vk_source(package)
         if target == "android":
             prepare_android_source(package)
         output = work / binary.name

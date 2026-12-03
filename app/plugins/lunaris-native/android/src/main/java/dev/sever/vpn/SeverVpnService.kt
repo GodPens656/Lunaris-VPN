@@ -26,7 +26,10 @@ import java.net.URLEncoder
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.Collections
+
+private typealias SidecarStarter = (String, ProcessBuilder, ((String) -> Unit)?) -> java.lang.Process
 
 /** Independent :vpn process: TUN, network changes, health checks and traffic counters. */
 open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(), PlatformInterface, CommandServerHandler {
@@ -38,7 +41,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private var sidecarLogs: Job? = null
     @Volatile private var mihomoActive = false
     private var tun: ParcelFileDescriptor? = null
-    private var network: Network? = null
+    @Volatile private var network: Network? = null
+    @Volatile private var qwdttRecoveryDeadline = 0L
     private var interfaceListener: InterfaceUpdateListener? = null
     private lateinit var connectivity: ConnectivityManager
     @Volatile private var state = "disconnected"
@@ -204,10 +208,17 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                                 if (!isActive) break
                                 if (++failures >= 3) { fail("Connection to native core was lost"); break }
                             }
-                            if (state == "connecting" && network != null) {
+                            if (state == "connecting" && qwdttRecoveryDeadline != 0L &&
+                                SystemClock.elapsedRealtime() >= qwdttRecoveryDeadline) {
+                                fail("qWDTT не восстановил подключение после смены сети. Повторите подключение.")
+                                break
+                            }
+                            val currentNetwork = network
+                            if (state == "connecting" && currentNetwork != null) {
                                 runCatching {
                                     probeConnection()
-                                    if (network != null && hasCore()) {
+                                    if (isActive && !stopping && network == currentNetwork && hasCore()) {
+                                        qwdttRecoveryDeadline = 0
                                         state = "connected"; foreground("Подключено"); broadcast()
                                     }
                                 }
@@ -373,10 +384,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private suspend fun runProbeSidecar(sidecar: JSONObject) {
         var process: java.lang.Process? = null
         var logs: Job? = null
-        val start: (String, ProcessBuilder) -> java.lang.Process = { _, builder ->
+        val start: SidecarStarter = { _, builder, reportFailure ->
             builder.redirectErrorStream(true).start().also {
                 process = it
-                logs = drainSidecar(it)
+                logs = drainSidecar(it, reportFailure)
             }
         }
         try {
@@ -405,7 +416,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
 
     private suspend fun startXray(
         config: String, port: Int,
-        start: (String, ProcessBuilder) -> java.lang.Process = ::startSidecar,
+        start: SidecarStarter = ::startSidecar,
     ) {
         // An executable in nativeLibraryDir is permitted by Android 10+ W^X policy.
         // Keep it in a separate process: libbox and Xray each embed a Go runtime.
@@ -418,7 +429,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         } finally {
             if (version.isAlive) version.destroyForcibly()
         }
-        val process = start("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"))
+        val process = start("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"), null)
         process.outputStream.use { it.write(config.toByteArray(Charsets.UTF_8)) }
         repeat(80) {
             if (!process.isAlive) throw IllegalStateException()
@@ -438,7 +449,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
 
     private suspend fun startQwdtt(
         config: JSONObject, port: Int,
-        start: (String, ProcessBuilder) -> java.lang.Process = ::startSidecar,
+        start: SidecarStarter = ::startSidecar,
     ) {
         val core = File(applicationInfo.nativeLibraryDir, "libqwdtt.so")
         if (!core.canExecute()) throw ProbeFailure("Ядро qWDTT отсутствует в этой сборке Android.")
@@ -447,8 +458,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         config.put("listen", "127.0.0.1:$udpPort")
         config.put("socks", "127.0.0.1:$port")
         config.put("probe_only", proxyOnly)
-        val underlying = physicalNetwork()
-        val dns = underlying?.let(connectivity::getLinkProperties)?.dnsServers.orEmpty()
+        val underlying = physicalNetwork() ?: throw ProbeFailure("Для подключения qWDTT нет активной сети.")
+        val dns = connectivity.getLinkProperties(underlying)?.dnsServers.orEmpty()
             .mapNotNull { it.hostAddress?.substringBefore('%') }
         val fallbackDns = config.optJSONArray("network_dns")?.let { fallback ->
             (0 until fallback.length()).map(fallback::getString)
@@ -463,12 +474,14 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             val cacheKey = java.security.MessageDigest.getInstance("SHA-256").digest(peer)
                 .take(12).joinToString("") { "%02x".format(it) }
             command.environment()["XDG_CACHE_HOME"] = File(directory, cacheKey).absolutePath
-            if (proxyOnly && underlying != null) {
+            if (proxyOnly) {
                 command.environment()["LUNARIS_QWDTT_NETWORK"] = java.lang.Long.toUnsignedString(underlying.networkHandle)
             }
-            val process = start("qWDTT", command)
-            val ready = withTimeoutOrNull(120_000) {
+            val failure = AtomicReference<String?>(null)
+            val process = start("qWDTT", command) { failure.compareAndSet(null, it) }
+            val ready = withTimeoutOrNull(QWDTT_STARTUP_TIMEOUT) {
                 while (process.isAlive) {
+                    failure.get()?.let { throw ProbeFailure(it) }
                     val open = runCatching {
                         Socket().use { it.connect(java.net.InetSocketAddress(loopback, port), 100) }
                     }.isSuccess
@@ -477,27 +490,56 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 }
                 false
             }
-            if (ready == null) throw ProbeFailure("Ядро qWDTT не подтвердило подключение за 120 секунд.")
+            // The final diagnostic may still be in the child's output pipe when it exits.
+            if (ready == false && failure.get() == null) delay(150)
+            failure.get()?.let { throw ProbeFailure(it) }
+            if (ready == null) throw ProbeFailure("qWDTT не получил конфигурацию туннеля за 120 секунд. Проверьте адрес сервера и хеши VK-звонков.")
             if (!ready) throw ProbeFailure("Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков.")
         } finally {
             file.delete()
         }
     }
 
-    private fun startSidecar(label: String, builder: ProcessBuilder): java.lang.Process {
+    private fun startSidecar(label: String, builder: ProcessBuilder, reportFailure: ((String) -> Unit)?): java.lang.Process {
         val process = builder.redirectErrorStream(true).start()
         sidecar = process
         sidecarLabel = label
-        sidecarLogs = drainSidecar(process)
+        sidecarLogs = drainSidecar(process, reportFailure)
         return process
     }
 
-    private fun drainSidecar(process: java.lang.Process): Job = scope.launch {
-        // Drain provider diagnostics without retaining credentials or sending them to Logcat.
-        runCatching { process.inputStream.use { input ->
-            val discard = ByteArray(4096)
-            while (input.read(discard) != -1) { }
-        } }
+    private fun drainSidecar(process: java.lang.Process, reportFailure: ((String) -> Unit)?): Job = scope.launch {
+        // Map known failures to fixed messages. Provider output can carry credentials.
+        runCatching {
+            if (reportFailure == null) process.inputStream.use { input ->
+                val discard = ByteArray(4096)
+                while (input.read(discard) != -1) { }
+            } else process.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { line -> qwdttStartupError(line)?.let(reportFailure) }
+            }
+        }
+    }
+
+    private fun qwdttStartupError(line: String): String? = when {
+        line.startsWith("LUNARIS_QWDTT_VK_ERROR ") -> when (line.substringAfter(' ').trim()) {
+            "invalid_room_code" -> "VK отклонил код комнаты звонка."
+            "room_unavailable" -> "VK не нашёл комнату звонка или она закрыта."
+            "room_rejected" -> "VK отказал во входе в комнату звонка."
+            "verification_required" -> "Для входа в комнату VK требуется подтверждение."
+            "network" -> "qWDTT не удалось связаться с VK для получения параметров звонка."
+            "credentials_unavailable" -> "VK не вернул данные TURN для комнаты звонка."
+            else -> null
+        }
+        "FATAL_AUTH: " in line -> when (line.substringAfter("FATAL_AUTH: ").trim()) {
+            "неверный пароль подключения" -> "Сервер qWDTT отклонил пароль подключения."
+            "срок действия пароля истёк" -> "Срок действия пароля qWDTT истёк."
+            "пароль привязан к другому устройству" -> "Пароль qWDTT привязан к другому устройству."
+            else -> "Сервер qWDTT отказал в доступе."
+        }
+        "[КЛИЕНТ] Ошибка разбора пира:" in line -> "Не удалось разрешить адрес сервера qWDTT."
+        "[qWDTT] Config:" in line -> "Ядро qWDTT не смогло загрузить конфигурацию."
+        "[qWDTT] VK требует ручное решение капчи." in line -> "VK требует ручного подтверждения для qWDTT."
+        else -> null
     }
 
     private fun hasCore() = command != null || mihomoActive
@@ -592,8 +634,9 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     } }
     private suspend fun fail(message: String) { serial.withLock { failLocked(message) } }
     private fun failLocked(message: String) {
+        initializing = true
+        error = message; state = "error"; broadcast()
         cleanup()
-        state = "error"; error = message; broadcast()
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     }
     private fun cleanup() {
@@ -625,6 +668,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         sidecar = null
         sidecarLogs?.cancel(); sidecarLogs = null
         network = null; interfaceListener = null
+        qwdttRecoveryDeadline = 0
         if (!proxyOnly) runCatching { setUnderlyingNetworks(null) }
         apiSecret = ""; started = 0
         initializing = false
@@ -638,6 +682,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private companion object {
         const val NOTIFICATION_ID = 4001
         const val RESTORE_NOTIFICATION = "dev.sever.vpn.RESTORE_NOTIFICATION"
+        const val QWDTT_STARTUP_TIMEOUT = 120_000L
+        const val QWDTT_RECOVERY_TIMEOUT = 45_000L
         val proxyCore = Mutex()
     }
     override fun onRevoke() {
@@ -663,12 +709,17 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     }
     override fun onTaskRemoved(rootIntent: Intent?) { /* Foreground service survives UI task removal. */ }
 
+    private fun recoverNetwork(message: String) {
+        if (sidecarLabel == "qWDTT") qwdttRecoveryDeadline = SystemClock.elapsedRealtime() + QWDTT_RECOVERY_TIMEOUT
+        state = "connecting"; foreground(message); broadcast()
+    }
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(next: Network) {
             if (!networkRegistered || stopping) return
             val changed = network != next
             network = next
-            if (changed && state == "connected") { state = "connecting"; foreground("Проверяем новую сеть…"); broadcast() }
+            if (changed && state == "connected") recoverNetwork("Проверяем новую сеть…")
             updateInterface()
             if (changed && !initializing) resetCoreNetwork()
         }
@@ -679,7 +730,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             if (!networkRegistered || stopping) return
             if (network == lost) {
                 network = null; setUnderlyingNetworks(null); updateInterface(); resetCoreNetwork()
-                if (state == "connected") { state = "connecting"; foreground("Ожидаем сеть…"); broadcast() }
+                if (state == "connected") recoverNetwork("Ожидаем сеть…")
             }
         }
         override fun onCapabilitiesChanged(next: Network, caps: NetworkCapabilities) {

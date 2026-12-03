@@ -2,6 +2,7 @@ param(
     [ValidateSet('windows', 'apk', 'all')][string]$Target = 'all',
     [string]$BuildDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'lunaris-compose-release'),
     [string]$Gradle,
+    [string]$InnoSetup,
     [switch]$UsePreparedCores
 )
 
@@ -81,8 +82,9 @@ try {
         $msi = Get-ChildItem -LiteralPath (Join-Path $project 'ui/build/compose/binaries/main/msi') -Filter "*$version.msi" |
             Select-Object -First 1
         if (-not $msi) { throw 'Gradle did not produce the MSI installer.' }
-        $file = Join-Path $dist.FullName "LunarisClient-$version-windows-x64.msi"
-        Copy-Item -LiteralPath $msi.FullName -Destination $file
+        & (Join-Path $PSScriptRoot 'package_windows_installer.ps1') -Project $project -Version $version `
+            -Payload $msi.FullName -Output $dist.FullName -InnoSetup $InnoSetup
+        $file = Join-Path $dist.FullName "LunarisClient-$version-windows-x64.exe"
         $outputs += $file
     }
     if ($android) {
@@ -94,7 +96,7 @@ try {
         $outputs += $file
     }
     Get-ChildItem -LiteralPath $dist.FullName -File | Where-Object {
-        $_.Name -in @("LunarisClient-$version-windows-x64.msi", "LunarisClient-$version-arm64.apk")
+        $_.Name -in @("LunarisClient-$version-windows-x64.exe", "LunarisClient-$version-arm64.apk")
     } | Get-FileHash -Algorithm SHA256 | ForEach-Object {
         "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))"
     } | Set-Content -Encoding ascii (Join-Path $dist.FullName "SHA256SUMS-$version.txt")

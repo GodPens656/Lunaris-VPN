@@ -228,6 +228,8 @@ pub struct Subscription {
     pub id: String,
     pub name: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_link: Option<String>,
     #[serde(default)]
     pub kind: SubscriptionKind,
     #[serde(default)]

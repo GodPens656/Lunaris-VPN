@@ -1,5 +1,6 @@
 """Stage release inputs in an ASCII path for the Android NDK and jpackage."""
 import argparse
+from math import hypot
 from pathlib import Path
 import shutil
 
@@ -7,6 +8,29 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = "app/plugins/lunaris-native/android"
+
+
+def stage_windows_branding(resources: Path, brand: Path):
+    with Image.open(brand) as source:
+        icon = source.convert("RGBA")
+        icon.save(resources / "lunaris.ico", sizes=[(px, px) for px in (16, 24, 32, 48, 64, 128, 256)])
+        icon.resize((64, 64), Image.Resampling.LANCZOS).save(resources / "setup-icon.png")
+        mark = icon.resize((132, 132), Image.Resampling.LANCZOS)
+    width, height = 328, 628
+    for theme, base, glow in (
+        ("light", (239, 238, 251), (186, 168, 251)),
+        ("dark", (18, 19, 34), (93, 65, 158)),
+    ):
+        art = Image.new("RGB", (width, height))
+        colors = []
+        for y in range(height):
+            for x in range(width):
+                radius = hypot((x - width / 2) / 190, (y - height * .42) / 292)
+                light = max(0, 1 - radius) ** 1.6
+                colors.append(tuple(round(a + (b - a) * light) for a, b in zip(base, glow)))
+        art.putdata(colors)
+        art.paste(mark, ((width - mark.width) // 2, round(height * .42 - mark.height / 2)), mark)
+        art.save(resources / f"setup-{theme}.png", optimize=True)
 
 
 def stage(output: Path, target: str):
@@ -31,9 +55,7 @@ def stage(output: Path, target: str):
                             ignore=shutil.ignore_patterns(".gitkeep"))
         shutil.copy2(ROOT / "LICENSE", resources / "assets/licenses/Lunaris-LICENSE")
         brand = output / "app/compose/ui/src/commonMain/composeResources/drawable/lunaris_brand.png"
-        with Image.open(brand) as source:
-            icon = source.convert("RGBA")
-            icon.save(resources / "lunaris.ico", sizes=[(px, px) for px in (16, 24, 32, 48, 64, 128, 256)])
+        stage_windows_branding(resources, brand)
 
 
 if __name__ == "__main__":

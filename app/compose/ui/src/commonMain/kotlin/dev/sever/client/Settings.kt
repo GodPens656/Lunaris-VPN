@@ -25,7 +25,12 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-internal fun LazyListScope.settings(model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long) {
+internal fun LazyListScope.settings(
+    model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, openAppearance: () -> Unit,
+) {
+    item("appearance") {
+        SettingsPanel("Кастомизация", Glyph.Moon, openAppearance, Glyph.Arrow)
+    }
     item("connection") {
         SettingsSection("Подключение", Glyph.Shield) {
             if (platform.desktop) SettingPicker(model, "Режим", "mode", connectionModes)
@@ -121,24 +126,32 @@ internal fun LazyListScope.settings(model: LunarisModel, state: JsonObject, plat
 
 @Composable
 private fun SettingsSection(title: String, glyph: Glyph, content: @Composable ColumnScope.() -> Unit) {
-    val look = LocalChrome.current
     var open by rememberSaveable { mutableStateOf(false) }
+    val angle by animateFloatAsState(if (open) 180f else 0f, tween(190))
+    SettingsPanel(title, glyph, { open = !open }, Glyph.Chevron, angle) {
+        AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+        }
+    }
+}
+
+@Composable
+private fun SettingsPanel(title: String, glyph: Glyph, action: () -> Unit, indicator: Glyph,
+    rotation: Float = 0f, content: @Composable () -> Unit = {}) {
+    val look = LocalChrome.current
     ChromeSurface(Modifier.fillMaxWidth()) {
         Column {
-            val angle by animateFloatAsState(if (open) 180f else 0f, tween(190))
-            Row(Modifier.fillMaxWidth().chromeClick(role = Role.Button) { open = !open }
+            Row(Modifier.fillMaxWidth().chromeClick(role = Role.Button, onClick = action)
                 .heightIn(min = 60.dp).padding(horizontal = 18.dp, vertical = 11.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 LineIcon(glyph, color = look.accentInk)
                 Text(title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Box(Modifier.graphicsLayer { rotationZ = angle }) {
-                    LineIcon(Glyph.Chevron, 17.dp, look.muted)
+                Box(Modifier.graphicsLayer { rotationZ = rotation }) {
+                    LineIcon(indicator, 17.dp, look.muted)
                 }
             }
-            AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
-            }
+            content()
         }
     }
 }

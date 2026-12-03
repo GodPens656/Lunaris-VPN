@@ -19,6 +19,7 @@ use std::sync::{
 struct Fake {
     state: Mutex<CoreState>,
     fail: AtomicBool,
+    reject_connection: AtomicBool,
     starts: Mutex<Vec<String>>,
     probes: Mutex<Vec<String>>,
     probe_barrier: Option<tokio::sync::Barrier>,
@@ -38,6 +39,9 @@ impl Host for Fake {
     }
     async fn connect(&self, p: &Profile, _: &Settings) -> Result<CoreState> {
         self.starts.lock().unwrap().push(p.key());
+        if self.reject_connection.load(Ordering::SeqCst) {
+            return Err("Сервер qWDTT отклонил пароль подключения.".into());
+        }
         let s = CoreState {
             status: "connected".into(),
             ..Default::default()
@@ -694,6 +698,16 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
         initial["subscriptions"][0]["id"]
     );
     assert_eq!(initial["selected"], initial["profiles"][0]["key"]);
+    assert_eq!(
+        engine
+            .dispatch(
+                "get_subscription_link",
+                json!({"id": initial["subscriptions"][0]["id"]})
+            )
+            .await
+            .unwrap(),
+        link
+    );
     for secret in ["first_hash", "second_hash", "secret", "2001:db8::5"] {
         assert!(!initial.to_string().contains(secret));
     }
@@ -758,6 +772,105 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
         desktop["route"]["rules"][0]["process_name"],
         json!(["qwdtt.exe"])
     );
+}
+
+#[tokio::test]
+async fn subscription_copy_returns_exact_saved_link_without_adding_it_to_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let mut repo = Repository::open(dir.path().into(), host.clone())
+        .await
+        .unwrap();
+    let mut state = repo.state.clone();
+    let direct = "https://example.invalid/sub?token=fixture%2Babc";
+    let wrapped = "lunaris://import://https://example.invalid/sub?token=fixture%2Babc";
+    state.subscriptions.extend([
+        Subscription {
+            id: "legacy".into(),
+            url: direct.into(),
+            ..Default::default()
+        },
+        Subscription {
+            id: "wrapped".into(),
+            url: direct.into(),
+            original_link: Some(wrapped.into()),
+            ..Default::default()
+        },
+    ]);
+    repo.commit(state).await.unwrap();
+    drop(repo);
+
+    let engine = Engine::new(dir.path().into(), host, Default::default())
+        .await
+        .unwrap();
+    assert!(!engine
+        .snapshot()
+        .await
+        .to_string()
+        .contains("fixture%2Babc"));
+    for (id, expected) in [("legacy", direct), ("wrapped", wrapped)] {
+        assert_eq!(
+            engine
+                .dispatch("get_subscription_link", json!({"id": id}))
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    assert!(engine
+        .dispatch("get_subscription_link", json!({"id": "missing"}))
+        .await
+        .is_err());
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn qwdtt_connection_error_survives_an_idle_host_snapshot() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    let link = "qwdtt://config?name=main&peer=qwdtt.example%3A56002&hashes=fixture_hash&workers=18&port=9000&pass=fixture_pass";
+    let initial = engine
+        .dispatch("add_subscription", json!({"url": link}))
+        .await
+        .unwrap();
+    assert_eq!(initial["subscriptions"][0]["count"], 1);
+    host.reject_connection.store(true, Ordering::SeqCst);
+    engine.dispatch("connect", json!({})).await.unwrap();
+    let failed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.dispatch("snapshot", json!({})).await.unwrap();
+            if snapshot["status"] == "error" {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(failed["error"], "Сервер qWDTT отклонил пароль подключения.");
+    let refreshed = engine.dispatch("snapshot", json!({})).await.unwrap();
+    assert_eq!(refreshed["error"], failed["error"]);
+    let disconnected = engine.dispatch("disconnect", json!({})).await.unwrap();
+    assert_eq!(disconnected["status"], "disconnected");
+    assert!(disconnected["error"].is_null());
+    engine.shutdown().await.unwrap();
+    drop(engine);
+
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    let config = config::android(
+        &repo.state.profiles[0],
+        &Settings::default(),
+        "api",
+        "bridge",
+    )
+    .unwrap();
+    assert_eq!(config["sever_qwdtt"]["peer"], "qwdtt.example:56002");
+    assert_eq!(config["sever_qwdtt"]["workers"], 18);
 }
 
 #[tokio::test]

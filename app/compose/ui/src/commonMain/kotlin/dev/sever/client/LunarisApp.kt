@@ -1,34 +1,51 @@
 package dev.sever.client
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.sever.client.resources.Res
@@ -36,6 +53,7 @@ import dev.sever.client.resources.lunaris_brand
 import kotlinx.serialization.json.*
 import org.jetbrains.compose.resources.painterResource
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 private enum class Page(val title: String, val icon: Glyph) {
     Home("Подключение", Glyph.Shield), Servers("Серверы", Glyph.Servers),
@@ -48,27 +66,60 @@ private val statusLabels = mapOf(
     "disconnected" to "Отключено", "connected" to "Подключено", "connecting" to "Подключается…",
     "disconnecting" to "Отключается…", "error" to "Ошибка подключения"
 )
+private val navigationOptions = listOf("auto" to "Автоматически", "top" to "Сверху", "bottom" to "Снизу",
+    "left" to "Слева", "right" to "Справа")
+private val fontOptions = listOf("system" to "Системный", "sans" to "Без засечек",
+    "serif" to "С засечками", "mono" to "Моноширинный")
+private val fontSizes = listOf("90", "100", "110", "120").map { it to "$it%" }
+private val iconOptions = listOf("normal" to "Обычные", "thin" to "Тонкие", "bold" to "Утолщённые")
 
 private data class Appearance(
     val theme: String = "glass",
     val scheme: String = "system",
     val accent: String = "",
-    val wallpaper: String = "waves",
-    val intensity: Float = 0.6f
+    val wallpaper: WallpaperMode = WallpaperMode.Waves,
+    val intensity: Int = 60,
+    val glass: GlassEffect = GlassEffect.Light,
+    val animateTransitions: Boolean = true,
+    val showFlag: Boolean = true,
+    val showQuickConnect: Boolean = true,
+    val navigation: String = "auto",
+    val font: String = "system",
+    val fontScale: String = "100",
+    val icons: String = "normal",
 ) {
     fun encode() = json(
         "theme" to JsonPrimitive(theme), "scheme" to JsonPrimitive(scheme),
-        "accent" to JsonPrimitive(accent), "wallpaper" to JsonPrimitive(wallpaper),
-        "intensity" to JsonPrimitive(intensity)
+        "accent" to JsonPrimitive(accent), "wallpaper" to JsonPrimitive(wallpaper.id),
+        "intensity" to JsonPrimitive(intensity / 100f), "glass" to JsonPrimitive(glass.id),
+        "animate_transitions" to JsonPrimitive(animateTransitions), "show_flag" to JsonPrimitive(showFlag),
+        "show_quick_connect" to JsonPrimitive(showQuickConnect), "navigation" to JsonPrimitive(navigation),
+        "font" to JsonPrimitive(font), "font_scale" to JsonPrimitive(fontScale), "icons" to JsonPrimitive(icons),
     ).toString()
 
     companion object {
         fun decode(value: String?): Appearance {
             val data = runCatching { Json.parseToJsonElement(value.orEmpty()).jsonObject }.getOrNull() ?: return Appearance()
+            val theme = data.text("theme") ?: "glass"
+            fun option(key: String, allowed: List<Pair<String, String>>, fallback: String) =
+                data.text(key)?.takeIf { value -> allowed.any { it.first == value } } ?: fallback
+            fun enabled(key: String) = (data[key] as? JsonPrimitive)?.booleanOrNull ?: true
             return Appearance(
-                data.text("theme") ?: "glass", data.text("scheme") ?: "system",
-                data.text("accent").orEmpty(), data.text("wallpaper") ?: "waves",
-                data.number("intensity")?.toFloat()?.coerceIn(0.1f, 1f) ?: 0.6f
+                theme = theme,
+                scheme = data.text("scheme") ?: "system",
+                accent = data.text("accent").orEmpty(),
+                wallpaper = WallpaperMode.entries.firstOrNull { it.id == data.text("wallpaper") } ?: WallpaperMode.Waves,
+                intensity = data.number("intensity")?.takeIf { it.isFinite() }
+                    ?.coerceIn(0.1, 1.0)?.times(100)?.roundToInt() ?: 60,
+                glass = GlassEffect.entries.firstOrNull { it.id == data.text("glass") }
+                    ?: if (theme == "glass") GlassEffect.Full else GlassEffect.Off,
+                animateTransitions = enabled("animate_transitions"),
+                showFlag = enabled("show_flag"),
+                showQuickConnect = enabled("show_quick_connect"),
+                navigation = option("navigation", navigationOptions, "auto"),
+                font = option("font", fontOptions, "system"),
+                fontScale = option("font_scale", fontSizes, "100"),
+                icons = option("icons", iconOptions, "normal"),
             )
         }
     }
@@ -81,7 +132,7 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
     var page by rememberSaveable { mutableStateOf(Page.Home) }
     var search by rememberSaveable { mutableStateOf("") }
     var appearance by remember(platform) { mutableStateOf(Appearance.decode(platform.readAppearance())) }
-    var appearanceOpen by remember { mutableStateOf(false) }
+    var appearanceOpen by rememberSaveable { mutableStateOf(false) }
     var importMode by remember { mutableStateOf<String?>(null) }
     var confirmation by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     val snackbars = remember { SnackbarHostState() }
@@ -110,27 +161,65 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
     } else {
         if (violet) Color(0xFF5941B2) else Color(0xFF167663)
     }
-    val look = remember(appearance.theme, dark, accent) { Chrome(appearance.theme, dark, accent) }
+    val glass = if (!platform.desktop && appearance.glass == GlassEffect.Full) GlassEffect.Light else appearance.glass
+    val iconWidth = when (appearance.icons) { "thin" -> 1.15f; "bold" -> 2.15f; else -> 1.55f }
+    val look = remember(appearance.theme, dark, accent, glass, iconWidth) {
+        Chrome(appearance.theme, dark, accent, glass, iconWidth)
+    }
     val snapshot = model.snapshot
-    val selectedKey = snapshot?.text("selected")
-    val selectedName = if (selectedKey == null) null else snapshot.objects("profiles")
-        .firstOrNull { it.text("key") == selectedKey }?.text("name")
+    val profile = snapshot?.let { state ->
+        val selected = state.text("selected")
+        state.objects("profiles").find { it.text("key") == selected }
+    }
+    val selectedName = profile?.text("name")?.takeIf { appearance.showFlag }
     val flag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
-    MaterialTheme(colorScheme = look.scheme(), shapes = Shapes(
+    val wallpaperTime = rememberWallpaperTime(animateWallpaper && appearance.wallpaper != WallpaperMode.Off)
+    val status = snapshot?.text("status")
+    val choosing = snapshot?.flag("auto_selecting") == true
+    val canToggle = snapshot != null && !model.togglePending && !model.busy && status != "disconnecting" &&
+        (status == "connected" || status == "connecting" || (profile != null && !choosing))
+    val openAppearance = { appearanceOpen = true }
+    val family = when (appearance.font) {
+        "sans" -> FontFamily.SansSerif
+        "serif" -> FontFamily.Serif
+        "mono" -> FontFamily.Monospace
+        else -> FontFamily.Default
+    }
+    val density = LocalDensity.current
+    val fontDensity = remember(density, appearance.fontScale) {
+        Density(density.density, density.fontScale * appearance.fontScale.toInt() / 100f)
+    }
+    val typography = remember(family) { Typography().withFontFamily(family) }
+    MaterialTheme(colorScheme = look.scheme(), typography = typography, shapes = Shapes(
         small = RoundedCornerShape(11.dp), medium = RoundedCornerShape(17.dp),
         large = RoundedCornerShape(look.radius), extraLarge = RoundedCornerShape(28.dp)
     )) {
-        CompositionLocalProvider(LocalChrome provides look, LocalContentColor provides look.ink) {
-            GlassScene(appearance.wallpaper, appearance.intensity, animateWallpaper, flag) {
+        CompositionLocalProvider(
+            LocalChrome provides look, LocalContentColor provides look.ink, LocalDensity provides fontDensity,
+            LocalScreenTransitions provides appearance.animateTransitions,
+        ) {
+            GlassScene(appearance.wallpaper, appearance.intensity / 100f, wallpaperTime, flag, platform.desktop) {
                 val wide = maxWidth >= 680.dp
                 val narrowSidebar = maxWidth <= 900.dp
                 val sidePadding = if (wide) 32.dp else 14.dp
-                Row(Modifier.fillMaxSize().safeDrawingPadding()) {
-                    if (wide) Sidebar(page, snapshot?.text("version"), narrowSidebar) { page = it }
+                val navigation = if (appearance.navigation == "auto") {
+                    if (wide) "left" else "bottom"
+                } else appearance.navigation
+                val mobileBottom = !platform.desktop && navigation == "bottom"
+                val overlayBottom = mobileBottom && look.glass
+                var bottomBarHeight by remember { mutableIntStateOf(0) }
+                val overlayPadding = if (overlayBottom) with(LocalDensity.current) { bottomBarHeight.toDp() } else 0.dp
+                val safeInsets = WindowInsets.safeDrawing
+                val screenInsets = if (mobileBottom) {
+                    safeInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+                } else safeInsets
+                Row(Modifier.fillMaxSize().windowInsetsPadding(screenInsets)) {
+                    if (navigation == "left") Sidebar(page, snapshot?.text("version"), narrowSidebar, !wide) { page = it }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
-                        Header(page, snapshot, sidePadding, wide,
+                        Header(page, snapshot, canToggle, appearance.showQuickConnect, model::toggleConnection, sidePadding, wide,
                             if (platform.desktop && model.settings.flag("minimize_to_tray")) platform::minimize else null,
-                            { appearanceOpen = true })
+                            openAppearance)
+                        if (navigation == "top") HorizontalNavigation(page) { page = it }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             if (snapshot == null) {
                                 Column(Modifier.align(Alignment.Center).padding(24.dp),
@@ -144,24 +233,24 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
                                         ChromeButton("Повторить", model::retry)
                                     }
                                 }
-                            } else AnimatedContent(page, Modifier.fillMaxSize(),
-                                transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "Раздел Lunaris") { destination ->
+                            } else PageContent(page, appearance.animateTransitions) { destination ->
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                                     LazyColumn(
                                         Modifier.widthIn(max = 1100.dp).fillMaxWidth().fillMaxHeight(),
-                                        contentPadding = PaddingValues(start = sidePadding, end = sidePadding, bottom = 24.dp),
+                                        contentPadding = PaddingValues(start = sidePadding, end = sidePadding,
+                                            bottom = 24.dp + overlayPadding),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         when (destination) {
                                             Page.Home -> {
-                                                home(model, snapshot, platform, now, { page = Page.Servers })
+                                                home(model, snapshot, profile, platform, now, canToggle, { page = Page.Servers })
                                                 servers(model, snapshot, null, {}, { importMode = "manual" }, { confirmation = it })
                                             }
                                             Page.Servers -> servers(model, snapshot, search, { search = it },
                                                 { importMode = "manual" }, { confirmation = it })
                                             Page.Subscriptions -> subscriptions(model, snapshot, platform, now,
                                                 { importMode = "subscription" }, { confirmation = it })
-                                            Page.Settings -> settings(model, snapshot, platform, now)
+                                            Page.Settings -> settings(model, snapshot, platform, now, openAppearance)
                                             Page.Logs -> items(snapshot.strings("logs").ifEmpty { listOf("Записей пока нет.") }) {
                                                 Panel { Caption(it) }
                                             }
@@ -169,29 +258,46 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
                                     }
                                 }
                             }
-                            SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp))
+                            SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter)
+                                .padding(start = 12.dp, end = 12.dp, bottom = overlayPadding))
+                            if (overlayBottom) HorizontalNavigation(page,
+                                Modifier.align(Alignment.BottomCenter).onSizeChanged { bottomBarHeight = it.height },
+                                bottomInset = true) { page = it }
                         }
-                        if (!wide) BottomNavigation(page) { page = it }
+                        if (navigation == "bottom" && !overlayBottom) {
+                            HorizontalNavigation(page, bottomInset = mobileBottom) { page = it }
+                        }
                     }
+                    if (navigation == "right") Sidebar(page, snapshot?.text("version"), narrowSidebar, !wide) { page = it }
                 }
             }
             val mode = importMode
             val link = model.importLink
-            if (mode != null || link != null) ImportDialog(if (link != null) "subscription" else mode.orEmpty(), link, model) {
+            val importRequest = if (link != null) "subscription" to link else mode?.let { it to null }
+            val dismissImport = {
                 model.importLink = null
                 importMode = null
             }
-            confirmation?.let { (message, action) ->
+            ChromeDialogHost(importRequest, dismissImport) { (initialMode, initialLink) ->
+                ImportDialog(initialMode, initialLink, model, dismissImport)
+            }
+            ChromeDialogHost(confirmation, { confirmation = null }) { (message, action) ->
                 ChromeDialog(message, Glyph.Trash, { confirmation = null }, "Удалить",
                     { confirmation = null; action() }, cancel = "Отмена") {
                     Caption("Активное подключение к удаляемому серверу будет остановлено.")
                 }
             }
-            if (appearanceOpen) AppearanceDialog(appearance, {
-                appearance = it
-                platform.saveAppearance(it.encode())
-            }, { appearanceOpen = false })
-            model.update?.let { update ->
+            val dismissAppearance = { appearanceOpen = false }
+            ChromeDialogHost(Unit.takeIf { appearanceOpen }, dismissAppearance) {
+                AppearanceDialog(appearance.copy(glass = glass), platform.desktop, wallpaperTime, flag, { update ->
+                    val next = update(appearance)
+                    if (next != appearance) {
+                        appearance = next
+                        platform.saveAppearance(next.encode())
+                    }
+                }, dismissAppearance)
+            }
+            ChromeDialogHost(model.update, { model.update = null }) { update ->
                 ChromeDialog("Доступно обновление", Glyph.Down, { model.update = null }, "Скачать", {
                     model.command("download_app_update", arg("version", update.text("version").orEmpty())) { model.update = null }
                 }, cancel = "Позже", enabled = !model.busy) {
@@ -203,35 +309,83 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
     }
 }
 
+private fun Typography.withFontFamily(family: FontFamily) = copy(
+    displayLarge = displayLarge.copy(fontFamily = family),
+    displayMedium = displayMedium.copy(fontFamily = family),
+    displaySmall = displaySmall.copy(fontFamily = family),
+    headlineLarge = headlineLarge.copy(fontFamily = family),
+    headlineMedium = headlineMedium.copy(fontFamily = family),
+    headlineSmall = headlineSmall.copy(fontFamily = family),
+    titleLarge = titleLarge.copy(fontFamily = family),
+    titleMedium = titleMedium.copy(fontFamily = family),
+    titleSmall = titleSmall.copy(fontFamily = family),
+    bodyLarge = bodyLarge.copy(fontFamily = family),
+    bodyMedium = bodyMedium.copy(fontFamily = family),
+    bodySmall = bodySmall.copy(fontFamily = family),
+    labelLarge = labelLarge.copy(fontFamily = family),
+    labelMedium = labelMedium.copy(fontFamily = family),
+    labelSmall = labelSmall.copy(fontFamily = family),
+)
+
 @Composable
-private fun Header(page: Page, snapshot: JsonObject?, horizontal: Dp, wide: Boolean,
+private fun PageContent(page: Page, animated: Boolean, content: @Composable (Page) -> Unit) {
+    val pagerState = rememberPagerState(initialPage = page.ordinal) { Page.entries.size }
+    val focusManager = LocalFocusManager.current
+    var contentHasFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(page, animated) {
+        if (contentHasFocus) focusManager.clearFocus()
+        if (animated) {
+            // The pager can be composed during the responsive layout's measure pass.
+            withFrameNanos { }
+            pagerState.animateScrollToPage(
+                page.ordinal,
+                animationSpec = tween(300, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)),
+            )
+        } else {
+            pagerState.requestScrollToPage(page.ordinal)
+        }
+    }
+    HorizontalPager(
+        state = pagerState,
+        modifier = Modifier.fillMaxSize().clipToBounds()
+            .onFocusChanged { contentHasFocus = it.hasFocus }.focusGroup(),
+        userScrollEnabled = false,
+        key = { Page.entries[it] },
+    ) { index -> content(Page.entries[index]) }
+}
+
+@Composable
+private fun Header(page: Page, snapshot: JsonObject?, canToggle: Boolean, showQuickConnect: Boolean,
+    toggle: () -> Unit, horizontal: Dp, wide: Boolean,
     minimize: (() -> Unit)?, appearance: () -> Unit) {
     val look = LocalChrome.current
     val status = snapshot?.text("status")
-    val tone = when (status) {
-        "connected" -> Color(0xFF45B98B)
-        "connecting", "disconnecting" -> Color(0xFFE2AD4F)
-        "error" -> MaterialTheme.colorScheme.error
-        else -> look.muted
-    }
     Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = if (wide) 23.dp else 15.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(page.title, Modifier.weight(1f), color = look.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
             fontSize = if (wide) 32.sp else 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.75).sp)
-        if (snapshot != null || wide) {
-            val caption = if (snapshot?.flag("auto_selecting") == true) "Автоподбор…" else
-                statusLabels[status] ?: "Открываем хранилище…"
-            ChromeBadge(if (!wide && status == "error") "Ошибка" else caption, dot = tone)
+        val buttonSize = if (wide) 40.dp else 36.dp
+        if (showQuickConnect && snapshot != null) {
+            val caption = if (snapshot.flag("auto_selecting")) "Автоподбор…" else
+                statusLabels[status] ?: "Отключено"
+            MiniPowerButton(status, caption, canToggle, toggle, buttonSize)
         }
-        val buttonSize = if (wide) 38.dp else 34.dp
         if (minimize != null) ChromeIconButton(Glyph.Tray, "Свернуть в трей", minimize, size = buttonSize)
-        ChromeIconButton(Glyph.Moon, "Внешний вид", appearance, size = buttonSize)
+        ChromeIconButton(Glyph.Moon, "Кастомизация", appearance, size = buttonSize)
     }
 }
 
 @Composable
-private fun Sidebar(page: Page, version: String?, narrow: Boolean, select: (Page) -> Unit) {
+private fun Sidebar(page: Page, version: String?, narrow: Boolean, compact: Boolean, select: (Page) -> Unit) {
     val look = LocalChrome.current
+    if (compact) {
+        ChromeSurface(Modifier.width(56.dp).fillMaxHeight(), radius = 0.dp) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+                NavigationItems(page, horizontal = false, small = true, select = select)
+            }
+        }
+        return
+    }
     ChromeSurface(Modifier.width(if (narrow) 184.dp else 234.dp).fillMaxHeight()
         .padding(start = if (look.glass) 16.dp else 0.dp, top = if (look.glass) 16.dp else 0.dp,
             bottom = if (look.glass) 16.dp else 0.dp),
@@ -247,11 +401,7 @@ private fun Sidebar(page: Page, version: String?, narrow: Boolean, select: (Page
                 }
             }
             Spacer(Modifier.height(30.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Page.entries.forEach { destination ->
-                    NavigationItem(destination, page == destination, false, Modifier.fillMaxWidth()) { select(destination) }
-                }
-            }
+            NavigationItems(page, horizontal = false, small = false, select = select)
             Spacer(Modifier.weight(1f))
             if (version != null) Caption("Версия $version", Modifier.padding(start = 12.dp))
         }
@@ -259,15 +409,64 @@ private fun Sidebar(page: Page, version: String?, narrow: Boolean, select: (Page
 }
 
 @Composable
-private fun BottomNavigation(page: Page, select: (Page) -> Unit) {
+private fun HorizontalNavigation(
+    page: Page, modifier: Modifier = Modifier, bottomInset: Boolean = false, select: (Page) -> Unit,
+) {
     val look = LocalChrome.current
-    ChromeSurface(Modifier.fillMaxWidth().padding(horizontal = if (look.glass) 8.dp else 0.dp)
+    val bar = if (bottomInset) {
+        val surface = if (look.glass) modifier else modifier.background(look.panel)
+        surface.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+    } else modifier
+    ChromeSurface(bar.fillMaxWidth().padding(horizontal = if (look.glass) 8.dp else 0.dp)
         .padding(bottom = if (look.glass) 8.dp else 0.dp),
         radius = if (look.glass) 26.dp else 0.dp) {
-        Row(Modifier.fillMaxWidth().padding(5.dp)) {
-            Page.entries.forEach { destination ->
-                NavigationItem(destination, page == destination, true, Modifier.weight(1f)) { select(destination) }
+        NavigationItems(page, horizontal = true, small = true, modifier = Modifier.padding(5.dp), select = select)
+    }
+}
+
+@Composable
+private fun NavigationItems(
+    page: Page, horizontal: Boolean, small: Boolean, modifier: Modifier = Modifier, select: (Page) -> Unit,
+) {
+    val look = LocalChrome.current
+    val spacing = if (small) 0.dp else 6.dp
+    val duration = if (LocalScreenTransitions.current) 300 else 0
+    val position by animateFloatAsState(page.ordinal.toFloat(),
+        tween(duration, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)))
+    val tabs = modifier.fillMaxWidth().drawWithCache {
+        val count = Page.entries.size
+        val gap = spacing.toPx()
+        val width = if (horizontal) size.width / count else size.width
+        val height = if (horizontal) size.height else (size.height - gap * (count - 1)) / count
+        val fill = if (look.glass) Brush.verticalGradient(
+            listOf(look.accent.copy(alpha = if (look.dark) 0.30f else 0.14f),
+                look.accent.copy(alpha = if (look.dark) 0.50f else 0.28f)), endY = height.coerceAtLeast(1f),
+        ) else SolidColor(look.lens)
+        val corner = CornerRadius(16.dp.toPx())
+        val strokeWidth = 1.dp.toPx()
+        val stroke = Stroke(strokeWidth)
+        onDrawBehind {
+            if (width <= strokeWidth || height <= strokeWidth) return@onDrawBehind
+            val x = if (!horizontal) 0f else if (layoutDirection == LayoutDirection.Rtl) {
+                (count - 1 - position) * width
+            } else position * width
+            val y = if (horizontal) 0f else position * (height + gap)
+            translate(x, y) {
+                drawRoundRect(fill, size = Size(width, height), cornerRadius = corner)
+                drawRoundRect(look.accent.copy(alpha = 0.32f), Offset(strokeWidth / 2, strokeWidth / 2),
+                    Size(width - strokeWidth, height - strokeWidth), corner, style = stroke)
             }
+        }
+    }
+    if (horizontal) {
+        Row(tabs) {
+            Page.entries.forEach { destination ->
+                NavigationItem(destination, page == destination, small, Modifier.weight(1f)) { select(destination) }
+            }
+        }
+    } else Column(tabs, verticalArrangement = Arrangement.spacedBy(spacing)) {
+        Page.entries.forEach { destination ->
+            NavigationItem(destination, page == destination, small, Modifier.fillMaxWidth()) { select(destination) }
         }
     }
 }
@@ -275,20 +474,17 @@ private fun BottomNavigation(page: Page, select: (Page) -> Unit) {
 @Composable
 private fun NavigationItem(page: Page, selected: Boolean, small: Boolean, modifier: Modifier, action: () -> Unit) {
     val look = LocalChrome.current
-    val ink by animateColorAsState(if (selected) look.accentInk else look.muted, tween(170))
+    val duration = if (LocalScreenTransitions.current) 170 else 0
+    val ink by animateColorAsState(if (selected) look.accentInk else look.muted, tween(duration))
+    val outline = if (!selected) look.muted else if (look.dark) Color.White else Color.Black
+    val fill = if (selected) look.accent else Color.Unspecified
     val shape = RoundedCornerShape(16.dp)
-    val selection by animateFloatAsState(if (selected) 1f else 0f, tween(190))
-    val tab = modifier.clip(shape)
-    val lens = if (look.glass) tab.background(Brush.verticalGradient(listOf(
-        Color.White.copy(alpha = selection * if (look.dark) 0.17f else 0.66f),
-        look.accent.copy(alpha = selection * 0.17f),
-    ))) else tab.background(look.accent.copy(alpha = 0.13f * selection))
-    Box(lens.border(1.dp, look.accent.copy(alpha = 0.20f * selection), shape)
+    Box(modifier.clip(shape)
         .chromeSelect(selected, role = Role.Tab, onClick = action)) {
         if (small) {
             Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 1.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                LineIcon(page.icon, 20.dp, ink)
+                LineIcon(page.icon, 20.dp, outline, fill)
                 Spacer(Modifier.height(3.dp))
                 Text(page.title, fontSize = 9.sp, lineHeight = 11.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, color = ink)
@@ -296,7 +492,7 @@ private fun NavigationItem(page: Page, selected: Boolean, small: Boolean, modifi
         } else {
             Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 15.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                LineIcon(page.icon, 20.dp, ink)
+                LineIcon(page.icon, 20.dp, outline, fill)
                 Text(page.title, color = ink, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.SemiBold)
             }
         }
@@ -359,36 +555,75 @@ private fun accentColor(value: String) =
     value.removePrefix("#").takeIf { it.length == 6 }?.toLongOrNull(16)?.let { Color(0xFF000000 or it) }
 
 @Composable
-private fun AppearanceDialog(appearance: Appearance, change: (Appearance) -> Unit, dismiss: () -> Unit) {
-    ChromeDialog("Внешний вид", Glyph.Moon, dismiss, "Готово", dismiss) {
-            Picker("Оформление", appearance.theme,
-                listOf("glass" to "Liquid Glass", "material" to "Material", "amoled" to "AMOLED", "simple" to "Simple")) {
-                change(appearance.copy(theme = it))
+private fun AppearanceDialog(
+    appearance: Appearance, desktop: Boolean, time: FloatState, flag: CountryFlag?,
+    change: ((Appearance) -> Appearance) -> Unit, dismiss: () -> Unit,
+) {
+    val look = LocalChrome.current
+    ChromeDialog("Кастомизация", Glyph.Moon, dismiss, "Готово", dismiss) {
+        Picker("Анимированные обои", appearance.wallpaper.id, WallpaperMode.entries.map { it.id to it.title }) { id ->
+            change { it.copy(wallpaper = WallpaperMode.entries.first { mode -> mode.id == id }) }
+        }
+        val previewShape = RoundedCornerShape(13.dp)
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val preview = if (desktop) Modifier.fillMaxWidth().height(94.dp) else Modifier.height(136.dp).aspectRatio(9f / 16f)
+            Box(preview.clip(previewShape).background(look.base).border(1.dp, look.line, previewShape)) {
+                FlagBackdrop(flag, portrait = !desktop, Modifier.matchParentSize())
+                Wallpaper(appearance.wallpaper, appearance.intensity / 100f, time)
             }
-            Picker("Цветовая схема", appearance.scheme,
-                listOf("system" to "Как на устройстве", "light" to "Светлая", "dark" to "Тёмная")) {
-                change(appearance.copy(scheme = it))
-            }
-            Caption("Акцентный цвет")
-            ChromeField(appearance.accent, { if (it.length <= 7) change(appearance.copy(accent = it)) }, "#6244B4")
-            Picker("Анимированные обои", appearance.wallpaper,
-                listOf("waves" to "Волны", "aurora" to "Северное сияние", "bubbles" to "Пузыри",
-                    "stars" to "Звёзды", "gradient" to "Переливы", "none" to "Отключены")) {
-                change(appearance.copy(wallpaper = it))
-            }
-            Caption("Яркость обоев")
-            Slider(appearance.intensity, { change(appearance.copy(intensity = it)) }, valueRange = 0.1f..1f,
-                enabled = appearance.wallpaper != "none")
+        }
+        Caption("Интенсивность обоев · ${appearance.intensity}%")
+        Slider(appearance.intensity.toFloat(), { value -> change { it.copy(intensity = value.roundToInt()) } },
+            valueRange = 10f..100f, enabled = appearance.wallpaper != WallpaperMode.Off)
+        AppearanceSwitch("Показывать флаг на фоне", appearance.showFlag) { checked -> change { it.copy(showFlag = checked) } }
+        AppearanceSwitch("Мини-кнопка подключения", appearance.showQuickConnect) { checked ->
+            change { it.copy(showQuickConnect = checked) }
+        }
+        HorizontalDivider()
+        Picker("Оформление", appearance.theme,
+            listOf("glass" to "Фиолетовое", "material" to "Material", "amoled" to "AMOLED", "simple" to "Simple")) { theme ->
+            change { it.copy(theme = theme) }
+        }
+        Picker("Цветовая схема", appearance.scheme,
+            listOf("system" to "Как на устройстве", "light" to "Светлая", "dark" to "Тёмная")) { scheme ->
+            change { it.copy(scheme = scheme) }
+        }
+        val effects = GlassEffect.entries.filter { desktop || it != GlassEffect.Full }
+        Picker("Эффект", appearance.glass.id, effects.map { it.id to it.title }) { id ->
+            change { it.copy(glass = effects.first { effect -> effect.id == id }) }
+        }
+        Caption("Акцентный цвет")
+        ChromeField(appearance.accent, { color -> if (color.length <= 7) change { it.copy(accent = color) } }, "#6244B4")
+        HorizontalDivider()
+        AppearanceSwitch("Анимации переходов и диалогов", appearance.animateTransitions) { checked ->
+            change { it.copy(animateTransitions = checked) }
+        }
+        Picker("Положение панели навигации", appearance.navigation, navigationOptions) { position ->
+            change { it.copy(navigation = position) }
+        }
+        Picker("Значки", appearance.icons, iconOptions) { style -> change { it.copy(icons = style) } }
+        Picker("Шрифт", appearance.font, fontOptions) { font -> change { it.copy(font = font) } }
+        Picker("Размер текста", appearance.fontScale, fontSizes) { scale -> change { it.copy(fontScale = scale) } }
+    }
+}
+
+@Composable
+private fun AppearanceSwitch(label: String, checked: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).chromeToggle(checked, Role.Switch, change)
+        .heightIn(min = 48.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(label, Modifier.weight(1f), fontSize = 13.sp)
+        Switch(checked, onCheckedChange = null)
     }
 }
 
 private fun LazyListScope.home(
-    model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, onServers: () -> Unit
+    model: LunarisModel, state: JsonObject, profile: JsonObject?, platform: AppPlatform, now: () -> Long,
+    canToggle: Boolean, onServers: () -> Unit,
 ) {
-    val profile = state.objects("profiles").find { it.text("key") == state.text("selected") }
     val status = state.text("status")
     item {
-        ConnectionCard(model, state, profile, platform.desktop, onServers)
+        ConnectionCard(model, state, profile, platform.desktop, canToggle, onServers)
     }
     state.text("error")?.let { error ->
         item { Panel { Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) } }
@@ -459,21 +694,21 @@ private fun LazyListScope.home(
 
 @Composable
 private fun ConnectionCard(
-    model: LunarisModel, state: JsonObject, profile: JsonObject?, desktop: Boolean, onServers: () -> Unit,
+    model: LunarisModel, state: JsonObject, profile: JsonObject?, desktop: Boolean, canToggle: Boolean,
+    onServers: () -> Unit,
 ) {
     val look = LocalChrome.current
     val status = state.text("status")
     val choosing = state.flag("auto_selecting")
-    val running = status in listOf("connecting", "connected", "disconnecting")
     val measureEnabled = profile != null && !model.busy && status !in listOf("connecting", "disconnecting")
     val latency = state.obj("latency").obj(profile?.text("key").orEmpty())
-    val toggle = { model.command("toggle") }
     ChromeSurface(Modifier.fillMaxWidth(), brush = if (look.glass) Brush.linearGradient(
         listOf(look.lens.copy(alpha = if (look.dark) 0.28f else 0.48f), Color.Transparent, look.accent.copy(alpha = 0.12f))
     ) else null) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(if (desktop) 24.dp else 17.dp)) {
             val sideBySideSites = desktop && maxWidth >= 440.dp
-            val orbSize = if (desktop) (maxWidth / 4).coerceIn(112.dp, 144.dp) else 120.dp
+            val orbSize = if (desktop && sideBySideSites) (maxWidth / 4).coerceIn(112.dp, 144.dp)
+                else (maxWidth / 2 - 23.dp).coerceIn(72.dp, 120.dp)
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(11.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
@@ -490,8 +725,7 @@ private fun ConnectionCard(
                         if (sideBySideSites) HttpSiteCheck(model, custom = false)
                     }
                     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        PowerOrb(status, !model.busy && status != "disconnecting" &&
-                            (running || (profile != null && !choosing)), toggle, size = orbSize)
+                        PowerOrb(status, canToggle, model::toggleConnection, size = orbSize)
                     }
                 }
                 if (desktop && !sideBySideSites) HttpSiteCheck(model, custom = false)
@@ -539,7 +773,7 @@ private fun HttpSiteCheck(model: LunarisModel, custom: Boolean) {
         horizontalAlignment = if (custom) Alignment.Start else Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        ChromeButton(if (model.siteChecking) "Проверяем…" else "Проверить HTTP", { model.checkSite() },
+        ChromeButton(if (model.siteChecking) "Проверяем…" else "Проверить сайты", { model.checkSite() },
             enabled = !model.siteChecking)
         results.chunked(2).forEach { pair ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -766,6 +1000,9 @@ private fun LazyListScope.subscriptions(
                 }
                 if (!qwdtt) ChromeIconButton(Glyph.Refresh, "Обновить подписку", { model.updateSubscription(id) },
                     enabled = id !in model.subscriptionUpdates && "all" !in model.subscriptionUpdates)
+                ChromeIconButton(Glyph.Copy, "Скопировать ссылку подписки", {
+                    model.copySubscriptionLink(id, platform::copySubscriptionLink)
+                })
                 ChromeIconButton(Glyph.Trash, "Удалить подписку", { confirm("Удалить подписку?" to {
                     model.command("remove_subscription", arg("id", id))
                 }) })

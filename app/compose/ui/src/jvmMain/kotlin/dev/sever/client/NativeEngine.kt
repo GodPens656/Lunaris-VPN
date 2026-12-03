@@ -17,6 +17,7 @@ object NativeEngine {
     private external fun initialize(data: String, assets: String, bridge: Any?): String
     private external fun dispatch(method: String, args: String): String
     external fun runBackgroundCommand(): Boolean
+    external fun desktopDataDirectory(): String
 
     fun client(data: String, assets: String = "", bridge: Any? = null) = object : Client {
         override suspend fun start(): JsonObject = withContext(Dispatchers.IO) {

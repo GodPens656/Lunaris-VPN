@@ -1,4 +1,5 @@
 Twemoji 14.0.2 country flags by Twitter, Inc. and other contributors.
 Source: https://github.com/twitter/twemoji/tree/v14.0.2
 License: Creative Commons Attribution 4.0 International.
-The Compose interface uses rasterized copies of the SVG flags in a PNG atlas.
+The Compose thumbnail atlas and backdrop images use rasterized copies of seven Twemoji flags (AC, CP, DG, EA, IC, TA, UN).
+The other flags are public-domain SVGs from https://github.com/hampusborgos/country-flags/tree/c09927e63705529bbf59ca6684cd9b23225dddad, rasterized at their source proportions.
