@@ -163,11 +163,11 @@ private fun SettingPicker(model: LunarisModel, label: String, key: String,
 }
 
 @Composable
-private fun Toggle(model: LunarisModel, label: String, key: String) {
+private fun Toggle(model: LunarisModel, label: String, key: String, enabled: Boolean = true) {
     val checked = model.settings.flag(key)
-    Row(Modifier.fillMaxWidth().chromeToggle(checked) { model.save(key, JsonPrimitive(it)) }
+    Row(Modifier.fillMaxWidth().chromeToggle(checked, enabled = enabled) { model.save(key, JsonPrimitive(it)) }
         .heightIn(min = 34.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-        Checkbox(checked, onCheckedChange = null, modifier = Modifier.size(22.dp))
+        Checkbox(checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.size(22.dp))
         Text(label, fontSize = 13.sp, lineHeight = 17.sp)
     }
 }

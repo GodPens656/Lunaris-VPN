@@ -91,6 +91,77 @@ def prepare_vk_source(package):
         '\t\t\t\tlunarisReportVKFailure(err)\n'
         '\t\t\t}\n\t\t\tbridgeCancel()\n\t\t}',
     )
+    patch_source(
+        package, "bridge_config.go",
+        '\tVKAnonPath         string `json:"vk_anon_path"`\n'
+        '\tCaptchaMode        string `json:"captcha_mode"`',
+        '\tVKAuthMode         string `json:"vk_auth_mode"`\n'
+        '\tVKCredsFile        string `json:"vk_creds_file"`\n'
+        '\tVKProfileDir       string `json:"vk_profile_dir"`\n'
+        '\tVKAnonPath         string `json:"vk_anon_path"`\n'
+        '\tCaptchaMode        string `json:"captcha_mode"`',
+    )
+    patch_source(
+        package, "bridge_config.go",
+        '\tif c.VKAnonPath == "" {\n'
+        '\t\tc.VKAnonPath = "vkcalls"\n'
+        '\t}',
+        '\tif c.VKAuthMode == "" {\n'
+        '\t\tc.VKAuthMode = "anonymous"\n'
+        '\t}\n'
+        '\tif c.VKAuthMode != "anonymous" && c.VKAuthMode != "account" {\n'
+        '\t\treturn nil, fmt.Errorf("invalid VK auth mode")\n'
+        '\t}\n'
+        '\tif c.VKAnonPath == "" {\n'
+        '\t\tc.VKAnonPath = "vkcalls"\n'
+        '\t}',
+    )
+    patch_source(
+        package, "bridge_config.go",
+        '\t\t"captcha-mode": c.CaptchaMode, "vk-auth": "anonymous", "vk-anon-path": c.VKAnonPath,',
+        '\t\t"captcha-mode": c.CaptchaMode, "vk-auth": c.VKAuthMode, "vk-anon-path": c.VKAnonPath,\n'
+        '\t\t"vk-creds-file": c.VKCredsFile,',
+    )
+    patch_source(
+        package, "bridge_config.go",
+        '\tdesktopInteractiveProbe = c.ProbeOnly && c.InteractiveCaptcha',
+        '\tdesktopInteractiveProbe = c.ProbeOnly && c.InteractiveCaptcha\n'
+        '\tif strings.TrimSpace(c.VKProfileDir) != "" {\n'
+        '\t\tif absVKProfileDir, err := filepath.Abs(c.VKProfileDir); err == nil {\n'
+        '\t\t\tlunarisVKProfileDir = absVKProfileDir\n'
+        '\t\t} else {\n'
+        '\t\t\tlunarisVKProfileDir = c.VKProfileDir\n'
+        '\t\t}\n'
+        '\t}',
+    )
+    patch_source(
+        package, "vk_account.go",
+        '\treturn requestAccountTurnCreds(ctx, link, streamID)\n}',
+        '\tif lunarisAccountTurnFetcher != nil && strings.TrimSpace(lunarisVKProfileDir) != "" {\n'
+        '\t\treturn lunarisAccountTurnFetcher(ctx, link, streamID)\n'
+        '\t}\n'
+        '\treturn requestAccountTurnCreds(ctx, link, streamID)\n}',
+    )
+    patch_source(
+        package, "main.go",
+        '\tif len(os.Args) == 3 && os.Args[1] == "-csqtt-config" {\n'
+        '\t\tif err := runCSQTTBridge(os.Args[2]); err != nil {\n'
+        '\t\t\tlog.Printf("[CSQTT] %v", err)\n'
+        '\t\t\tos.Exit(1)\n'
+        '\t\t}\n'
+        '\t\treturn\n'
+        '\t}',
+        '\tif len(os.Args) == 3 && os.Args[1] == "-csqtt-config" {\n'
+        '\t\tif err := runCSQTTBridge(os.Args[2]); err != nil {\n'
+        '\t\t\tlog.Printf("[CSQTT] %v", err)\n'
+        '\t\t\tos.Exit(1)\n'
+        '\t\t}\n'
+        '\t\treturn\n'
+        '\t}\n'
+        '\tif handled, code := lunarisHandleVKAccountCLI(os.Args[1:]); handled {\n'
+        '\t\tos.Exit(code)\n'
+        '\t}',
+    )
 
 
 def prepare_android_source(package):

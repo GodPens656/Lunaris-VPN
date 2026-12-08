@@ -17,6 +17,7 @@ pub mod subscriptions;
 pub mod updates;
 #[cfg(windows)]
 pub mod windows;
+mod zapret;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

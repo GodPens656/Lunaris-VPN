@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -179,9 +181,14 @@ internal fun Modifier.chromeSelect(selected: Boolean, enabled: Boolean = true, r
 }
 
 @Composable
-internal fun Modifier.chromeToggle(checked: Boolean, role: Role = Role.Checkbox, onChange: (Boolean) -> Unit): Modifier {
+internal fun Modifier.chromeToggle(
+    checked: Boolean,
+    role: Role = Role.Checkbox,
+    enabled: Boolean = true,
+    onChange: (Boolean) -> Unit,
+): Modifier {
     val interactions = remember { MutableInteractionSource() }
-    return chromeFeedback(interactions).toggleable(checked, interactions, ripple(), role = role, onValueChange = onChange)
+    return chromeFeedback(interactions).toggleable(checked, interactions, ripple(), enabled = enabled, role = role, onValueChange = onChange)
 }
 
 internal enum class Glyph(vararg val paths: String, val filledPaths: IntRange = IntRange.EMPTY) {
@@ -405,7 +412,13 @@ internal fun ChromeRadio(selected: Boolean) {
 }
 
 @Composable
-internal fun ServerName(name: String) {
+internal fun ServerName(
+    name: String,
+    color: Color = Color.Unspecified,
+    fontSize: TextUnit = 13.sp,
+    fontWeight: FontWeight = FontWeight.SemiBold,
+    maxLines: Int = 2,
+) {
     val (text, flags) = remember(name) {
         val images = mutableMapOf<String, CountryFlag>()
         val annotated = buildAnnotatedString {
@@ -432,8 +445,8 @@ internal fun ServerName(name: String) {
             }
         }
     }
-    Text(text, inlineContent = inline, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-        maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Text(text, inlineContent = inline, color = color, fontSize = fontSize, fontWeight = fontWeight,
+        maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -474,24 +487,40 @@ internal fun PowerOrb(
     val hue = when {
         switching -> Color(0xFFC58120)
         connected && look.glass -> Color(0xFF208273)
-        else -> look.accent
+        connected -> look.primary
+        else -> look.muted
     }
     val glow = if (switching) {
         val pulse = rememberInfiniteTransition().animateFloat(0.24f, 0.68f,
             infiniteRepeatable(tween(850, easing = FastOutSlowInEasing), RepeatMode.Reverse))
         pulse.value
-    } else 0.42f
+    } else if (connected) 0.85f else 0.12f
     val shape = CircleShape
-    val face = if (look.glass) {
-        val tint = hue.copy(alpha = if (look.dark) 0.49f else 0.31f)
-        Brush.linearGradient(listOf(look.shine, tint, look.panel))
-    } else Brush.linearGradient(listOf(if (connected) look.primary else look.field,
-        if (connected) look.primary else look.field))
+    val fill = when {
+        connected -> {
+            val accentDarkness = (1f - hue.luminance() / 0.12f).coerceIn(0f, 1f)
+            lerp(hue, Color.White, 0.30f + 0.34f * accentDarkness)
+        }
+        switching -> look.field
+        look.dark -> lerp(look.base, Color.Black, 0.24f)
+        else -> lerp(look.base, look.ink, 0.73f)
+    }
+    val face = when {
+        switching && look.glass -> {
+            val tint = hue.copy(alpha = if (look.dark) 0.49f else 0.31f)
+            Brush.linearGradient(listOf(look.shine, tint, look.panel))
+        }
+        connected && look.glass -> Brush.linearGradient(
+            listOf(lerp(fill, Color.White, 0.18f), fill.copy(alpha = 0.88f))
+        )
+        else -> SolidColor(fill)
+    }
+    val halo = if (connected) fill else hue
     Box(modifier.size(size + 42.dp), contentAlignment = Alignment.Center) {
         if (look.glass || connected || switching) {
-            Box(Modifier.fillMaxSize().border(1.dp, hue.copy(alpha = 0.20f * glow + 0.08f), shape))
-            Box(Modifier.size(size + 23.dp).background(hue.copy(alpha = 0.15f * glow), shape)
-                .border(1.dp, hue.copy(alpha = 0.25f * glow), shape))
+            Box(Modifier.fillMaxSize().border(1.dp, halo.copy(alpha = 0.20f * glow + 0.08f), shape))
+            Box(Modifier.size(size + 23.dp).background(halo.copy(alpha = 0.15f * glow), shape)
+                .border(1.dp, halo.copy(alpha = 0.25f * glow), shape))
         }
         val name = if (connected || switching) "Отключить VPN" else "Подключить VPN"
         ChromeSurface(Modifier.size(size), radius = size / 2, brush = face,
@@ -499,10 +528,10 @@ internal fun PowerOrb(
             Box(Modifier.fillMaxSize().semantics { contentDescription = name }
                 .chromeClick(enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
                 val ink = when {
-                    connected && !look.glass -> look.onPrimary
                     switching -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFF7E4B08)
-                    connected -> if (look.dark) Color(0xFFDBFFF5) else Color(0xFF176458)
-                    else -> look.accentInk
+                    connected -> if (fill.luminance() > 0.18f) Color.Black else Color.White
+                    look.dark -> look.muted
+                    else -> look.base
                 }
                 LineIcon(Glyph.Power, 44.dp, ink.copy(alpha = if (enabled || switching) 1f else 0.59f))
             }

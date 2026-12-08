@@ -8,13 +8,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import dev.sever.client.resources.Res
 import dev.sever.client.resources.lunaris_flags
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +33,7 @@ private const val atlasColumns = 16
 private const val atlasCellSize = 120
 private const val atlasInset = 2
 private const val backdropOpacity = 0.65f
+private val backdropBlur = 96.dp
 
 // The atlas uses 120 px cells with a 2 px inset. Each entry gives the artwork's unpadded size.
 private val flagsByRegion = """
@@ -83,7 +88,12 @@ internal fun String.flagAt(index: Int): CountryFlag? {
 internal fun firstServerFlag(name: String): CountryFlag? = name.indices.firstNotNullOfOrNull(name::flagAt)
 
 @Composable
-internal fun FlagBackdrop(flag: CountryFlag?, portrait: Boolean, modifier: Modifier = Modifier) {
+internal fun FlagBackdrop(
+    flag: CountryFlag?,
+    portrait: Boolean,
+    modifier: Modifier = Modifier,
+    blurRadius: Dp = backdropBlur,
+) {
     Crossfade(flag, modifier.clipToBounds(), animationSpec = tween(if (LocalScreenTransitions.current) 260 else 0)) { source ->
         if (source != null) {
             val bitmap by produceState<ImageBitmap?>(null, source.region) {
@@ -91,7 +101,12 @@ internal fun FlagBackdrop(flag: CountryFlag?, portrait: Boolean, modifier: Modif
                     Res.readBytes("files/flag_backdrops/${source.region}.png").decodeToImageBitmap()
                 }
             }
-            Canvas(Modifier.fillMaxSize()) {
+            val blurModifier = if (blurRadius > 0.dp) {
+                Modifier.blur(blurRadius, BlurredEdgeTreatment.Rectangle)
+            } else {
+                Modifier
+            }
+            Canvas(Modifier.fillMaxSize().then(blurModifier)) {
                 val image = bitmap ?: return@Canvas
                 val bounds = IntSize(size.width.roundToInt(), size.height.roundToInt())
                 if (bounds.width <= 0 || bounds.height <= 0) return@Canvas

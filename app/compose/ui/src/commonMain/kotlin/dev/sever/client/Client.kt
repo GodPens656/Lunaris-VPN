@@ -57,6 +57,10 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
         private set
     var updateChecking by mutableStateOf(false)
         private set
+    var qwdttVkLoggedIn by mutableStateOf(false)
+        private set
+    var qwdttVkBusy by mutableStateOf(false)
+        private set
     var siteResults by mutableStateOf<JsonArray?>(null)
         private set
     var update by mutableStateOf<JsonObject?>(null)
@@ -89,6 +93,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
         startupError = null
         try {
             snapshot = client.start()
+            refreshQwdttVkStatus()
         } catch (error: Exception) {
             startupError = fail(error)
             return
@@ -252,6 +257,46 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
                 if (manual) notify(fail(error))
             } finally {
                 updateChecking = false
+            }
+        }
+    }
+
+    fun refreshQwdttVkStatus() {
+        scope.launch {
+            runCatching { client.request("qwdtt_vk_status") as? JsonObject }
+                .onSuccess { result -> if (result != null) qwdttVkLoggedIn = result.flag("logged_in") }
+        }
+    }
+
+    fun loginQwdttVk() {
+        if (qwdttVkBusy) return
+        qwdttVkBusy = true
+        scope.launch {
+            try {
+                val result = client.request("qwdtt_vk_login") as? JsonObject
+                qwdttVkLoggedIn = result?.flag("logged_in") ?: true
+                notify("Вход в аккаунт VK выполнен.")
+            } catch (error: Exception) {
+                refreshQwdttVkStatus()
+                notify(fail(error))
+            } finally {
+                qwdttVkBusy = false
+            }
+        }
+    }
+
+    fun logoutQwdttVk() {
+        if (qwdttVkBusy) return
+        qwdttVkBusy = true
+        scope.launch {
+            try {
+                client.request("qwdtt_vk_logout")
+                qwdttVkLoggedIn = false
+                notify("Сессия VK очищена.")
+            } catch (error: Exception) {
+                notify(fail(error))
+            } finally {
+                qwdttVkBusy = false
             }
         }
     }

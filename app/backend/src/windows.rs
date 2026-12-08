@@ -7,9 +7,10 @@ use crate::{
     models::*,
     qwdtt,
     storage::atomic_write,
-    Result,
+    zapret, Result,
 };
 use async_trait::async_trait;
+use futures_util::{stream, stream::BoxStream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -30,6 +31,10 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::*},
 };
 use winreg::{enums::*, RegKey};
+
+#[cfg(feature = "compose")]
+mod compose_window;
+
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -80,9 +85,9 @@ impl Drop for NativeHandle {
         }
     }
 }
-fn single_instance(directory: &Path) -> Result<NativeHandle> {
+fn instance_name(directory: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let name = if std::env::var_os("LUNARIS_DATA_DIR").is_some() {
+    if std::env::var_os("LUNARIS_DATA_DIR").is_some() {
         format!(
             "Local\\SeverVPN-{}",
             &format!(
@@ -92,7 +97,10 @@ fn single_instance(directory: &Path) -> Result<NativeHandle> {
         )
     } else {
         "Local\\SeverVPN".into()
-    };
+    }
+}
+fn single_instance(directory: &Path) -> Result<NativeHandle> {
+    let name = instance_name(directory);
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
     if h.is_null() {
         return Err("Не удалось создать блокировку приложения.".into());
@@ -450,6 +458,7 @@ impl Drop for ProbeDirectory {
 }
 
 enum CoreApi {
+    Zapret,
     FlClash(flclash::Core),
     Xray {
         executable: PathBuf,
@@ -524,14 +533,23 @@ impl Session {
         let carrier = exe
             .file_name()
             .is_some_and(|name| name == qwdtt::WINDOWS_CORE);
+        let mut process = command(exe);
+        process.args(args);
+        self.spawn_command(process, carrier, log)
+    }
+    fn spawn_command(
+        &mut self,
+        mut process: Command,
+        carrier: bool,
+        log: &Log,
+    ) -> Result<Option<watch::Receiver<Option<&'static str>>>> {
         let (diagnostics, receiver) = if carrier {
             let (sender, receiver) = watch::channel(None);
             (Some(sender), Some(receiver))
         } else {
             (None, None)
         };
-        let mut child = command(exe)
-            .args(args)
+        let mut child = process
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -581,6 +599,7 @@ impl Session {
         }
         let (upload, download) = match self.api.as_mut().ok_or("API ядра недоступен.")?
         {
+            CoreApi::Zapret => (0, 0),
             CoreApi::FlClash(core) => tokio::time::timeout(Duration::from_secs(2), core.traffic())
                 .await
                 .map_err(|_| "Потеряна связь с FlClashCore.")??,
@@ -667,7 +686,10 @@ impl Drop for Session {
 }
 pub struct WindowsHost {
     directory: PathBuf,
+    vk_profile_dir: PathBuf,
     assets: PathBuf,
+    zapret: Option<zapret::Bundle>,
+    zapret_probe: Mutex<()>,
     session: Mutex<Session>,
     log: Log,
     probe: bool,
@@ -677,9 +699,21 @@ impl WindowsHost {
     /// An independent loopback proxy used by latency checks and integration tests.
     /// It never changes WinINET, registers URLs, or restores another session.
     pub fn isolated_probe(directory: PathBuf, assets: PathBuf, log: Log) -> Self {
+        let vk_profile_dir = directory.join("qwdtt-vk-profile");
+        Self::isolated_probe_with_vk_profile(directory, vk_profile_dir, assets, log)
+    }
+    fn isolated_probe_with_vk_profile(
+        directory: PathBuf,
+        vk_profile_dir: PathBuf,
+        assets: PathBuf,
+        log: Log,
+    ) -> Self {
         Self {
             session: Mutex::new(Session::new(&directory, true)),
             directory,
+            vk_profile_dir,
+            zapret: None,
+            zapret_probe: Mutex::new(()),
             assets,
             log,
             probe: true,
@@ -716,7 +750,10 @@ impl WindowsHost {
         }
         Ok(Self {
             session: Mutex::new(Session::new(&runtime, false)),
+            vk_profile_dir: runtime.join("qwdtt-vk-profile"),
             directory: runtime,
+            zapret: zapret::Bundle::load(&assets),
+            zapret_probe: Mutex::new(()),
             assets,
             log,
             probe: false,
@@ -840,6 +877,10 @@ impl WindowsHost {
         Ok(())
     }
 
+    fn qwdtt_vk_profile_dir(&self) -> PathBuf {
+        self.vk_profile_dir.clone()
+    }
+
     async fn start_qwdtt(
         &self,
         session: &mut Session,
@@ -857,16 +898,29 @@ impl WindowsHost {
             .map_err(|_| "Не удалось выделить UDP-порт для qWDTT.")?
             .port();
         let password = secret();
-        let mut config = qwdtt::bridge(profile, &settings.bootstrap_dns, &password)?;
+        let mut config = qwdtt::bridge(
+            profile,
+            &settings.bootstrap_dns,
+            &password,
+            settings.qwdtt_vk_auth,
+        )?;
         config["probe_only"] = json!(self.probe);
         config["listen"] = json!(format!("127.0.0.1:{udp_port}"));
         config["socks"] = json!(format!("127.0.0.1:{socks_port}"));
+        if settings.qwdtt_vk_auth {
+            config["vk_profile_dir"] = json!(self.qwdtt_vk_profile_dir().to_string_lossy());
+        }
         let path = session.config(&self.directory, "qwdtt", &config, &self.log)?;
         let mut diagnostics = session
             .spawn(&exe, &["-config", &path.to_string_lossy()], &self.log)
             .await?
             .ok_or("Не удалось отследить запуск qWDTT.")?;
-        let deadline = Instant::now() + qwdtt::STARTUP_TIMEOUT;
+        let startup_timeout = if settings.qwdtt_vk_auth && !self.probe {
+            Duration::from_secs(310)
+        } else {
+            qwdtt::STARTUP_TIMEOUT
+        };
+        let deadline = Instant::now() + startup_timeout;
         loop {
             if let Some(error) = *diagnostics.borrow() {
                 return Err(error.into());
@@ -886,10 +940,33 @@ impl WindowsHost {
                 return Ok(config::sidecar(socks_port, &password));
             }
             if Instant::now() >= deadline {
-                return Err("qWDTT не получил конфигурацию туннеля за 120 секунд. Проверьте адрес сервера и хеши VK-звонков.".into());
+                return Err(format!(
+                    "qWDTT не получил конфигурацию туннеля за {} секунд. Проверьте адрес сервера и хеши VK-звонков.",
+                    startup_timeout.as_secs()
+                ));
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
+    }
+
+    async fn start_zapret(&self, session: &mut Session, profile: &Profile) -> Result<()> {
+        let bundle = self
+            .zapret
+            .as_ref()
+            .ok_or("Ядро zapret 2 отсутствует в комплекте приложения.")?;
+        if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0 {
+            return Err("Для zapret 2 запустите Lunaris от имени администратора.".into());
+        }
+        let mut process = command(bundle.bin.join("winws2.exe"));
+        process.current_dir(&bundle.bin).args(bundle.args(profile)?);
+        session.job = Some(Job::new()?);
+        session.spawn_command(process, false, &self.log)?;
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        if !session.alive() {
+            return Err("Не удалось запустить стратегию zapret 2. Подробности в журнале.".into());
+        }
+        session.api = Some(CoreApi::Zapret);
+        Ok(())
     }
 
     fn connected(&self, session: &mut Session, settings: &Settings) -> Result<CoreState> {
@@ -915,6 +992,20 @@ impl WindowsHost {
         settings: &Settings,
     ) -> Result<CoreState> {
         settings.validate()?;
+        if p.protocol() == zapret::SOURCE {
+            self.start_zapret(session, p).await?;
+            if settings.verify_connection
+                && latency::direct_get(&settings.probe_url)
+                    .await
+                    .milliseconds
+                    .is_none()
+            {
+                return Err("Стратегия zapret 2 не прошла проверку HTTPS.".into());
+            }
+            session.started = Some(Instant::now());
+            session.state.status = "connected".into();
+            return Ok(session.state.clone());
+        }
         let mut settings = settings.clone();
         let qwdtt = p.protocol() == "qwdtt";
         if qwdtt {
@@ -1265,6 +1356,11 @@ mod http_check_tests {
 
 #[async_trait]
 impl Host for WindowsHost {
+    fn builtin_profiles(&self) -> Vec<Profile> {
+        self.zapret
+            .as_ref()
+            .map_or_else(Vec::new, zapret::Bundle::profiles)
+    }
     async fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         dpapi(data, false)
     }
@@ -1285,11 +1381,17 @@ impl Host for WindowsHost {
         }
     }
     async fn connect(&self, p: &Profile, s: &Settings) -> Result<CoreState> {
+        let _probe = self.zapret_probe.lock().await;
         let mut session = self.session.lock().await;
         session.stop().await?;
         let start = self.start(&mut session, p, s);
         let result = if p.protocol() == "qwdtt" {
-            tokio::time::timeout(qwdtt::STARTUP_TIMEOUT + Duration::from_secs(45), start)
+            let timeout = if s.qwdtt_vk_auth {
+                Duration::from_secs(340)
+            } else {
+                qwdtt::STARTUP_TIMEOUT + Duration::from_secs(45)
+            };
+            tokio::time::timeout(timeout, start)
                 .await
                 .unwrap_or_else(|_| Err("Истекло время запуска подключения qWDTT.".into()))
         } else {
@@ -1352,8 +1454,70 @@ impl Host for WindowsHost {
         }
         Ok(())
     }
+    async fn qwdtt_vk_status(&self) -> Result<Value> {
+        let marker = self.qwdtt_vk_profile_dir().join("lunaris_vk_session.json");
+        Ok(json!({"logged_in": marker.is_file()}))
+    }
+    async fn qwdtt_vk_login(&self) -> Result<Value> {
+        let exe = self.assets.join("core").join(qwdtt::WINDOWS_CORE);
+        if !exe.is_file() {
+            return Err("Ядро qWDTT отсутствует в комплекте приложения.".into());
+        }
+        let profile_dir = self.qwdtt_vk_profile_dir();
+        let _ = fs::create_dir_all(&profile_dir);
+        let mut command = Command::new(&exe);
+        command
+            .arg("-lunaris-vk-login")
+            .arg(&profile_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        let child = command
+            .spawn()
+            .map_err(|_| "Не удалось запустить окно входа VK.")?;
+        let output = tokio::time::timeout(Duration::from_secs(315), child.wait_with_output()).await;
+        match output {
+            Ok(Ok(out)) if out.status.success() => Ok(json!({"logged_in": true})),
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("flag provided but not defined") {
+                    Err("Установлена устаревшая версия ядра qWDTT. Пересоберите ядро qWDTT.".into())
+                } else if stderr.contains("LUNARIS_VK_LOGIN_ERROR browser_unavailable") {
+                    Err("Не найден поддерживаемый браузер (Firefox, Edge или Chrome) для входа в VK.".into())
+                } else if stderr.contains("LUNARIS_VK_LOGIN_ERROR timeout") {
+                    Err("Истекло время ожидания входа в аккаунт VK.".into())
+                } else {
+                    Err("Вход в аккаунт VK не выполнен или отменён.".into())
+                }
+            }
+            Ok(Err(_)) => Err("Не удалось завершить вход в аккаунт VK.".into()),
+            Err(_) => Err("Истекло время ожидания входа в аккаунт VK.".into()),
+        }
+    }
+    async fn qwdtt_vk_logout(&self) -> Result<Value> {
+        let profile_dir = self.qwdtt_vk_profile_dir();
+        if profile_dir.exists() {
+            let _ = fs::remove_dir_all(&profile_dir);
+        }
+        Ok(json!({"logged_in": false}))
+    }
     async fn probe_active(&self, settings: &Settings) -> Latency {
-        let mut connection = self.session.lock().await.http_check_proxy.subscribe();
+        let (mut connection, zapret_active) = {
+            let session = self.session.lock().await;
+            (
+                session.http_check_proxy.subscribe(),
+                matches!(session.api, Some(CoreApi::Zapret)),
+            )
+        };
+        if zapret_active {
+            return tokio::select! {
+                biased;
+                _ = connection.changed() => Latency::error("Подключение изменилось во время проверки"),
+                result = latency::direct_get(&settings.probe_url) => result,
+            };
+        }
         let port = *connection.borrow_and_update();
         let Some(port) = port else {
             return Latency::error("VPN уже отключён");
@@ -1365,7 +1529,37 @@ impl Host for WindowsHost {
             result = latency::proxy_get(&settings.probe_url, &proxy_url, None) => result,
         }
     }
+    fn probe_many<'a>(
+        &'a self,
+        profiles: Vec<(String, Profile)>,
+        settings: &'a Settings,
+    ) -> BoxStream<'a, (String, Latency)> {
+        let (local, remote): (Vec<_>, Vec<_>) = profiles
+            .into_iter()
+            .partition(|(_, profile)| profile.protocol() == zapret::SOURCE);
+        let concurrency = remote.len().max(1);
+        let measure = move |(key, profile)| async move { (key, self.probe(&profile, settings).await) };
+        // WinDivert handles system traffic, so test strategies one at a time after the remote checks.
+        stream::iter(remote)
+            .map(measure)
+            .buffer_unordered(concurrency)
+            .chain(stream::iter(local).then(measure))
+            .boxed()
+    }
     async fn probe(&self, p: &Profile, s: &Settings) -> Latency {
+        if p.protocol() == zapret::SOURCE {
+            let _probe = self.zapret_probe.lock().await;
+            if self.session.lock().await.state.status == "connected" {
+                return Latency::error("Отключите текущее подключение");
+            }
+            let mut probe = Session::new(&self.directory, true);
+            let result = match self.start_zapret(&mut probe, p).await {
+                Ok(()) => latency::direct_get(&s.probe_url).await,
+                Err(error) => Latency::error(&error),
+            };
+            let _ = probe.stop().await;
+            return result;
+        }
         let directory = ProbeDirectory(
             self.directory
                 .join(format!("probe-{}", uuid::Uuid::new_v4())),
@@ -1382,8 +1576,9 @@ impl Host for WindowsHost {
             return Latency::error("Нет свободного порта");
         };
         settings.api_port = api.0;
-        let host = WindowsHost::isolated_probe(
+        let host = WindowsHost::isolated_probe_with_vk_profile(
             directory.0.clone(),
+            self.qwdtt_vk_profile_dir(),
             self.assets.clone(),
             Arc::new(std::sync::Mutex::new(Default::default())),
         );

@@ -20,6 +20,10 @@ pub(crate) fn startup_error(line: &str) -> Option<&'static str> {
             "room_unavailable" => Some("VK не нашёл комнату звонка или она закрыта."),
             "room_rejected" => Some("VK отказал во входе в комнату звонка."),
             "verification_required" => Some("Для входа в комнату VK требуется подтверждение."),
+            "vk_account_cancelled" => Some("Вход в аккаунт VK для qWDTT был отменён."),
+            "vk_account_timeout" => Some("Истекло время ожидания входа в аккаунт VK."),
+            "vk_account_login_required" => Some("Сначала войдите в аккаунт VK."),
+            "vk_account_browser_unavailable" => Some("Не удалось запустить браузер для входа в VK."),
             "network" => Some("qWDTT не удалось связаться с VK для получения параметров звонка."),
             "credentials_unavailable" => Some("VK не вернул данные TURN для комнаты звонка."),
             _ => None,
@@ -356,7 +360,12 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
     })
 }
 
-pub(crate) fn bridge(profile: &Profile, bootstrap_dns: &str, password: &str) -> Result<Value> {
+pub(crate) fn bridge(
+    profile: &Profile,
+    bootstrap_dns: &str,
+    password: &str,
+    vk_account_auth: bool,
+) -> Result<Value> {
     let options: Options =
         serde_json::from_value(profile.options.clone()).map_err(|_| "Профиль qWDTT повреждён.")?;
     let host = profile.outbound["server"]
@@ -377,6 +386,7 @@ pub(crate) fn bridge(profile: &Profile, bootstrap_dns: &str, password: &str) -> 
     let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":options.mode,
         "workers":options.workers,"turn_transport":options.turn_transport,"device_id":options.device_id,
         "go_dns":options.go_dns.as_deref().unwrap_or("yandex"),"network_dns":[bootstrap_dns],
+        "vk_auth_mode":if vk_account_auth {"account"}else{"anonymous"},
         "socks_user":"sever","socks_pass":password});
     for (key, value) in [
         ("obfs", options.obfs),
@@ -443,8 +453,11 @@ mod tests {
         };
         for value in [code, invite] {
             let imported = profile(&link(value), "source".into(), "local-device".into()).unwrap();
-            let config = bridge(&imported, "1.1.1.1", "local-password").unwrap();
+            let config = bridge(&imported, "1.1.1.1", "local-password", false).unwrap();
             assert_eq!(config["hashes"], serde_json::json!([code]));
+            assert_eq!(config["vk_auth_mode"], serde_json::json!("anonymous"));
+            let account = bridge(&imported, "1.1.1.1", "local-password", true).unwrap();
+            assert_eq!(account["vk_auth_mode"], serde_json::json!("account"));
         }
     }
 

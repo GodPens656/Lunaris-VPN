@@ -27,7 +27,7 @@ impl Repository {
         lock.try_lock_exclusive()
             .map_err(|_| "Lunaris client уже запущен. Закройте другой экземпляр приложения.")?;
         let path = directory.join("state.enc");
-        let state = if path.exists() {
+        let mut state = if path.exists() {
             let data =
                 fs::read(path).map_err(|_| "Хранилище недоступно. Исходный файл сохранён.")?;
             let encrypted = data
@@ -57,6 +57,17 @@ impl Repository {
         } else {
             State::default()
         };
+        state.profiles.retain(|p| {
+            p.protocol() != crate::zapret::SOURCE
+                && p.source_id.as_deref() != Some(crate::zapret::SOURCE)
+        });
+        state.profiles.extend(host.builtin_profiles());
+        if state.selected.as_deref().is_some_and(|key| {
+            key.split_once(':').is_some_and(|(source, _)| source == crate::zapret::SOURCE)
+        }) && !state.profiles.iter().any(|p| Some(p.key()) == state.selected)
+        {
+            state.selected = state.profiles.first().map(crate::models::Profile::key);
+        }
         Ok(Self {
             directory,
             state,

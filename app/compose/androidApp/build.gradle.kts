@@ -6,6 +6,11 @@ plugins {
 
 val repository = rootDir.resolve("../..").canonicalFile
 val native = repository.resolve("app/plugins/lunaris-native/android")
+val androidAbis = when (val packageType = providers.gradleProperty("lunaris.androidPackage").orElse("arm64").get()) {
+    "arm64" -> setOf("arm64-v8a")
+    "universal" -> setOf("arm64-v8a", "x86_64")
+    else -> error("Unknown lunaris.androidPackage: $packageType")
+}
 val branding = tasks.register<Copy>("generateLauncherIcon") {
     from(repository.resolve("src/assets/icon_android.png"))
     into(layout.buildDirectory.dir("launcher/drawable-nodpi"))
@@ -21,7 +26,7 @@ android {
         targetSdk = 36
         versionCode = providers.gradleProperty("lunaris.androidVersionCode").get().toInt()
         versionName = providers.gradleProperty("lunaris.version").get()
-        ndk { abiFilters.add("arm64-v8a") }
+        ndk { abiFilters.addAll(androidAbis) }
     }
     buildTypes {
         release { signingConfig = signingConfigs.getByName("debug") }

@@ -32,6 +32,11 @@ func lunarisReportVKFailure(err error) {
 	fmt.Println("LUNARIS_QWDTT_VK_ERROR " + lunarisVKFailure(err))
 }
 
+var (
+	lunarisVKProfileDir       string
+	lunarisAccountTurnFetcher func(ctx context.Context, link string, streamID int) (string, string, []string, error)
+)
+
 func lunarisVKFailure(err error) string {
 	if call, ok := asCallUnavailableError(err); ok {
 		switch call.Code {
@@ -43,16 +48,32 @@ func lunarisVKFailure(err error) string {
 			return "room_rejected"
 		}
 	}
+	message := err.Error()
+	lower := strings.ToLower(message)
+	if strings.Contains(message, "CAPTCHA_WAIT_REQUIRED") || strings.Contains(message, "FATAL_CAPTCHA") {
+		return "verification_required"
+	}
+	if strings.Contains(lower, "browser_unavailable") {
+		return "vk_account_browser_unavailable"
+	}
+	if strings.Contains(message, "VK account auth cancelled") || errors.Is(err, context.Canceled) {
+		return "vk_account_cancelled"
+	}
+	if strings.Contains(message, "VK account auth timeout") {
+		return "vk_account_timeout"
+	}
+	if strings.Contains(message, "VK account login required") {
+		return "vk_account_login_required"
+	}
+	if strings.Contains(message, "VK call link not found") {
+		return "invalid_room_code"
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "network"
 	}
 	var networkError net.Error
 	if errors.As(err, &networkError) {
 		return "network"
-	}
-	message := err.Error()
-	if strings.Contains(message, "CAPTCHA_WAIT_REQUIRED") || strings.Contains(message, "FATAL_CAPTCHA") {
-		return "verification_required"
 	}
 	return "credentials_unavailable"
 }

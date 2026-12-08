@@ -17,6 +17,7 @@ use std::sync::{
 
 #[derive(Default)]
 struct Fake {
+    builtin_profiles: Vec<Profile>,
     state: Mutex<CoreState>,
     fail: AtomicBool,
     reject_connection: AtomicBool,
@@ -28,6 +29,10 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    fn builtin_profiles(&self) -> Vec<Profile> {
+        self.builtin_profiles.clone()
+    }
+
     async fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         if self.fail.load(Ordering::SeqCst) {
             return Err("vault failed".into());
@@ -74,6 +79,49 @@ impl Host for Fake {
 fn uri() -> &'static str {
     "vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls&type=grpc&serviceName=test"
 }
+#[tokio::test]
+async fn zapret_alt_profiles_keep_distinct_selection_and_probe_with_https() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(Default::default()));
+    let host = Arc::new(Fake {
+        builtin_profiles: ["ALT", "ALT2"]
+            .into_iter()
+            .map(|name| Profile {
+                name: name.into(),
+                source_id: Some("zapret2".into()),
+                outbound: json!({"type":"zapret2","strategy":name}),
+                options: object(),
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let selected = host.builtin_profiles[1].key();
+    let engine = Engine::new(dir.path().into(), host.clone(), log.clone()).await.unwrap();
+    let snapshot = engine.snapshot().await;
+    assert_eq!(snapshot["builtin_sources"][0], json!({"id":"zapret2","name":"zapret 2"}));
+    assert_ne!(snapshot["profiles"][0]["key"], snapshot["profiles"][1]["key"]);
+    assert!(snapshot["subscriptions"].as_array().unwrap().is_empty());
+    engine.dispatch("set_server_source", json!({"source":"zapret2"})).await.unwrap();
+    engine.dispatch("select_auto_server", json!({})).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while engine.snapshot().await["auto_selecting"] == true {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    engine.dispatch("select", json!({"key":selected})).await.unwrap();
+    assert!(engine.dispatch("remove_subscription", json!({"id":"zapret2"})).await.is_err());
+    engine.shutdown().await.unwrap();
+    drop(engine);
+
+    let engine = Engine::new(dir.path().into(), host, log).await.unwrap();
+    let snapshot = engine.snapshot().await;
+    assert_eq!(snapshot["server_source"], "zapret2");
+    assert_eq!(snapshot["selected"], selected);
+    assert_eq!(snapshot["profiles"].as_array().unwrap().len(), 2);
+    engine.shutdown().await.unwrap();
+}
+
 #[test]
 fn import_preserves_password_plus_ipv6_and_rejects_unknown() {
     let p = parser::parse_uri(

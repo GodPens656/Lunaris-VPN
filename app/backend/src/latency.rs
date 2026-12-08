@@ -39,6 +39,9 @@ pub async fn measure(p: &Profile, s: &Settings, method: &str, connected: bool) -
     if p.protocol() == "qwdtt" && method != "proxy" {
         return Latency::error("Для qWDTT используйте PROXY GET");
     }
+    if p.protocol() == crate::zapret::SOURCE && method != "proxy" {
+        return Latency::error("Для zapret 2 используйте HTTPS GET");
+    }
     let host = p.outbound["server"].as_str().unwrap_or("");
     let port = p.outbound["server_port"].as_u64().unwrap_or(0) as u16;
     let start = Instant::now();
@@ -84,14 +87,33 @@ pub(crate) async fn proxy_get(
     proxy_url: &str,
     credentials: Option<(&str, &str)>,
 ) -> Latency {
+    let proxy = reqwest::Proxy::all(proxy_url).map(|proxy| match credentials {
+        Some((username, password)) => proxy.basic_auth(username, password),
+        None => proxy,
+    });
+    match proxy {
+        Ok(proxy) => http_get(url, Some(proxy)).await,
+        Err(_) => Latency::error("GET через прокси не выполнен"),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn direct_get(url: &str) -> Latency {
+    http_get(url, None).await
+}
+
+async fn http_get(url: &str, proxy: Option<reqwest::Proxy>) -> Latency {
+    let error = if proxy.is_some() {
+        "GET через прокси не выполнен"
+    } else {
+        "HTTPS GET не выполнен"
+    };
     let result = async {
-        let mut proxy = reqwest::Proxy::all(proxy_url).map_err(|_| ())?;
-        if let Some((username, password)) = credentials {
-            proxy = proxy.basic_auth(username, password);
+        let mut client = reqwest::Client::builder().no_proxy();
+        if let Some(proxy) = proxy {
+            client = client.proxy(proxy);
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .proxy(proxy)
+        let client = client
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
@@ -105,7 +127,7 @@ pub(crate) async fn proxy_get(
         })
     }
     .await;
-    result.unwrap_or_else(|_| Latency::error("GET через прокси не выполнен"))
+    result.unwrap_or_else(|_| Latency::error(error))
 }
 
 pub(crate) async fn check_http_sites(proxy_port: Option<u16>, site: Option<&str>) -> Result<Value> {

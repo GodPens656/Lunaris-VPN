@@ -87,6 +87,7 @@ pub struct Settings {
     pub mihomo_path: String,
     pub bypass_russian_domains: bool,
     pub bypass_domains: Vec<String>,
+    pub qwdtt_vk_auth: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -116,6 +117,7 @@ impl Default for Settings {
             mihomo_path: String::new(),
             bypass_russian_domains: false,
             bypass_domains: Vec::new(),
+            qwdtt_vk_auth: false,
         }
     }
 }
@@ -249,7 +251,7 @@ pub struct Subscription {
 }
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct State {
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_saved_profiles")]
     pub profiles: Vec<Profile>,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
@@ -267,7 +269,13 @@ pub struct State {
 
 impl State {
     pub fn valid_server_source(&self, source: &str) -> bool {
-        matches!(source, "all" | "manual") || self.subscriptions.iter().any(|s| s.id == source)
+        matches!(source, "all" | "manual")
+            || self.subscriptions.iter().any(|s| s.id == source)
+            || (source == crate::zapret::SOURCE
+                && self
+                    .profiles
+                    .iter()
+                    .any(|p| p.source_id.as_deref() == Some(source)))
     }
 
     pub fn server_source(&self) -> &str {
@@ -289,6 +297,19 @@ impl State {
             .first()
             .map_or("manual", |source| source.id.as_str())
     }
+}
+fn serialize_saved_profiles<S>(
+    profiles: &[Profile],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.collect_seq(
+        profiles
+            .iter()
+            .filter(|p| p.source_id.as_deref() != Some(crate::zapret::SOURCE)),
+    )
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Rejection {

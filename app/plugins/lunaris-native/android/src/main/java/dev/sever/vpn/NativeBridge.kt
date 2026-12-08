@@ -13,6 +13,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
@@ -63,6 +68,7 @@ class NativeBridge(private val activity: Activity) {
         },
     )
     private val handler = Handler(Looper.getMainLooper())
+    private val vkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val proxyProbe = ProxyProbeBinding(context, handler)
     private var closed = false
     private val reply = Messenger(object : Handler(Looper.getMainLooper()) {
@@ -97,6 +103,7 @@ class NativeBridge(private val activity: Activity) {
     }
 
     init {
+        VkAuthWebViewManager.setHostActivity(activity)
         bindVpnService()
         activity.intent?.let { acceptIntent(it) }
     }
@@ -120,6 +127,8 @@ class NativeBridge(private val activity: Activity) {
 
     fun close() {
         closed = true
+        VkAuthWebViewManager.setHostActivity(null)
+        vkScope.cancel()
         proxyProbe.close()
         permissionRequest.cancel("unavailable")
         VpnPermissionActivity.cancel()
@@ -149,7 +158,7 @@ class NativeBridge(private val activity: Activity) {
                     "permission_denied" -> "Разрешение VPN не выдано. Проверьте режим постоянной VPN другого клиента."
                     "stop_timeout" -> "VPN-служба не подтвердила отключение. Повторите попытку."
                     "update_download_unavailable" -> "Не удалось открыть браузер для скачивания обновления."
-                    "proxy_probe_failed" -> message
+                    "proxy_probe_failed", "vk_auth_failed" -> message
                     else -> "Android VPN-служба недоступна. Повторите попытку."
                 }
                 future.complete(JSONObject().put("error", safe).toString())
@@ -162,7 +171,11 @@ class NativeBridge(private val activity: Activity) {
             }
             catch (_: Exception) { result.error("unavailable", "Native bridge unavailable", null) }
         }
-        val timeout = if (method == "proxy_probe_start") 140L else 120L
+        val timeout = when (method) {
+            "qwdtt_vk_login", "connect" -> 330L
+            "proxy_probe_start" -> 140L
+            else -> 120L
+        }
         return try { future.get(timeout, TimeUnit.SECONDS) }
         catch (_: Exception) {
             if (method == "connect") handler.post { permissionRequest.cancel("permission_denied") }
@@ -186,6 +199,24 @@ class NativeBridge(private val activity: Activity) {
     private fun onNativeCall(call: NativeCall, result: NativeResult) {
         when (call.method) {
             "take_import_link" -> result.success(importLinks.pollFirst())
+            "qwdtt_vk_status" -> result.success(mapOf("logged_in" to VkAuthWebViewManager.hasVkSessionCookie()))
+            "qwdtt_vk_logout" -> {
+                VkAuthWebViewManager.clearVkAuthCookies()
+                result.success(mapOf("logged_in" to false))
+            }
+            "qwdtt_vk_login" -> {
+                vkScope.launch {
+                    val outcome = VkAuthWebViewManager.loginOnly(activity)
+                    handler.post {
+                        outcome.fold(
+                            onSuccess = { result.success(mapOf("logged_in" to true)) },
+                            onFailure = { error ->
+                                result.error("vk_auth_failed", error.message ?: "Не удалось войти в аккаунт VK.", null)
+                            },
+                        )
+                    }
+                }
+            }
             "vault_encrypt", "vault_decrypt" -> {
                 try {
                     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -247,12 +278,36 @@ class NativeBridge(private val activity: Activity) {
                 val id = call.argument<String>("id")
                 val config = call.argument<String>("config")
                 val url = call.argument<String>("probe_url")
+                val mihomo = call.argument<Boolean>("mihomo") == true
+                val qwdtt = call.argument<Boolean>("qwdtt") == true
                 if (id == null || config == null || url == null) {
                     result.error("unavailable", "Invalid proxy probe configuration", null)
                     return
                 }
-                proxyProbe.start(id, config, url, call.argument<Boolean>("mihomo") == true,
-                    call.argument<Boolean>("qwdtt") == true) { error ->
+                if (qwdtt && needsQwdttVkCreds(config)) {
+                    vkScope.launch {
+                        val prepared = runCatching { prepareQwdttVkCreds(config, allowVisible = false) }
+                        handler.post {
+                            if (closed) {
+                                result.error("unavailable", "Bridge closed", null)
+                                return@post
+                            }
+                            prepared.fold(
+                                onSuccess = { nextConfig ->
+                                    proxyProbe.start(id, nextConfig, url, mihomo, true) { error ->
+                                        if (error == null) result.success(null)
+                                        else result.error("proxy_probe_failed", error, null)
+                                    }
+                                },
+                                onFailure = { error ->
+                                    result.error("proxy_probe_failed", error.message ?: "Требуется вход в аккаунт VK.", null)
+                                },
+                            )
+                        }
+                    }
+                    return
+                }
+                proxyProbe.start(id, config, url, mihomo, qwdtt) { error ->
                     if (error == null) result.success(null)
                     else result.error("proxy_probe_failed", error, null)
                 }
@@ -268,10 +323,35 @@ class NativeBridge(private val activity: Activity) {
                     result.error("unavailable", "VPN start is unavailable", null)
                     return
                 }
+                val verifyConnection = call.argument<Boolean>("verify_connection") ?: true
+                val serverName = call.argument<String>("server_name")
+                if (needsQwdttVkCreds(config)) {
+                    permissionResult = result
+                    vkScope.launch {
+                        val prepared = runCatching { prepareQwdttVkCreds(config, allowVisible = true) }
+                        handler.post {
+                            if (closed || permissionResult !== result) return@post
+                            prepared.fold(
+                                onSuccess = { nextConfig ->
+                                    pendingConfig = nextConfig
+                                    pendingProbe = probe
+                                    pendingVerifyConnection = verifyConnection
+                                    pendingServerName = serverName
+                                    permissionRequest.begin()
+                                },
+                                onFailure = { error ->
+                                    permissionResult = null
+                                    result.error("vk_auth_failed", error.message ?: "Не удалось войти в аккаунт VK.", null)
+                                },
+                            )
+                        }
+                    }
+                    return
+                }
                 pendingConfig = config
                 pendingProbe = probe
-                pendingVerifyConnection = call.argument<Boolean>("verify_connection") ?: true
-                pendingServerName = call.argument<String>("server_name")
+                pendingVerifyConnection = verifyConnection
+                pendingServerName = serverName
                 permissionResult = result
                 permissionRequest.begin()
             }
@@ -318,6 +398,47 @@ class NativeBridge(private val activity: Activity) {
         }
         context.startForegroundService(intent)
         vpnPrefs.edit().putBoolean("mihomo", useMihomo).apply()
+    }
+
+    private fun needsQwdttVkCreds(configJson: String): Boolean {
+        val doc = runCatching { JSONObject(configJson) }.getOrNull() ?: return false
+        val single = doc.optJSONObject("sever_qwdtt")
+        if (single?.optString("vk_auth_mode") == "account") return true
+        val sidecars = doc.optJSONArray("sever_probe_sidecars") ?: return false
+        for (index in 0 until sidecars.length()) {
+            val item = sidecars.optJSONObject(index) ?: continue
+            if (item.optBoolean("qwdtt") && item.optJSONObject("config")?.optString("vk_auth_mode") == "account") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private suspend fun prepareQwdttVkCreds(configJson: String, allowVisible: Boolean): String {
+        val doc = JSONObject(configJson)
+        val targets = mutableListOf<JSONObject>()
+        doc.optJSONObject("sever_qwdtt")?.takeIf { it.optString("vk_auth_mode") == "account" }?.let(targets::add)
+        doc.optJSONArray("sever_probe_sidecars")?.let { sidecars ->
+            for (index in 0 until sidecars.length()) {
+                val item = sidecars.optJSONObject(index) ?: continue
+                if (item.optBoolean("qwdtt")) {
+                    item.optJSONObject("config")?.takeIf { it.optString("vk_auth_mode") == "account" }?.let(targets::add)
+                }
+            }
+        }
+        if (targets.isEmpty()) return configJson
+        val allHashes = linkedSetOf<String>()
+        targets.forEach { cfg ->
+            val hashes = cfg.optJSONArray("hashes") ?: return@forEach
+            for (i in 0 until hashes.length()) {
+                val value = hashes.optString(i).trim()
+                if (value.isNotEmpty()) allHashes.add(value)
+            }
+        }
+        val creds = VkAuthWebViewManager.authenticateAll(activity, allHashes.toList(), allowVisible)
+        val file = VkAuthWebViewManager.writeCredsFile(context, creds)
+        targets.forEach { it.put("vk_creds_file", file.absolutePath) }
+        return doc.toString()
     }
 
 }

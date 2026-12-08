@@ -48,6 +48,8 @@ def stage(output: Path, target: str):
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "src/assets/icon_android.png", path)
     if target in ("all", "windows"):
+        if not (ROOT / "assets/core/zapret2/strategies.json").is_file():
+            raise SystemExit("Prepare the Windows zapret 2 core with scripts/fetch_core.py windows --core zapret2.")
         resources = output / "app/compose/ui/build/installer-resources/common"
         resources.mkdir(parents=True, exist_ok=True)
         for relative in ("core", "licenses"):

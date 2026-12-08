@@ -479,7 +479,12 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             }
             val failure = AtomicReference<String?>(null)
             val process = start("qWDTT", command) { failure.compareAndSet(null, it) }
-            val ready = withTimeoutOrNull(QWDTT_STARTUP_TIMEOUT) {
+            val startupTimeout = if (!proxyOnly && config.optString("vk_auth_mode") == "account") {
+                QWDTT_ACCOUNT_STARTUP_TIMEOUT
+            } else {
+                QWDTT_STARTUP_TIMEOUT
+            }
+            val ready = withTimeoutOrNull(startupTimeout) {
                 while (process.isAlive) {
                     failure.get()?.let { throw ProbeFailure(it) }
                     val open = runCatching {
@@ -493,10 +498,15 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             // The final diagnostic may still be in the child's output pipe when it exits.
             if (ready == false && failure.get() == null) delay(150)
             failure.get()?.let { throw ProbeFailure(it) }
-            if (ready == null) throw ProbeFailure("qWDTT не получил конфигурацию туннеля за 120 секунд. Проверьте адрес сервера и хеши VK-звонков.")
+            if (ready == null) throw ProbeFailure("qWDTT не получил конфигурацию туннеля за ${startupTimeout / 1000} секунд. Проверьте адрес сервера и хеши VK-звонков.")
             if (!ready) throw ProbeFailure("Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков.")
         } finally {
             file.delete()
+            if (!proxyOnly) {
+                config.optString("vk_creds_file").takeIf { it.isNotEmpty() }?.let { path ->
+                    runCatching { File(path).delete() }
+                }
+            }
         }
     }
 
@@ -515,7 +525,64 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 val discard = ByteArray(4096)
                 while (input.read(discard) != -1) { }
             } else process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line -> qwdttStartupError(line)?.let(reportFailure) }
+                lines.forEach { line ->
+                    if (line.startsWith("VK_AUTH_REQUIRED|")) {
+                        val hash = line.substringAfter("VK_AUTH_REQUIRED|").trim()
+                        if (hash.isNotEmpty()) {
+                            scope.launch { refreshQwdttVkTurn(process, hash) }
+                        }
+                    } else {
+                        qwdttStartupError(line)?.let(reportFailure)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshQwdttVkTurn(process: java.lang.Process, hash: String) {
+        val line = runCatching {
+            withTimeout(315_000L) {
+                val replyDeferred = kotlinx.coroutines.CompletableDeferred<String>()
+                val replyMessenger = Messenger(object : Handler(Looper.getMainLooper()) {
+                    override fun handleMessage(msg: Message) {
+                        if (msg.what == VkAuthRefreshService.MSG_REFRESH_TURN_REPLY) {
+                            replyDeferred.complete(msg.data.getString("line") ?: "TURN_CREDS|error:cancelled\n")
+                        }
+                    }
+                })
+                var conn: android.content.ServiceConnection? = null
+                try {
+                    val connected = kotlinx.coroutines.CompletableDeferred<Messenger?>()
+                    val connection = object : android.content.ServiceConnection {
+                        override fun onServiceConnected(name: android.content.ComponentName, binder: IBinder) {
+                            connected.complete(Messenger(binder))
+                        }
+                        override fun onServiceDisconnected(name: android.content.ComponentName) {
+                            if (!connected.isCompleted) connected.complete(null)
+                            if (!replyDeferred.isCompleted) replyDeferred.complete("TURN_CREDS|error:cancelled\n")
+                        }
+                    }
+                    conn = connection
+                    val bound = bindService(Intent(this@SeverVpnService, VkAuthRefreshService::class.java), connection, Context.BIND_AUTO_CREATE)
+                    if (!bound) return@withTimeout "TURN_CREDS|error:cancelled\n"
+                    val service = connected.await() ?: return@withTimeout "TURN_CREDS|error:cancelled\n"
+                    val request = Message.obtain(null, VkAuthRefreshService.MSG_REFRESH_TURN).apply {
+                        data = Bundle().apply { putString("hash", hash) }
+                        replyTo = replyMessenger
+                    }
+                    service.send(request)
+                    replyDeferred.await()
+                } finally {
+                    conn?.let { runCatching { unbindService(it) } }
+                }
+            }
+        }.getOrDefault("TURN_CREDS|error:cancelled\n")
+        if (process.isAlive) {
+            runCatching {
+                synchronized(process) {
+                    process.outputStream.write(line.toByteArray(Charsets.UTF_8))
+                    process.outputStream.flush()
+                }
             }
         }
     }
@@ -526,6 +593,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             "room_unavailable" -> "VK не нашёл комнату звонка или она закрыта."
             "room_rejected" -> "VK отказал во входе в комнату звонка."
             "verification_required" -> "Для входа в комнату VK требуется подтверждение."
+            "vk_account_cancelled" -> "Вход в аккаунт VK для qWDTT был отменён."
+            "vk_account_timeout" -> "Истекло время ожидания входа в аккаунт VK."
+            "vk_account_login_required" -> "Сначала войдите в аккаунт VK."
+            "vk_account_browser_unavailable" -> "Не удалось запустить браузер для входа в VK."
             "network" -> "qWDTT не удалось связаться с VK для получения параметров звонка."
             "credentials_unavailable" -> "VK не вернул данные TURN для комнаты звонка."
             else -> null
@@ -683,6 +754,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         const val NOTIFICATION_ID = 4001
         const val RESTORE_NOTIFICATION = "dev.sever.vpn.RESTORE_NOTIFICATION"
         const val QWDTT_STARTUP_TIMEOUT = 120_000L
+        const val QWDTT_ACCOUNT_STARTUP_TIMEOUT = 310_000L
         const val QWDTT_RECOVERY_TIMEOUT = 45_000L
         val proxyCore = Mutex()
     }

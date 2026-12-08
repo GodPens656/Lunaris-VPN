@@ -73,15 +73,15 @@ private val fontOptions = listOf("system" to "Системный", "sans" to "Б
 private val fontSizes = listOf("90", "100", "110", "120").map { it to "$it%" }
 private val iconOptions = listOf("normal" to "Обычные", "thin" to "Тонкие", "bold" to "Утолщённые")
 
-private data class Appearance(
-    val theme: String = "glass",
+internal data class Appearance(
+    val theme: String = "material",
     val scheme: String = "system",
     val accent: String = "",
     val wallpaper: WallpaperMode = WallpaperMode.Waves,
-    val intensity: Int = 60,
-    val glass: GlassEffect = GlassEffect.Light,
+    val intensity: Int = 100,
+    val glass: GlassEffect = GlassEffect.Full,
     val animateTransitions: Boolean = true,
-    val showFlag: Boolean = true,
+    val showFlag: Boolean = false,
     val showQuickConnect: Boolean = true,
     val navigation: String = "auto",
     val font: String = "system",
@@ -98,35 +98,42 @@ private data class Appearance(
     ).toString()
 
     companion object {
+        private val defaults = Appearance()
+
         fun decode(value: String?): Appearance {
-            val data = runCatching { Json.parseToJsonElement(value.orEmpty()).jsonObject }.getOrNull() ?: return Appearance()
-            val theme = data.text("theme") ?: "glass"
+            val data = runCatching { Json.parseToJsonElement(value.orEmpty()).jsonObject }.getOrNull() ?: return defaults
             fun option(key: String, allowed: List<Pair<String, String>>, fallback: String) =
                 data.text(key)?.takeIf { value -> allowed.any { it.first == value } } ?: fallback
-            fun enabled(key: String) = (data[key] as? JsonPrimitive)?.booleanOrNull ?: true
-            return Appearance(
-                theme = theme,
-                scheme = data.text("scheme") ?: "system",
-                accent = data.text("accent").orEmpty(),
-                wallpaper = WallpaperMode.entries.firstOrNull { it.id == data.text("wallpaper") } ?: WallpaperMode.Waves,
+            fun flag(key: String, fallback: Boolean) = (data[key] as? JsonPrimitive)?.booleanOrNull ?: fallback
+            return defaults.copy(
+                theme = data.text("theme") ?: defaults.theme,
+                scheme = data.text("scheme") ?: defaults.scheme,
+                accent = data.text("accent") ?: defaults.accent,
+                wallpaper = WallpaperMode.entries.firstOrNull { it.id == data.text("wallpaper") } ?: defaults.wallpaper,
                 intensity = data.number("intensity")?.takeIf { it.isFinite() }
-                    ?.coerceIn(0.1, 1.0)?.times(100)?.roundToInt() ?: 60,
-                glass = GlassEffect.entries.firstOrNull { it.id == data.text("glass") }
-                    ?: if (theme == "glass") GlassEffect.Full else GlassEffect.Off,
-                animateTransitions = enabled("animate_transitions"),
-                showFlag = enabled("show_flag"),
-                showQuickConnect = enabled("show_quick_connect"),
-                navigation = option("navigation", navigationOptions, "auto"),
-                font = option("font", fontOptions, "system"),
-                fontScale = option("font_scale", fontSizes, "100"),
-                icons = option("icons", iconOptions, "normal"),
+                    ?.coerceIn(0.1, 1.0)?.times(100)?.roundToInt() ?: defaults.intensity,
+                glass = GlassEffect.entries.firstOrNull { it.id == data.text("glass") } ?: defaults.glass,
+                animateTransitions = flag("animate_transitions", defaults.animateTransitions),
+                showFlag = flag("show_flag", defaults.showFlag),
+                showQuickConnect = flag("show_quick_connect", defaults.showQuickConnect),
+                navigation = option("navigation", navigationOptions, defaults.navigation),
+                font = option("font", fontOptions, defaults.font),
+                fontScale = option("font_scale", fontSizes, defaults.fontScale),
+                icons = option("icons", iconOptions, defaults.icons),
             )
         }
     }
 }
 
 @Composable
-fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSettings: Int = 0, animateWallpaper: Boolean = true) {
+fun LunarisApp(
+    client: Client,
+    platform: AppPlatform,
+    now: () -> Long,
+    openSettings: Int = 0,
+    animateWallpaper: Boolean = true,
+    windowAppearance: @Composable (Boolean, Color, Color) -> Unit = { _, _, _ -> },
+) {
     val scope = rememberCoroutineScope()
     val model = remember(client) { LunarisModel(client, scope) }
     var page by rememberSaveable { mutableStateOf(Page.Home) }
@@ -161,11 +168,12 @@ fun LunarisApp(client: Client, platform: AppPlatform, now: () -> Long, openSetti
     } else {
         if (violet) Color(0xFF5941B2) else Color(0xFF167663)
     }
-    val glass = if (!platform.desktop && appearance.glass == GlassEffect.Full) GlassEffect.Light else appearance.glass
+    val glass = appearance.glass
     val iconWidth = when (appearance.icons) { "thin" -> 1.15f; "bold" -> 2.15f; else -> 1.55f }
     val look = remember(appearance.theme, dark, accent, glass, iconWidth) {
         Chrome(appearance.theme, dark, accent, glass, iconWidth)
     }
+    windowAppearance(look.dark, look.base, look.ink)
     val snapshot = model.snapshot
     val profile = snapshot?.let { state ->
         val selected = state.text("selected")
@@ -568,7 +576,7 @@ private fun AppearanceDialog(
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             val preview = if (desktop) Modifier.fillMaxWidth().height(94.dp) else Modifier.height(136.dp).aspectRatio(9f / 16f)
             Box(preview.clip(previewShape).background(look.base).border(1.dp, look.line, previewShape)) {
-                FlagBackdrop(flag, portrait = !desktop, Modifier.matchParentSize())
+                FlagBackdrop(flag, portrait = !desktop, Modifier.matchParentSize(), blurRadius = 32.dp)
                 Wallpaper(appearance.wallpaper, appearance.intensity / 100f, time)
             }
         }
@@ -588,7 +596,7 @@ private fun AppearanceDialog(
             listOf("system" to "Как на устройстве", "light" to "Светлая", "dark" to "Тёмная")) { scheme ->
             change { it.copy(scheme = scheme) }
         }
-        val effects = GlassEffect.entries.filter { desktop || it != GlassEffect.Full }
+        val effects = GlassEffect.entries
         Picker("Эффект", appearance.glass.id, effects.map { it.id to it.title }) { id ->
             change { it.copy(glass = effects.first { effect -> effect.id == id }) }
         }
@@ -609,7 +617,7 @@ private fun AppearanceDialog(
 
 @Composable
 private fun AppearanceSwitch(label: String, checked: Boolean, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).chromeToggle(checked, Role.Switch, change)
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).chromeToggle(checked, Role.Switch, onChange = change)
         .heightIn(min = 48.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(label, Modifier.weight(1f), fontSize = 13.sp)
@@ -622,11 +630,17 @@ private fun LazyListScope.home(
     canToggle: Boolean, onServers: () -> Unit,
 ) {
     val status = state.text("status")
+    val zapret = profile?.text("protocol") == "zapret2"
     item {
         ConnectionCard(model, state, profile, platform.desktop, canToggle, onServers)
     }
     state.text("error")?.let { error ->
         item { Panel { Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) } }
+    }
+    if (profile?.text("protocol") == "qwdtt") {
+        item("qwdtt-vk") {
+            QwdttVkAuthCard(model, status)
+        }
     }
     item {
         val stats = state.obj("stats")
@@ -635,7 +649,9 @@ private fun LazyListScope.home(
             .joinToString(":") { it.toString().padStart(2, '0') }
         BoxWithConstraints {
             val mobile = maxWidth < 520.dp
-            if (mobile && !LocalChrome.current.glass) {
+            if (zapret) {
+                Metric("Время сессии", sessionTime, Glyph.Clock, Modifier.fillMaxWidth(), mobile)
+            } else if (mobile && !LocalChrome.current.glass) {
                 Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                         Metric("Отправлено", formatBytes(stats.number("upload")), Glyph.Up, Modifier.weight(1f), true)
@@ -654,7 +670,9 @@ private fun LazyListScope.home(
     }
     item {
         Panel {
-            if (platform.desktop) {
+            if (zapret) {
+                Caption("Локальная стратегия zapret 2 · HTTPS GET")
+            } else if (platform.desktop) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Picker("Способ подключения", model.settings.text("mode").orEmpty(), connectionModes, Modifier.weight(1f)) {
                         model.save("mode", JsonPrimitive(it))
@@ -687,6 +705,60 @@ private fun LazyListScope.home(
                 Text(subscription.text("name").orEmpty())
                 val statusText = if (remaining <= 0) "Подписка истекла" else "До окончания — " + ceil(remaining / 86400).toInt() + " дн."
                 Caption(statusText + " · " + platform.dateTime(subscription.obj("userinfo").number("expire")!!))
+            }
+        }
+    }
+}
+
+@Composable
+private fun QwdttVkAuthCard(model: LunarisModel, status: String?) {
+    val look = LocalChrome.current
+    val tunnelBusy = status == "connected" || status == "connecting" || status == "disconnecting"
+    val vkAccountAuth = model.settings.flag("qwdtt_vk_auth")
+    LaunchedEffect(vkAccountAuth) {
+        if (vkAccountAuth) model.refreshQwdttVkStatus()
+    }
+    Panel {
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .chromeToggle(vkAccountAuth, Role.Switch, enabled = !tunnelBusy && !model.qwdttVkBusy) {
+                    model.save("qwdtt_vk_auth", JsonPrimitive(it))
+                }
+                .heightIn(min = 42.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Вход через аккаунт VK", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Caption("Если анонимный режим qWDTT не работает — включите и войдите в свой аккаунт VK.")
+            }
+            Switch(vkAccountAuth, onCheckedChange = null, enabled = !tunnelBusy && !model.qwdttVkBusy)
+        }
+        if (vkAccountAuth) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ChromeButton(
+                    if (model.qwdttVkBusy) "Ожидание входа VK…" else "Войти в VK",
+                    { model.loginQwdttVk() },
+                    enabled = !tunnelBusy && !model.qwdttVkBusy,
+                )
+                if (model.qwdttVkLoggedIn) {
+                    TextButton(
+                        onClick = { model.logoutQwdttVk() },
+                        enabled = !tunnelBusy && !model.qwdttVkBusy,
+                    ) { Text("Выйти") }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (model.qwdttVkLoggedIn) "Вход выполнен" else "Не выполнен",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (model.qwdttVkLoggedIn) look.accentInk else look.muted,
+                )
             }
         }
     }
@@ -832,8 +904,8 @@ private fun LazyListScope.servers(
     confirm: (Pair<String, () -> Unit>) -> Unit
 ) {
     val source = state.text("server_source") ?: "manual"
-    val subscriptions = state.objects("subscriptions")
-    val sources = subscriptions.associate { it.text("id").orEmpty() to it.text("name").orEmpty() }
+    val sources = (state.objects("subscriptions") + state.objects("builtin_sources"))
+        .associate { it.text("id").orEmpty() to it.text("name").orEmpty() }
     val latency = state.obj("latency")
     val scoped = state.objects("profiles").filter { source == "all" || (it.text("source_id") ?: "manual") == source }
     val profiles = scoped.filter { visibleProfile(it, search.orEmpty()) }
@@ -863,8 +935,12 @@ private fun LazyListScope.servers(
                     sources.toList(), Modifier.weight(1f), !switching && !model.busy) {
                     model.command("set_server_source", arg("source", it))
                 }
-                Picker("Метод проверки", model.settings.text("latency_method").orEmpty(), probeMethods,
-                    Modifier.weight(1f), !switching) { model.save("latency_method", JsonPrimitive(it)) }
+                if (source == "zapret2") {
+                    Box(Modifier.weight(1f).align(Alignment.CenterVertically)) { Caption("Проверка HTTPS GET") }
+                } else {
+                    Picker("Метод проверки", model.settings.text("latency_method").orEmpty(), probeMethods,
+                        Modifier.weight(1f), !switching) { model.save("latency_method", JsonPrimitive(it)) }
+                }
             }
             ServerControls(model, state, visible, search != null, scoped.isNotEmpty())
         }
@@ -885,7 +961,7 @@ private fun LazyListScope.servers(
                         ServerName(profile.text("name").orEmpty())
                         Caption(sources[profileSource] ?: "Добавлен вручную")
                     }
-                    ChromeBadge(profile.text("protocol").orEmpty().uppercase())
+                    ChromeBadge(if (profileSource == "zapret2") "DPI" else profile.text("protocol").orEmpty().uppercase())
                     Text(result.text("label") ?: if (state.flag("measuring")) "…" else "—",
                         Modifier.widthIn(max = 104.dp), fontSize = 10.sp, lineHeight = 12.sp,
                         color = if (result.number("milliseconds") != null) look.accentInk else look.muted,

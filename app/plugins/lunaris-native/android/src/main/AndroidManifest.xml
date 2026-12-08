@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:networkSecurityConfig="@xml/sever_network_security" android:extractNativeLibs="true">
         <activity android:name="dev.sever.vpn.VpnPermissionActivity" android:exported="false" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity android:name="dev.sever.vpn.VkAuthActivity" android:exported="false" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" android:theme="@android:style/Theme.Material.NoActionBar" />
+        <service android:name="dev.sever.vpn.VkAuthRefreshService" android:exported="false" />
+        <receiver android:name="dev.sever.vpn.VkAuthCancelReceiver" android:exported="false" />
         <service android:name="dev.sever.vpn.SingBoxProxyProbeService" android:process=":probe_sing_box" android:exported="false" />
         <service android:name="dev.sever.vpn.MihomoProxyProbeService" android:process=":probe_mihomo" android:exported="false" />
         <service android:name="dev.sever.vpn.SeverVpnService"

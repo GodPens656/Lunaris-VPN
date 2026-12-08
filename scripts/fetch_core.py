@@ -4,6 +4,8 @@ import hashlib
 import gzip
 import json
 from pathlib import Path
+import re
+import shlex
 import tempfile
 import urllib.request
 import zipfile
@@ -31,6 +33,24 @@ FLCLASH_VERSION = "0.9.4"
 FLCLASH_WINDOWS_ARCHIVE = f"FlClash-{FLCLASH_VERSION}-windows-amd64-portable.zip"
 FLCLASH_WINDOWS_SHA256 = "8fab8ab4edead33a6c6d4f249fd90a287acbf66a99cc5bd207fcfc034f3b1224"
 FLCLASH_CORE_SHA256 = "866ee89af2ea5c47f228dc3f2f5b876439270d2997928b9b5cfcb560d109b36f"
+ZAPRET_VERSION = "2.0.0"
+ZAPRET_RELEASE = f"https://github.com/Flowseal/zapret-discord-youtube/releases/download/{ZAPRET_VERSION}"
+ZAPRET_ARCHIVE = f"zapret-discord-youtube-{ZAPRET_VERSION}"
+ZAPRET_SHA256 = "d684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70"
+ZAPRET_LICENSES = {
+    "Flowseal-LICENSE": (
+        f"https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/{ZAPRET_VERSION}/LICENSE.txt",
+        "fe3983a1e91206ad1a530bcfae01fad207020cb61882edd62c1e3cb5f8d5d430",
+    ),
+    "zapret2-LICENSE": (
+        "https://raw.githubusercontent.com/bol-van/zapret2/038c97e5819df10f8e8c22a2f1fffe57f2f7379b/docs/LICENSE.txt",
+        "d089978dd77d53cb6aa5dff51cfdbff617e52dd44af1ac44a6df02c6644f17d5",
+    ),
+    "WinDivert-LICENSE": (
+        "https://raw.githubusercontent.com/basil00/WinDivert/v2.2.2/LICENSE",
+        "14a0cb5214d536e4fdae6aa3f5696f981eeda106cd026e9794bba489ee79d628",
+    ),
+}
 WINTUN_SHA256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
 WINTUN_LICENSE_SHA256 = "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2"
 MIHOMO_ASSET = {
@@ -87,6 +107,69 @@ def download_verified(url, target, checksum):
         finally:
             output.close()
             temporary.unlink(missing_ok=True)
+
+
+def install_zapret_windows():
+    source = ROOT / "build/core-downloads" / f"{ZAPRET_ARCHIVE}.zip"
+    if not cached_files(source.parent, {source.name: ZAPRET_SHA256}):
+        download_verified(f"{ZAPRET_RELEASE}/{source.name}", source, ZAPRET_SHA256)
+
+    destination = ROOT / "assets/core/zapret2"
+    with zipfile.ZipFile(source) as archive:
+        prefix = f"{ZAPRET_ARCHIVE}/"
+        service = archive.read(prefix + "service.bat").decode("utf-8-sig").replace("\r\n", "\n")
+        # Use the release defaults with no service installation or update scripts.
+        youtube_options = re.search(r'^set "YoutubeWSOptions=(--.+)"$', service, re.M)[1]
+        youtube_profile = re.search(r'^set "YoutubeWSProfile=(--.+)"$', service, re.M)[1]
+        youtube_actions = re.search(r'^call :youtube_ws_mode ws-disorder "([^"]+)"$', service, re.M)[1]
+        variables = {
+            "%GameFilterTCP%": "12",
+            "%GameFilterUDP%": "12",
+            "%YoutubeWSOptions%": youtube_options.replace("..\\lua\\", "../lua/"),
+            "%YoutubeWSProfile%": youtube_profile.replace("%YoutubeWSActions%", youtube_actions),
+            "%BIN%": "./",
+            "%LISTS%": "../lists/",
+            "%LUA%": "../lua/",
+        }
+        strategies = []
+        for member in archive.infolist():
+            relative = member.filename.removeprefix(prefix)
+            match = re.fullmatch(r"general \(((?:FAKE TLS AUTO |SIMPLE FAKE )?ALT)(\d*)\)\.bat", relative)
+            if match:
+                body = archive.read(member).decode("utf-8-sig")
+                _, marker, command = body.partition('start "zapret: %~n0" /min "%BIN%winws2.exe" ')
+                if not marker:
+                    raise ValueError(f"winws2 arguments missing in {relative}")
+                for variable, value in variables.items():
+                    command = command.replace(variable, value)
+                command = re.sub(r"\^[ \t]*\r?\n", " ", command)
+                args = shlex.split(command)
+                if not args or any(not arg.startswith("--") or "%" in arg for arg in args):
+                    raise ValueError(f"Unexpected winws2 arguments in {relative}")
+                family, number = match.groups()
+                strategies.append((family, int(number or 1), {"name": family + number, "args": args}))
+            elif re.fullmatch(r"(?:bin|lists|lua)/[a-zA-Z0-9_.-]+", relative) and not relative.endswith(".backup"):
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.read(member))
+
+    if len(strategies) != 20:
+        raise ValueError(f"Expected 20 zapret 2 ALT strategies, got {len(strategies)}")
+    notices = destination / "licenses"
+    for filename, (url, checksum) in ZAPRET_LICENSES.items():
+        if not cached_files(notices, {filename: checksum}):
+            download_verified(url, notices / filename, checksum)
+    for name, defaults in {
+        "ipset-exclude-user.txt": "203.0.113.113/32\n",
+        "list-general-user.txt": "domain.example.abc\n",
+        "list-exclude-user.txt": "domain.example.abc\n",
+    }.items():
+        (destination / "lists" / name).write_text(defaults, encoding="ascii")
+    manifest = json.dumps([strategy for _, _, strategy in sorted(strategies)], indent=2)
+    temporary = destination / "strategies.json.tmp"
+    temporary.write_text(manifest + "\n", encoding="utf-8")
+    temporary.replace(destination / "strategies.json")
+    print(f"Installed zapret 2 ({ZAPRET_VERSION}) for Windows with {len(strategies)} ALT strategies")
 
 
 def install_flclash_windows():
@@ -284,7 +367,7 @@ def install_mihomo():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=list(ASSETS))
-    parser.add_argument("--core", choices=["all", "sing-box", "xray", "mihomo", "flclash"], default="all")
+    parser.add_argument("--core", choices=["all", "sing-box", "xray", "mihomo", "flclash", "zapret2"], default="all")
     args = parser.parse_args()
     if args.core in {"all", "sing-box"}:
         install(args.platform)
@@ -296,3 +379,7 @@ if __name__ == "__main__":
         if args.platform != "windows":
             parser.error("FlClashCore executable is a Windows build input")
         install_flclash_windows()
+    if args.core == "zapret2":
+        if args.platform != "windows":
+            parser.error("zapret 2 is a Windows build input")
+        install_zapret_windows()

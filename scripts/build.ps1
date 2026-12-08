@@ -27,7 +27,7 @@ try {
     }
     if (-not $UsePreparedCores) {
         if ($windows) {
-            foreach ($core in 'sing-box', 'xray', 'mihomo', 'flclash') {
+            foreach ($core in 'sing-box', 'xray', 'mihomo', 'flclash', 'zapret2') {
                 & $python scripts/fetch_core.py windows --core $core
                 Check-Step "Windows $core"
             }

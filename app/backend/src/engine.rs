@@ -5,7 +5,7 @@ use crate::{
     parser, qwdtt,
     redaction::SafeLog,
     storage::Repository,
-    subscriptions, updates, Result,
+    subscriptions, updates, zapret, Result,
 };
 use async_trait::async_trait;
 use futures_util::{stream, stream::BoxStream, StreamExt};
@@ -27,6 +27,9 @@ pub type Log = Arc<StdMutex<SafeLog>>;
 pub trait Host: Send + Sync {
     fn android(&self) -> bool {
         false
+    }
+    fn builtin_profiles(&self) -> Vec<Profile> {
+        Vec::new()
     }
     async fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>>;
     async fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>>;
@@ -59,6 +62,15 @@ pub trait Host: Send + Sync {
     async fn check_http_sites(&self, _site: Option<&str>) -> Result<Value> {
         Err("Проверка сайтов недоступна.".into())
     }
+    async fn qwdtt_vk_status(&self) -> Result<Value> {
+        Ok(json!({"logged_in": false}))
+    }
+    async fn qwdtt_vk_login(&self) -> Result<Value> {
+        Err("Вход через VK недоступен на этой платформе.".into())
+    }
+    async fn qwdtt_vk_logout(&self) -> Result<Value> {
+        Ok(json!({"logged_in": false}))
+    }
 }
 pub fn secret() -> String {
     let mut bytes = [0u8; 32];
@@ -77,7 +89,11 @@ fn server_candidates(state: &State) -> impl Iterator<Item = (String, &Profile)> 
         .profiles
         .iter()
         .filter(move |p| source == "all" || p.source_id.as_deref().unwrap_or("manual") == source)
-        .filter(|p| state.settings.latency_method == "proxy" || p.protocol() != "qwdtt")
+        .filter(move |p| {
+            source == zapret::SOURCE
+                || state.settings.latency_method == "proxy"
+                || !matches!(p.protocol(), "qwdtt" | zapret::SOURCE)
+        })
         .filter_map(move |p| {
             let key = p.key();
             (!excluded.contains(&key)).then_some((key, p))
@@ -95,7 +111,9 @@ async fn ranked_servers(
         .enumerate()
         .map(|(index, (key, _))| (key.clone(), index))
         .collect();
-    let measurements = if method == "proxy" {
+    let measurements = if method == "proxy"
+        || candidates.iter().all(|(_, p)| p.protocol() == zapret::SOURCE)
+    {
         host.probe_many(candidates, settings)
     } else {
         stream::iter(candidates)
@@ -270,9 +288,14 @@ impl Engine {
             .is_some_and(|t| !t.is_finished());
         let i = self.inner.lock().await;
         let state = &i.repo.state;
+        let builtin_sources = if state.valid_server_source(zapret::SOURCE) {
+            vec![json!({"id":zapret::SOURCE,"name":zapret::NAME})]
+        } else {
+            Vec::new()
+        };
         json!({"version":crate::VERSION,"platform":if self.host.android(){"android"}else{"windows"},"cores":{"sing-box":crate::SING_BOX,"mihomo":crate::MIHOMO},"status":i.core.status,"error":i.core.error,"stats":i.core.stats,"selected":state.selected,"active":i.active,"settings":state.settings,
             "dns_presets":dns::PRESETS,"active_dns":i.active_dns,"auto_selecting":i.auto_selecting,
-            "auto_server_result":state.auto_server_result,"auto_server_error":i.auto_server_error,"server_source":state.server_source(),
+            "auto_server_result":state.auto_server_result,"auto_server_error":i.auto_server_error,"server_source":state.server_source(),"builtin_sources":builtin_sources,
             "profiles":state.profiles.iter().map(|p|json!({"key":p.key(),"name":p.name,"protocol":p.protocol(),"source_id":p.source_id})).collect::<Vec<_>>(),
             "subscriptions":state.subscriptions.iter().map(|s|json!({"id":s.id,"name":s.name,"kind":s.kind,"description":s.description,"error":s.error,"last_success":s.last_success,"userinfo":s.userinfo,"count":state.profiles.iter().filter(|p|p.source_id.as_ref()==Some(&s.id)).count(),"rejected":s.rejected.len(),"duplicates":s.duplicates})).collect::<Vec<_>>(),
             "logs":self.log.lock().unwrap_or_else(|e|e.into_inner()).lines,"latency":i.results,"measuring":measuring,"measure_total":i.measure_total})
@@ -379,12 +402,20 @@ impl Engine {
                 .iter()
                 .find(|p| Some(p.key()) == state.selected)
                 .cloned();
-            let settings = state.settings.clone();
+            let mut settings = state.settings.clone();
             let candidates = settings.auto_server.then(|| {
                 server_candidates(state)
                     .map(|(key, p)| (key, p.clone()))
                     .collect::<Vec<_>>()
             });
+            let uses_zapret = if settings.auto_server {
+                state.server_source() == zapret::SOURCE
+            } else {
+                manual.as_ref().is_some_and(|p| p.protocol() == zapret::SOURCE)
+            };
+            if uses_zapret {
+                settings.auto_dns = false;
+            }
             if state.profiles.is_empty() || (candidates.is_none() && manual.is_none()) {
                 return Err("Добавьте подписку или импортируйте сервер.".into());
             }
@@ -556,7 +587,9 @@ impl Engine {
                 .ok_or("Сервер уже удалён.")?
         };
         i.active = Some(profile.key());
-        i.active_dns = dns.map(|preset| preset.id);
+        i.active_dns = dns
+            .filter(|_| profile.protocol() != zapret::SOURCE)
+            .map(|preset| preset.id);
         i.auto_selecting = false;
         Ok((profile, settings))
     }
@@ -661,6 +694,15 @@ impl Engine {
         }
         if method == "take_import_link" {
             return self.host.take_import_link().await;
+        }
+        if method == "qwdtt_vk_status" {
+            return self.host.qwdtt_vk_status().await;
+        }
+        if method == "qwdtt_vk_login" {
+            return self.host.qwdtt_vk_login().await;
+        }
+        if method == "qwdtt_vk_logout" {
+            return self.host.qwdtt_vk_logout().await;
         }
         if method == "get_subscription_link" {
             let id = args["id"].as_str().ok_or("Не указана подписка.")?;
@@ -811,6 +853,9 @@ impl Engine {
                         } else {
                             string("id")
                         };
+                        if method == "remove_subscription" && target == zapret::SOURCE {
+                            return Err("Источник zapret 2 входит в комплект приложения.".into());
+                        }
                         let active_removed = {
                             let i = self.inner.lock().await;
                             i.repo.state.profiles.iter().any(|p| {
@@ -1043,7 +1088,15 @@ impl Engine {
                 };
                 let method = args["method"]
                     .as_str()
-                    .unwrap_or(&settings.latency_method)
+                    .unwrap_or_else(|| {
+                        if !profiles.is_empty()
+                            && profiles.iter().all(|p| p.protocol() == zapret::SOURCE)
+                        {
+                            "proxy"
+                        } else {
+                            &settings.latency_method
+                        }
+                    })
                     .to_string();
                 if !["tcp", "icmp", "proxy"].contains(&method.as_str()) {
                     return Err("Неизвестный метод измерения.".into());
@@ -1151,6 +1204,15 @@ impl Host for AndroidHost {
     async fn open_update_url(&self, url: &str) -> Result<()> {
         self.invoke("open_update_url", json!({"url":url})).await?;
         Ok(())
+    }
+    async fn qwdtt_vk_status(&self) -> Result<Value> {
+        self.invoke("qwdtt_vk_status", json!({})).await
+    }
+    async fn qwdtt_vk_login(&self) -> Result<Value> {
+        self.invoke("qwdtt_vk_login", json!({})).await
+    }
+    async fn qwdtt_vk_logout(&self) -> Result<Value> {
+        self.invoke("qwdtt_vk_logout", json!({})).await
     }
     async fn probe_active(&self, settings: &Settings) -> Latency {
         match self.site_check_route().await {
