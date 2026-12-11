@@ -649,6 +649,7 @@ fn read_core_output(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stream).lines();
+        let mut stages = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(sender) = &diagnostics {
                 if let Some(error) = qwdtt::startup_error(&line) {
@@ -659,6 +660,12 @@ fn read_core_output(
                         *previous = Some(error);
                         true
                     });
+                }
+                if let Some(stage) = qwdtt::startup_stage(&line) {
+                    if !stages.contains(&stage) {
+                        stages.push(stage);
+                        log.lock().unwrap_or_else(|e| e.into_inner()).add(stage);
+                    }
                 }
             } else {
                 log.lock().unwrap_or_else(|e| e.into_inner()).add(&line);
@@ -881,6 +888,10 @@ impl WindowsHost {
         self.vk_profile_dir.clone()
     }
 
+    fn log_qwdtt(&self, message: &str) {
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).add(message);
+    }
+
     async fn start_qwdtt(
         &self,
         session: &mut Session,
@@ -911,6 +922,13 @@ impl WindowsHost {
             config["vk_profile_dir"] = json!(self.qwdtt_vk_profile_dir().to_string_lossy());
         }
         let path = session.config(&self.directory, "qwdtt", &config, &self.log)?;
+        if !self.probe {
+            self.log_qwdtt(if settings.qwdtt_vk_auth {
+                "qWDTT: запускаем ядро с входом через аккаунт VK."
+            } else {
+                "qWDTT: запускаем ядро с анонимным входом в звонок VK."
+            });
+        }
         let mut diagnostics = session
             .spawn(&exe, &["-config", &path.to_string_lossy()], &self.log)
             .await?
@@ -937,6 +955,9 @@ impl WindowsHost {
                 .is_ok()
             {
                 let _ = fs::remove_file(&path);
+                if !self.probe {
+                    self.log_qwdtt("qWDTT: получена конфигурация туннеля, локальный прокси готов.");
+                }
                 return Ok(config::sidecar(socks_port, &password));
             }
             if Instant::now() >= deadline {
@@ -1010,6 +1031,9 @@ impl WindowsHost {
         let qwdtt = p.protocol() == "qwdtt";
         if qwdtt {
             settings.core = "sing-box".into();
+            if !self.probe {
+                self.log_qwdtt("qWDTT: проверяем настройки и готовим подключение.");
+            }
         }
         if p.xray_grpc() && settings.core == "mihomo" {
             settings.core = "sing-box".into();
@@ -1069,7 +1093,11 @@ impl WindowsHost {
             config::mihomo(p, s, &secret, hosts.as_ref())?
         } else {
             let sidecar = if qwdtt {
-                Some(self.start_qwdtt(session, p, s).await?)
+                let sidecar = self.start_qwdtt(session, p, s).await?;
+                if !self.probe {
+                    self.log_qwdtt("qWDTT: подключаем локальный прокси к sing-box.");
+                }
+                Some(sidecar)
             } else if let Some(mut config) =
                 config::xray_for_sing_box(p, &secret, s, hosts.as_ref())?
             {
@@ -1159,6 +1187,9 @@ impl WindowsHost {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if !self.probe && s.verify_connection {
+            if qwdtt {
+                self.log_qwdtt("qWDTT: проверяем HTTPS через туннель.");
+            }
             let response = client
                 .get(format!("{api}/proxies/proxy/delay"))
                 .bearer_auth(&secret)
@@ -1185,7 +1216,11 @@ impl WindowsHost {
             base: api,
             secret,
         });
-        self.connected(session, s)
+        let state = self.connected(session, s)?;
+        if qwdtt && !self.probe {
+            self.log_qwdtt("qWDTT: подключение установлено.");
+        }
+        Ok(state)
     }
 }
 

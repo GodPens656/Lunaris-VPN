@@ -24,12 +24,13 @@ import (
 )
 
 const (
-	lunarisVKSessionMarker  = "lunaris_vk_session.json"
-	lunarisVKSilentTimeout  = 22 * time.Second
-	lunarisVKVisibleTimeout = 5 * time.Minute
+	lunarisVKSessionMarker   = "lunaris_vk_session.json"
+	lunarisVKSilentTimeout   = 55 * time.Second
+	lunarisVKVisibleTimeout  = 5 * time.Minute
+	lunarisVKCallPageTimeout = 12 * time.Second
 )
 
-var lunarisDesktopVKMu sync.Mutex
+var lunarisDesktopVKSlot = make(chan struct{}, 1)
 
 func init() {
 	lunarisAccountTurnFetcher = lunarisFetchDesktopAccountTurnCreds
@@ -133,11 +134,41 @@ func lunarisWriteVKSessionMarker(profileDir, exePath string) {
 
 func lunarisJoinURLCandidates(hash string) []string {
 	return []string{
-		"https://m.vk.ru/call/join/" + hash,
 		"https://vk.ru/call/join/" + hash,
-		"https://m.vk.com/call/join/" + hash,
 		"https://vk.com/call/join/" + hash,
+		"https://m.vk.ru/call/join/" + hash,
+		"https://m.vk.com/call/join/" + hash,
 	}
+}
+
+// A call page can load successfully but never expose its in-browser join flow.
+// Bound each attempt so a stalled page cannot consume the entire account login.
+type lunarisCallNavigation struct {
+	candidates []string
+	next       int
+	notFound   int
+	deadline   time.Time
+}
+
+func (n *lunarisCallNavigation) advance(navigate func(string) error, notFound bool) error {
+	if notFound {
+		n.notFound++
+	}
+	for n.next < len(n.candidates) {
+		if n.next > 0 {
+			fmt.Println("LUNARIS_QWDTT_STAGE vk_next_page")
+		}
+		target := n.candidates[n.next]
+		n.next++
+		if err := navigate(target); err == nil {
+			n.deadline = time.Now().Add(lunarisVKCallPageTimeout)
+			return nil
+		}
+	}
+	if n.notFound == len(n.candidates) {
+		return errLunarisCallNotFound
+	}
+	return errors.New("VK did not provide TURN credentials")
 }
 
 func lunarisIsOnVKLoginFlow(rawURL string) bool {
@@ -641,8 +672,10 @@ func lunarisDesktopVKLoginWithBrowser(exePath, profileDir string) error {
 				continue
 			}
 			if lunarisHasRemixSid(page) && !lunarisIsOnVKLoginFlow(currentURL) {
-				// Allow Chromium to flush the Cookies SQLite database before exit.
-				time.Sleep(700 * time.Millisecond)
+				// A normal browser shutdown persists the session for the carrier process.
+				if err := chromedp.Cancel(page); err != nil {
+					return err
+				}
 				lunarisWriteVKSessionMarker(profileDir, exePath)
 				return nil
 			}
@@ -1037,14 +1070,12 @@ func lunarisRunDesktopJoinWithBrowser(parent context.Context, exePath, profileDi
 		}
 	}()
 
-	candidates := lunarisJoinURLCandidates(hash)
-	urlIndex := 0
-	awaitingLogin := false
-	startURL := candidates[0]
-	if visible && !lunarisHasSavedVKSessionForBrowser(profileDir, exePath) {
-		awaitingLogin = true
-		startURL = "https://m.vk.ru/login"
+	navigation := lunarisCallNavigation{candidates: lunarisJoinURLCandidates(hash)}
+	navigate := func(target string) error {
+		_, err := lunarisNavigateNonBlocking(page, target)
+		return err
 	}
+	awaitingLogin := visible && !lunarisHasSavedVKSessionForBrowser(profileDir, exePath)
 
 	if err := chromedp.Run(page,
 		network.Enable(),
@@ -1065,27 +1096,17 @@ func lunarisRunDesktopJoinWithBrowser(parent context.Context, exePath, profileDi
 		return "", "", nil, fmt.Errorf("browser_unavailable: %w", err)
 	}
 	if awaitingLogin {
-		if _, err := lunarisNavigateNonBlocking(page, startURL); err != nil {
+		fmt.Println("LUNARIS_QWDTT_STAGE vk_login")
+		if err := navigate("https://m.vk.ru/login"); err != nil {
 			if lunarisIsContextClosed(page, err) {
 				return "", "", nil, errors.New("VK account auth cancelled")
 			}
-			_, _ = lunarisNavigateNonBlocking(page, "https://vk.ru/login")
-		}
-	} else {
-		var navErr error
-		for urlIndex < len(candidates) {
-			_, navErr = lunarisNavigateNonBlocking(page, candidates[urlIndex])
-			if navErr == nil {
-				break
+			if err := navigate("https://vk.ru/login"); err != nil {
+				return "", "", nil, err
 			}
-			if lunarisIsContextClosed(page, navErr) {
-				return "", "", nil, errors.New("VK account auth cancelled")
-			}
-			urlIndex++
 		}
-		if navErr != nil {
-			return "", "", nil, navErr
-		}
+	} else if err := navigation.advance(navigate, false); err != nil {
+		return "", "", nil, err
 	}
 	if c := chromedp.FromContext(page); c != nil && c.Target != nil {
 		attachedTabs[c.Target.TargetID] = page
@@ -1096,6 +1117,7 @@ func lunarisRunDesktopJoinWithBrowser(parent context.Context, exePath, profileDi
 	for {
 		select {
 		case res := <-found:
+			_ = chromedp.Cancel(page)
 			lunarisWriteVKSessionMarker(profileDir, exePath)
 			return res.user, res.pass, res.urls, nil
 		case <-ctx.Done():
@@ -1141,6 +1163,7 @@ func lunarisRunDesktopJoinWithBrowser(parent context.Context, exePath, profileDi
 				var captured string
 				if chromedp.Run(tabCtx, chromedp.Evaluate(lunarisReadCapturedTurnJS, &captured)) == nil && captured != "" {
 					if user, pass, urls, ok := lunarisExtractTurnFromCapturedJSON(captured); ok {
+						_ = chromedp.Cancel(page)
 						lunarisWriteVKSessionMarker(profileDir, exePath)
 						return user, pass, urls, nil
 					}
@@ -1158,25 +1181,26 @@ func lunarisRunDesktopJoinWithBrowser(parent context.Context, exePath, profileDi
 				if lunarisHasRemixSid(page) && !lunarisIsOnVKLoginFlow(currentURL) {
 					awaitingLogin = false
 					lunarisWriteVKSessionMarker(profileDir, exePath)
-					_, _ = lunarisNavigateNonBlocking(page, candidates[urlIndex])
+					navigation = lunarisCallNavigation{candidates: navigation.candidates}
+					if err := navigation.advance(navigate, false); err != nil {
+						return "", "", nil, err
+					}
 				}
 				continue
 			}
-			if lunarisIsOnVKLoginFlow(currentURL) {
-				if !visible {
-					return "", "", nil, errors.New("VK account login required")
-				}
+			onLogin := currentURL != "" && currentURL != "about:blank" && lunarisIsOnVKLoginFlow(currentURL)
+			if onLogin && visible && !lunarisHasRemixSid(page) {
+				fmt.Println("LUNARIS_QWDTT_STAGE vk_login")
 				awaitingLogin = true
 				continue
 			}
 			var page404 string
-			if chromedp.Run(page, chromedp.Evaluate(lunarisPage404JS, &page404)) == nil && page404 == "404" {
-				if urlIndex+1 < len(candidates) {
-					urlIndex++
-					_, _ = lunarisNavigateNonBlocking(page, candidates[urlIndex])
-					continue
+			_ = chromedp.Run(page, chromedp.Evaluate(lunarisPage404JS, &page404))
+			if onLogin || page404 == "404" || time.Now().After(navigation.deadline) {
+				if err := navigation.advance(navigate, page404 == "404"); err != nil {
+					return "", "", nil, err
 				}
-				return "", "", nil, errLunarisCallNotFound
+				continue
 			}
 			for _, tabCtx := range attachedTabs {
 				var clicked string
@@ -1192,8 +1216,12 @@ func lunarisFetchDesktopAccountTurnCreds(ctx context.Context, link string, strea
 		return u, p, urls, nil
 	}
 
-	lunarisDesktopVKMu.Lock()
-	defer lunarisDesktopVKMu.Unlock()
+	select {
+	case lunarisDesktopVKSlot <- struct{}{}:
+		defer func() { <-lunarisDesktopVKSlot }()
+	case <-ctx.Done():
+		return "", "", nil, ctx.Err()
+	}
 
 	if u, p, urls, ok := getInjectedTurnCreds(link); ok {
 		return u, p, urls, nil
@@ -1208,8 +1236,10 @@ func lunarisFetchDesktopAccountTurnCreds(ctx context.Context, link string, strea
 	if len(candidates) == 0 {
 		return "", "", nil, errors.New("browser_unavailable: no supported desktop browser found")
 	}
+	ctx, cancel := context.WithTimeout(ctx, lunarisVKVisibleTimeout-time.Second*10)
+	defer cancel()
 	if lunarisHasSavedVKSessionForBrowser(profileDir, candidates[0]) {
-		log.Printf("[STREAM %d] [VK Auth] Silent desktop join...", streamID)
+		fmt.Println("LUNARIS_QWDTT_STAGE vk_saved_session")
 		user, pass, urls, err := lunarisRunDesktopJoin(ctx, profileDir, link, false)
 		if err == nil {
 			injectTurnCreds(link, user, pass, urls)
@@ -1222,7 +1252,7 @@ func lunarisFetchDesktopAccountTurnCreds(ctx context.Context, link string, strea
 			return "", "", nil, err
 		}
 		if desktopProbeOnly {
-			return "", "", nil, errors.New("VK account login required")
+			return "", "", nil, err
 		}
 		log.Printf("[STREAM %d] [VK Auth] Silent join failed (%v), opening browser window...", streamID, err)
 		select {
@@ -1234,6 +1264,7 @@ func lunarisFetchDesktopAccountTurnCreds(ctx context.Context, link string, strea
 		return "", "", nil, errors.New("VK account login required")
 	}
 
+	fmt.Println("LUNARIS_QWDTT_STAGE vk_browser")
 	user, pass, urls, err := lunarisRunDesktopJoin(ctx, profileDir, link, true)
 	if err != nil {
 		return "", "", nil, err

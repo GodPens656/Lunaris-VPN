@@ -418,6 +418,7 @@ internal fun ServerName(
     fontSize: TextUnit = 13.sp,
     fontWeight: FontWeight = FontWeight.SemiBold,
     maxLines: Int = 2,
+    modifier: Modifier = Modifier,
 ) {
     val (text, flags) = remember(name) {
         val images = mutableMapOf<String, CountryFlag>()
@@ -445,7 +446,7 @@ internal fun ServerName(
             }
         }
     }
-    Text(text, inlineContent = inline, color = color, fontSize = fontSize, fontWeight = fontWeight,
+    Text(text, modifier = modifier, inlineContent = inline, color = color, fontSize = fontSize, fontWeight = fontWeight,
         maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
@@ -480,11 +481,14 @@ internal fun ChromeField(
 @Composable
 internal fun PowerOrb(
     status: String?, enabled: Boolean, action: () -> Unit, modifier: Modifier = Modifier, size: Dp = 134.dp,
+    caption: String? = null,
 ) {
     val look = LocalChrome.current
     val connected = status == "connected"
     val switching = status == "connecting" || status == "disconnecting"
+    val failed = caption != null && status == "error"
     val hue = when {
+        failed -> MaterialTheme.colorScheme.error
         switching -> Color(0xFFC58120)
         connected && look.glass -> Color(0xFF208273)
         connected -> look.primary
@@ -517,7 +521,7 @@ internal fun PowerOrb(
     }
     val halo = if (connected) fill else hue
     Box(modifier.size(size + 42.dp), contentAlignment = Alignment.Center) {
-        if (look.glass || connected || switching) {
+        if (look.glass || connected || switching || failed) {
             Box(Modifier.fillMaxSize().border(1.dp, halo.copy(alpha = 0.20f * glow + 0.08f), shape))
             Box(Modifier.size(size + 23.dp).background(halo.copy(alpha = 0.15f * glow), shape)
                 .border(1.dp, halo.copy(alpha = 0.25f * glow), shape))
@@ -525,10 +529,14 @@ internal fun PowerOrb(
         val name = if (connected || switching) "Отключить VPN" else "Подключить VPN"
         ChromeSurface(Modifier.size(size), radius = size / 2, brush = face,
             border = if (look.glass) look.shine else look.line) {
-            Box(Modifier.fillMaxSize().semantics { contentDescription = name }
+            Box(Modifier.fillMaxSize().semantics {
+                contentDescription = name
+                if (caption != null) stateDescription = caption
+            }
                 .chromeClick(enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
                 val ink = when {
                     switching -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFF7E4B08)
+                    failed -> lerp(hue, Color.White, 0.30f)
                     connected -> if (fill.luminance() > 0.18f) Color.Black else Color.White
                     look.dark -> look.muted
                     else -> look.base

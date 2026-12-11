@@ -49,9 +49,172 @@ def patch_source(package, filename, before, after):
     path.write_text(code.replace(before, after), encoding="utf-8", newline="\n")
 
 
+def prepare_tunnel_startup(package):
+    patch_source(
+        package, "bridge_config.go",
+        '\tNoDTLS          bool     `json:"no_dtls"`',
+        '\tNoDTLS          bool     `json:"no_dtls"`\n'
+        '\tDirectFallbackPort uint16 `json:"direct_fallback_port"`\n'
+        '\tDiscoverRoute bool `json:"discover_route"`',
+    )
+    patch_source(
+        package, "bridge_config.go",
+        "\tdesktopBridgeMode = true",
+        "\tdesktopBridgeMode = true\n"
+        "\tlunarisDirectFallbackPort = c.DirectFallbackPort\n"
+        "\tlunarisDiscoverRoute = c.DiscoverRoute",
+    )
+    patch_source(
+        package, "main.go",
+        "\t// Слушаем локально (SO_REUSEADDR",
+        "\tif desktopBridgeMode && lunarisDiscoverRoute && !tp.NoDTLS && !tp.RawMode {\n"
+        "\t\tif err := lunarisDiscoverBridgeRoute(ctx, diagCfg); err != nil {\n"
+        "\t\t\tif ctx.Err() == nil {\n"
+        "\t\t\t\tlog.Printf(\"[qWDTT] %v\", err)\n"
+        "\t\t\t}\n"
+        "\t\t\treturn\n"
+        "\t\t}\n"
+        "\t\tpeer = diagCfg.Peer\n"
+        "\t\t*peerAddr = peer.String()\n"
+        "\t\tif tp.RawMode {\n"
+        '\t\t\tactiveConnMode = "rawtun"\n'
+        "\t\t}\n"
+        "\t}\n\n"
+        "\t// Слушаем локально (SO_REUSEADDR",
+    )
+    patch_source(
+        package, "session.go",
+        "\tconfigCh chan<- string,",
+        "\tdeliverConfig func(string),",
+    )
+    # Closing the direct connection must unblock a relay read even if a worker
+    # just replaced its read deadline while stopSessionIO was cancelling it.
+    patch_source(
+        package, "session.go",
+        "func (c *obfsDirectConn) Close() error                       { return nil }",
+        "func (c *obfsDirectConn) Close() error                       { return c.relay.Close() }",
+    )
+    patch_source(
+        package, "session.go",
+        '\tlog.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())',
+        '\tlog.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())\n'
+        '\tif desktopBridgeMode && getConfig {\n'
+        '\t\tlunarisTunnelStage("relay_allocated")\n'
+        '\t}',
+    )
+    session = package / "session.go"
+    code = session.read_text(encoding="utf-8")
+    start = code.index("\t// Запрос конфига\n")
+    end = code.index('\tlog.Printf("[ВОРКЕР #%d] [READY]', start)
+    session.write_text(
+        code[:start] +
+        '\tif getConfig && deliverConfig != nil {\n'
+        '\t\tconf, err := lunarisRequestTunnelConfig(activeConn, tp.RawMode, localPort, deviceID, password)\n'
+        '\t\tif err != nil {\n'
+        '\t\t\tif desktopBridgeMode || strings.Contains(err.Error(), "FATAL_AUTH") {\n'
+        '\t\t\t\treturn false, err\n'
+        '\t\t\t}\n'
+        '\t\t\tlog.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, err)\n'
+        '\t\t} else {\n'
+        '\t\t\tdeliverConfig(conf)\n'
+        '\t\t\tconfigDelivered = true\n'
+        '\t\t}\n'
+        '\t} else if err := SendAuth(activeConn, deviceID, password); err != nil {\n'
+        '\t\tlog.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, err)\n'
+        '\t}\n\n' + code[end:],
+        encoding="utf-8", newline="\n",
+    )
+    patch_source(
+        package, "group.go",
+        "\tfor i, wid := range workerIDs {",
+        "\tvar configReady chan struct{}\n"
+        "\tif desktopBridgeMode && getConfig && getVkAuthMode() == \"account\" {\n"
+        "\t\tconfigReady = make(chan struct{})\n"
+        "\t}\n\n"
+        "\tfor i, wid := range workerIDs {",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\tdefer wg.Done()\n\n\t\t\tif delay > 0 {",
+        "\t\t\tdefer wg.Done()\n\n"
+        "\t\t\tif configReady != nil {\n"
+        "\t\t\t\tif i == 0 {\n"
+        "\t\t\t\t\tdefer func() {\n"
+        "\t\t\t\t\t\tif atomic.LoadInt32(&configSent) == 0 && bridgeCancel != nil {\n"
+        "\t\t\t\t\t\t\tbridgeCancel()\n"
+        "\t\t\t\t\t\t}\n"
+        "\t\t\t\t\t}()\n"
+        "\t\t\t\t} else {\n"
+        "\t\t\t\t\tselect {\n"
+        "\t\t\t\t\tcase <-configReady:\n"
+        "\t\t\t\t\tcase <-ctx.Done():\n"
+        "\t\t\t\t\t\treturn\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n\n"
+        "\t\t\tif delay > 0 {",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\t\tvar cc chan<- string\n"
+        "\t\t\t\tif getConf {\n"
+        "\t\t\t\t\tcc = configCh\n"
+        "\t\t\t\t}",
+        "\t\t\t\tvar deliverConfig func(string)\n"
+        "\t\t\t\tif getConf && configCh != nil {\n"
+        "\t\t\t\t\tdeliverConfig = func(conf string) {\n"
+        "\t\t\t\t\t\tselect {\n"
+        "\t\t\t\t\t\tcase configCh <- conf:\n"
+        "\t\t\t\t\t\tdefault:\n"
+        "\t\t\t\t\t\t}\n"
+        "\t\t\t\t\t\tatomic.StoreInt32(&configSent, 1)\n"
+        "\t\t\t\t\t\tif configReady != nil {\n"
+        "\t\t\t\t\t\t\tclose(configReady)\n"
+        "\t\t\t\t\t\t}\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t}",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\t\t\tgetConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)",
+        "\t\t\t\t\tgetConf, deliverConfig, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\tshouldGetConfig := getConfig",
+        "\t\t\ttryDirect := false\n"
+        "\t\t\tshouldGetConfig := getConfig",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\t\tconfigDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,",
+        "\t\t\t\tsessionParams, sessionPeer := lunarisSessionRoute(tp, peer, tryDirect)\n"
+        "\t\t\t\tconfigDelivered, sessErr := RunSession(ctx, sessionParams, sessionPeer, d, localPort,",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\t\t\tattempt++",
+        "\t\t\t\t\ttryDirect = !tryDirect && lunarisCanRetryDirect(tp, sessErr)\n"
+        "\t\t\t\t\tif tryDirect && getConf {\n"
+        '\t\t\t\t\t\tlunarisTunnelStage("direct_retry")\n'
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\tattempt++",
+    )
+    patch_source(
+        package, "group.go",
+        "\t\t\t\tcredsMu.RUnlock()\n\n\t\t\t\tsessStarted",
+        "\t\t\t\tcredsMu.RUnlock()\n"
+        "\t\t\t\tif desktopBridgeMode && getConf {\n"
+        "\t\t\t\t\tcredsSnapshot.TurnURLs = lunarisRotateTurnAddresses(credsSnapshot.TurnURLs, attempt)\n"
+        "\t\t\t\t}\n\n"
+        "\t\t\t\tsessStarted",
+    )
+
+
 def prepare_vk_source(package):
     for source in (ROOT / "scripts/qwdtt_bridge").glob("*.go"):
         shutil.copyfile(source, package / f"lunaris_{source.name}")
+    prepare_tunnel_startup(package)
     patch_source(
         package, "creds_vkcalls.go",
         'step5URL := fmt.Sprintf(\n'
@@ -100,6 +263,13 @@ def prepare_vk_source(package):
         '\tVKProfileDir       string `json:"vk_profile_dir"`\n'
         '\tVKAnonPath         string `json:"vk_anon_path"`\n'
         '\tCaptchaMode        string `json:"captcha_mode"`',
+    )
+    patch_source(
+        package, "bridge_config.go",
+        '\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9',
+        '\tif c.VKAuthMode != "account" {\n'
+        '\t\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9\n'
+        '\t}',
     )
     patch_source(
         package, "bridge_config.go",

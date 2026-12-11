@@ -72,7 +72,9 @@ internal fun LazyListScope.settings(
             val sourceNames = state.objects("subscriptions").associate { it.text("id") to it.text("name") }
             Exclusions(model, "Исключения автоподбора", "server_exclusions", state.objects("profiles").map {
                 it.text("key").orEmpty() to (it.text("name").orEmpty() + " · " + (sourceNames[it.text("source_id")] ?: "Вручную"))
-            })
+            }) { name, modifier ->
+                ServerName(name, fontSize = LocalTextStyle.current.fontSize, fontWeight = FontWeight.Normal, modifier = modifier)
+            }
         }
     }
     if (platform.desktop) item("tray") {
@@ -188,14 +190,17 @@ private fun TextSetting(model: LunarisModel, label: String, key: String, numeric
 }
 
 @Composable
-private fun Exclusions(model: LunarisModel, label: String, key: String, options: List<Pair<String, String>>) {
+private fun Exclusions(
+    model: LunarisModel, label: String, key: String, options: List<Pair<String, String>>,
+    nameContent: @Composable (String, Modifier) -> Unit = { name, modifier -> Text(name, modifier) },
+) {
     val selected = model.settings.strings(key)
-    Picker(label, "", options.filterNot { it.first in selected }) {
+    Picker(label, "", options.filterNot { it.first in selected }, optionContent = { nameContent(it, Modifier) }) {
         model.save(key, strings(selected + it))
     }
     selected.forEach { id ->
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(options.firstOrNull { it.first == id }?.second ?: "Недоступный сервер", Modifier.weight(1f))
+            nameContent(options.firstOrNull { it.first == id }?.second ?: "Недоступный сервер", Modifier.weight(1f))
             TextButton(onClick = { model.save(key, strings(selected - id)) }) { Text("Убрать") }
         }
     }

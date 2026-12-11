@@ -40,6 +40,7 @@ class NativeBridge(private val activity: Activity) {
     private var service: Messenger? = null
     private var bound = false
     private val importLinks = java.util.ArrayDeque<String>()
+    private val qwdttLogs = java.util.ArrayDeque<String>()
     private var snapshot: Map<String, Any?> = mapOf("status" to "disconnected")
     private val pendingSnapshots = mutableListOf<NativeResult>()
     private val pendingStops = mutableListOf<NativeResult>()
@@ -73,6 +74,10 @@ class NativeBridge(private val activity: Activity) {
     private var closed = false
     private val reply = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(message: Message) {
+            if (message.what == QWDTT_LOG_MESSAGE) {
+                message.data.getString("stage")?.let(::addQwdttLog)
+                return
+            }
             if (message.what != 10 && message.what != 11) return
             if (message.data.getBoolean("mihomo") != useMihomo) return
             snapshot = message.data.keySet().associateWith { message.data.get(it) }
@@ -199,6 +204,10 @@ class NativeBridge(private val activity: Activity) {
     private fun onNativeCall(call: NativeCall, result: NativeResult) {
         when (call.method) {
             "take_import_link" -> result.success(importLinks.pollFirst())
+            "take_qwdtt_logs" -> {
+                result.success(org.json.JSONArray(qwdttLogs))
+                qwdttLogs.clear()
+            }
             "qwdtt_vk_status" -> result.success(mapOf("logged_in" to VkAuthWebViewManager.hasVkSessionCookie()))
             "qwdtt_vk_logout" -> {
                 VkAuthWebViewManager.clearVkAuthCookies()
@@ -326,6 +335,7 @@ class NativeBridge(private val activity: Activity) {
                 val verifyConnection = call.argument<Boolean>("verify_connection") ?: true
                 val serverName = call.argument<String>("server_name")
                 if (needsQwdttVkCreds(config)) {
+                    addQwdttLog("qWDTT: получаем параметры звонка через аккаунт VK.")
                     permissionResult = result
                     vkScope.launch {
                         val prepared = runCatching { prepareQwdttVkCreds(config, allowVisible = true) }
@@ -333,6 +343,7 @@ class NativeBridge(private val activity: Activity) {
                             if (closed || permissionResult !== result) return@post
                             prepared.fold(
                                 onSuccess = { nextConfig ->
+                                    addQwdttLog("qWDTT: параметры VK получены. Запускаем VPN-службу.")
                                     pendingConfig = nextConfig
                                     pendingProbe = probe
                                     pendingVerifyConnection = verifyConnection
@@ -347,6 +358,9 @@ class NativeBridge(private val activity: Activity) {
                         }
                     }
                     return
+                }
+                if (JSONObject(config).has("sever_qwdtt")) {
+                    addQwdttLog("qWDTT: запускаем VPN-службу с анонимным входом в звонок VK.")
                 }
                 pendingConfig = config
                 pendingProbe = probe
@@ -374,6 +388,11 @@ class NativeBridge(private val activity: Activity) {
             }
             else -> result.notImplemented()
         }
+    }
+
+    private fun addQwdttLog(stage: String) {
+        if (qwdttLogs.size == 300) qwdttLogs.removeFirst()
+        qwdttLogs.addLast(stage)
     }
 
     private fun startVpn() {

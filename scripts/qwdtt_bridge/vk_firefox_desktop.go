@@ -700,16 +700,17 @@ func lunarisFirefoxDesktopJoin(parent context.Context, exePath, profileDir, hash
 
 	_ = client.addPreloadScript(lunarisTurnInterceptPreloadJS)
 
-	candidates := lunarisJoinURLCandidates(hash)
-	urlIndex := 0
-	awaitingLogin := false
-	startURL := candidates[0]
-	if visible && !lunarisHasSavedVKSessionForBrowser(profileDir, exePath) {
-		awaitingLogin = true
-		startURL = "https://m.vk.ru/login"
-	}
-	if err := client.navigate(startURL); err != nil && awaitingLogin {
-		_ = client.navigate("https://vk.ru/login")
+	navigation := lunarisCallNavigation{candidates: lunarisJoinURLCandidates(hash)}
+	awaitingLogin := visible && !lunarisHasSavedVKSessionForBrowser(profileDir, exePath)
+	if awaitingLogin {
+		fmt.Println("LUNARIS_QWDTT_STAGE vk_login")
+		if err := client.navigate("https://m.vk.ru/login"); err != nil {
+			if err := client.navigate("https://vk.ru/login"); err != nil {
+				return "", "", nil, err
+			}
+		}
+	} else if err := navigation.advance(client.navigate, false); err != nil {
+		return "", "", nil, err
 	}
 
 	ticker := time.NewTicker(600 * time.Millisecond)
@@ -747,24 +748,25 @@ func lunarisFirefoxDesktopJoin(parent context.Context, exePath, profileDir, hash
 				if client.hasRemixSid() && !lunarisIsOnVKLoginFlow(currentURL) {
 					awaitingLogin = false
 					lunarisWriteVKSessionMarker(profileDir, exePath)
-					_ = client.navigate(candidates[urlIndex])
+					navigation = lunarisCallNavigation{candidates: navigation.candidates}
+					if err := navigation.advance(client.navigate, false); err != nil {
+						return "", "", nil, err
+					}
 				}
 				continue
 			}
-			if lunarisIsOnVKLoginFlow(currentURL) {
-				if !visible {
-					return "", "", nil, errors.New("VK account login required")
-				}
+			onLogin := currentURL != "" && currentURL != "about:blank" && lunarisIsOnVKLoginFlow(currentURL)
+			if onLogin && visible && !client.hasRemixSid() {
+				fmt.Println("LUNARIS_QWDTT_STAGE vk_login")
 				awaitingLogin = true
 				continue
 			}
-			if page404, err := client.evaluateString(lunarisPage404JS); err == nil && page404 == "404" {
-				if urlIndex+1 < len(candidates) {
-					urlIndex++
-					_ = client.navigate(candidates[urlIndex])
-					continue
+			page404, _ := client.evaluateString(lunarisPage404JS)
+			if onLogin || page404 == "404" || time.Now().After(navigation.deadline) {
+				if err := navigation.advance(client.navigate, page404 == "404"); err != nil {
+					return "", "", nil, err
 				}
-				return "", "", nil, errLunarisCallNotFound
+				continue
 			}
 			for _, frame := range contexts {
 				if frame.Context == client.context || lunarisIsVKHost(frame.URL) {

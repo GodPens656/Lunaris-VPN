@@ -31,6 +31,8 @@ import java.util.Collections
 
 private typealias SidecarStarter = (String, ProcessBuilder, ((String) -> Unit)?) -> java.lang.Process
 
+internal const val QWDTT_LOG_MESSAGE = 12
+
 /** Independent :vpn process: TUN, network changes, health checks and traffic counters. */
 open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(), PlatformInterface, CommandServerHandler {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -158,6 +160,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         throw ProbeFailure("Android не предоставил разрешение VPN. Разрешите подключение и повторите запуск.")
                     val doc = JSONObject(config)
                     val mihomoConfig = doc.optJSONObject("sever_mihomo")
+                    val qwdtt = doc.has("sever_qwdtt")
                     check((this@SeverVpnService is MihomoVpnService) == (mihomoConfig != null))
                     mixedPort = mihomoConfig?.getInt("mixed-port")
                         ?: doc.getJSONArray("inbounds").getJSONObject(0).getInt("listen_port")
@@ -171,20 +174,23 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                             startupStep = "Не удалось запустить Xray на Android."
                             startXrayBridge(doc)
                         }
-                        if (doc.has("sever_qwdtt")) {
+                        if (qwdtt) {
                             startupStep = "Не удалось запустить qWDTT. Проверьте профиль и хеши VK-звонков."
                             startQwdttBridge(doc)
+                            reportQwdttStage("qWDTT: получена конфигурация туннеля, локальный прокси готов.")
                         }
                         startupStep = "Не удалось создать Android VPN-туннель sing-box. Проверьте разрешение VPN."
                         startSingBox(doc)
                     }
                     ensureActive()
                     if (tun == null) throw IllegalStateException()
+                    if (qwdtt && verifyConnection) reportQwdttStage("qWDTT: проверяем HTTPS через туннель.")
                     probeConnection()
                     ensureActive()
                     upload = 0; download = 0
                     started = SystemClock.elapsedRealtime()
                     state = "connected"
+                    if (qwdtt) reportQwdttStage("qWDTT: подключение установлено.")
                     initializing = false
                     foreground("Подключено")
                     broadcast()
@@ -440,6 +446,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     }
 
     private suspend fun startQwdttBridge(doc: JSONObject) {
+        reportQwdttStage("qWDTT: запускаем ядро.")
         val config = doc.remove("sever_qwdtt") as? JSONObject ?: return
         val loopback = java.net.InetAddress.getByName("127.0.0.1")
         val port = ServerSocket(0, 1, loopback).use { it.localPort }
@@ -525,7 +532,25 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 val discard = ByteArray(4096)
                 while (input.read(discard) != -1) { }
             } else process.inputStream.bufferedReader().useLines { lines ->
+                val stages = mutableSetOf<String>()
                 lines.forEach { line ->
+                    val stage = when {
+                        "] Запрос кредов (хеш:" in line -> "qWDTT: запрашиваем параметры звонка VK."
+                        "] Креды OK, TURN:" in line -> "qWDTT: параметры TURN получены. Подключаемся к ретранслятору."
+                        line == "LUNARIS_QWDTT_STAGE relay_allocated" -> "qWDTT: соединение с ретранслятором TURN установлено."
+                        line == "LUNARIS_QWDTT_STAGE config_requested" -> "qWDTT: запрашиваем конфигурацию туннеля у сервера."
+                        line == "LUNARIS_QWDTT_STAGE config_retry" -> "qWDTT: сервер ещё не вернул конфигурацию. Повторяем запрос через новое соединение."
+                        line == "LUNARIS_QWDTT_STAGE direct_retry" -> "qWDTT: пробуем подключиться через порт Direct из профиля."
+                        line == "LUNARIS_QWDTT_STAGE route_check" -> "qWDTT: проверяем, какие режимы подключения доступны на сервере."
+                        line == "LUNARIS_QWDTT_STAGE route_direct" -> "qWDTT: сервер подтвердил режим Direct."
+                        line == "LUNARIS_QWDTT_STAGE route_raw" -> "qWDTT: сервер подтвердил режим RAW."
+                        line == "LUNARIS_QWDTT_STAGE route_dtls" -> "qWDTT: найден доступный маршрут к порту DTLS."
+                        "[DTLS] Рукопожатие (Handshake)" in line -> "qWDTT: начинаем рукопожатие DTLS с сервером."
+                        "WRAP_AUTH_TIMEOUT: DTLS timeout" in line -> "qWDTT: сервер не ответил на рукопожатие DTLS."
+                        "[TURN] Квота relay исчерпана" in line -> "qWDTT: ретранслятор TURN временно исчерпал квоту соединений."
+                        else -> null
+                    }
+                    if (stage != null && !proxyOnly && stages.add(stage)) reportQwdttStage(stage)
                     if (line.startsWith("VK_AUTH_REQUIRED|")) {
                         val hash = line.substringAfter("VK_AUTH_REQUIRED|").trim()
                         if (hash.isNotEmpty()) {
@@ -535,6 +560,18 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         qwdttStartupError(line)?.let(reportFailure)
                     }
                 }
+            }
+        }
+    }
+
+    private fun reportQwdttStage(stage: String) {
+        main.post {
+            subscribers.toList().forEach { subscriber ->
+                val message = Message.obtain(null, QWDTT_LOG_MESSAGE).apply {
+                    data = Bundle().apply { putString("stage", stage) }
+                }
+                try { subscriber.send(message) }
+                catch (_: RemoteException) { subscribers.remove(subscriber) }
             }
         }
     }

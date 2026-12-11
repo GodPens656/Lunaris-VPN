@@ -68,3 +68,8 @@ compose.desktop {
         }
     }
 }
+
+// jpackage must rebuild the MSI when the bundled backend or cores change.
+tasks.matching { it.name == "packageMsi" }.configureEach {
+    inputs.dir(layout.buildDirectory.dir("installer-resources"))
+}

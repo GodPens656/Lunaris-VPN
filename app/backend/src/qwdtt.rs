@@ -2,6 +2,7 @@ use crate::{
     models::{Profile, State, SubscriptionKind},
     Result,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -10,6 +11,40 @@ use url::Url;
 pub(crate) const WINDOWS_CORE: &str = "qwdtt.exe";
 #[cfg(windows)]
 pub(crate) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(windows)]
+pub(crate) fn startup_stage(line: &str) -> Option<&'static str> {
+    if let Some(stage) = line.strip_prefix("LUNARIS_QWDTT_STAGE ") {
+        return match stage.trim() {
+            "vk_saved_session" => Some("qWDTT: вход в звонок через сохранённую сессию VK."),
+            "vk_browser" => Some("qWDTT: открываем окно браузера для входа в звонок VK."),
+            "vk_login" => Some("qWDTT: ожидаем входа в аккаунт VK в открытом браузере."),
+            "vk_next_page" => Some("qWDTT: пробуем другой адрес страницы звонка VK."),
+            "relay_allocated" => Some("qWDTT: соединение с ретранслятором TURN установлено."),
+            "config_requested" => Some("qWDTT: запрашиваем конфигурацию туннеля у сервера."),
+            "config_retry" => Some("qWDTT: сервер ещё не вернул конфигурацию. Повторяем запрос через новое соединение."),
+            "direct_retry" => Some("qWDTT: пробуем подключиться через порт Direct из профиля."),
+            "route_check" => Some("qWDTT: проверяем, какие режимы подключения доступны на сервере."),
+            "route_direct" => Some("qWDTT: сервер подтвердил режим Direct."),
+            "route_raw" => Some("qWDTT: сервер подтвердил режим RAW."),
+            "route_dtls" => Some("qWDTT: найден доступный маршрут к порту DTLS."),
+            _ => None,
+        };
+    }
+    if line.contains("] Запрос кредов (хеш:") {
+        Some("qWDTT: запрашиваем параметры звонка VK.")
+    } else if line.contains("] Креды OK, TURN:") {
+        Some("qWDTT: параметры TURN получены. Подключаемся к ретранслятору.")
+    } else if line.contains("[DTLS] Рукопожатие (Handshake)") {
+        Some("qWDTT: начинаем рукопожатие DTLS с сервером.")
+    } else if line.contains("WRAP_AUTH_TIMEOUT: DTLS timeout") {
+        Some("qWDTT: сервер не ответил на рукопожатие DTLS.")
+    } else if line.contains("[TURN] Квота relay исчерпана") {
+        Some("qWDTT: ретранслятор TURN временно исчерпал квоту соединений.")
+    } else {
+        None
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn startup_error(line: &str) -> Option<&'static str> {
@@ -23,7 +58,9 @@ pub(crate) fn startup_error(line: &str) -> Option<&'static str> {
             "vk_account_cancelled" => Some("Вход в аккаунт VK для qWDTT был отменён."),
             "vk_account_timeout" => Some("Истекло время ожидания входа в аккаунт VK."),
             "vk_account_login_required" => Some("Сначала войдите в аккаунт VK."),
-            "vk_account_browser_unavailable" => Some("Не удалось запустить браузер для входа в VK."),
+            "vk_account_browser_unavailable" => {
+                Some("Не удалось запустить браузер для входа в VK.")
+            }
             "network" => Some("qWDTT не удалось связаться с VK для получения параметров звонка."),
             "credentials_unavailable" => Some("VK не вернул данные TURN для комнаты звонка."),
             _ => None,
@@ -58,7 +95,13 @@ struct Options {
     hashes: Vec<String>,
     workers: u16,
     mode: String,
+    #[serde(default)]
+    auto_route: bool,
     raw_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diag_key: Option<String>,
     turn_transport: String,
     device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,7 +326,13 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
     let mode = match get("mode").unwrap_or("wg") {
         "wg" | "vpn" | "socks" => "wg",
         "raw" | "rawtun" => "raw",
+        "direct" => "direct",
         _ => return Err("Неизвестный режим qWDTT.".into()),
+    };
+    let mode = match get("no_dtls") {
+        Some("true" | "1") if mode == "wg" => "direct",
+        Some("true" | "1" | "false" | "0") | None => mode,
+        _ => return Err("В ссылке qWDTT указан неверный параметр no_dtls.".into()),
     };
     let transport = match get("turn_transport") {
         Some("udp") => "udp",
@@ -297,6 +346,14 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
         .map(port)
         .transpose()?
         .unwrap_or(56003);
+    let direct_port = get("direct_port")
+        .or_else(|| get("direct"))
+        .map(port)
+        .transpose()?;
+    let diag_key = get("dk")
+        .map(|value| value.trim().trim_end_matches('='))
+        .filter(|value| value.len() == 43 && URL_SAFE_NO_PAD.decode(value).is_ok())
+        .map(str::to_owned);
     // A shared profile can already be bound to the device ID that deployed its server.
     let device_id = match get("device_id").filter(|id| !id.is_empty()) {
         Some(id) if id.len() <= 256 && !id.contains('|') && !id.chars().any(char::is_control) => {
@@ -339,7 +396,10 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
         hashes,
         workers,
         mode: mode.into(),
+        auto_route: mode == "wg" && get("mode").is_none(),
         raw_port,
+        direct_port,
+        diag_key,
         turn_transport: transport.into(),
         device_id,
         obfs: choice(get("obfs"), &["audio", "video"], "obfs")?,
@@ -371,23 +431,42 @@ pub(crate) fn bridge(
     let host = profile.outbound["server"]
         .as_str()
         .ok_or("В профиле qWDTT нет адреса.")?;
-    let port = if options.mode == "raw" {
-        options.raw_port.into()
-    } else {
-        profile.outbound["server_port"]
+    let port = match options.mode.as_str() {
+        "raw" => options.raw_port.into(),
+        "direct" => options.direct_port.unwrap_or(56002).into(),
+        _ => profile.outbound["server_port"]
             .as_u64()
-            .ok_or("В профиле qWDTT нет порта.")?
+            .ok_or("В профиле qWDTT нет порта.")?,
     };
     let peer = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":options.mode,
+    let mode = if options.mode == "raw" { "raw" } else { "wg" };
+    let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":mode,
         "workers":options.workers,"turn_transport":options.turn_transport,"device_id":options.device_id,
         "go_dns":options.go_dns.as_deref().unwrap_or("yandex"),"network_dns":[bootstrap_dns],
         "vk_auth_mode":if vk_account_auth {"account"}else{"anonymous"},
         "socks_user":"sever","socks_pass":password});
+    if options.mode == "direct" {
+        config["no_dtls"] = json!(true);
+    } else if options.mode == "wg" {
+        if let Some(direct_port) = options.direct_port {
+            config["direct_fallback_port"] = json!(direct_port);
+        }
+    }
+    if options.auto_route {
+        config["discover_route"] = json!(true);
+        config["diag_ports"] = json!(format!(
+            "dtls=56000,direct={},raw={}",
+            options.direct_port.unwrap_or(56002),
+            options.raw_port,
+        ));
+        if let Some(diag_key) = options.diag_key {
+            config["diag_key"] = json!(diag_key);
+        }
+    }
     for (key, value) in [
         ("obfs", options.obfs),
         ("vk_anon_path", options.vk_anon_path),
@@ -442,7 +521,8 @@ pub(crate) fn restore_share_options(state: &mut State) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bridge, profile};
+    use super::{bridge, profile, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
 
     #[test]
     fn bare_vk_room_code_matches_an_invite_url_and_reaches_the_carrier_unchanged() {
@@ -459,6 +539,54 @@ mod tests {
             let account = bridge(&imported, "1.1.1.1", "local-password", true).unwrap();
             assert_eq!(account["vk_auth_mode"], serde_json::json!("account"));
         }
+    }
+
+    #[test]
+    fn advertised_direct_port_is_used_for_fallback_or_explicit_direct_mode() {
+        let link = "qwdtt://config?peer=%5B2001%3Adb8%3A%3A5%5D%3A443&hashes=fixture&pass=fixture&raw=8443&direct=9443";
+        for (parameters, expected_peer, mode, no_dtls, fallback) in [
+            ("", "[2001:db8::5]:443", "wg", None, Some(9443)),
+            ("&mode=direct", "[2001:db8::5]:9443", "wg", Some(true), None),
+            ("&no_dtls=1", "[2001:db8::5]:9443", "wg", Some(true), None),
+            ("&mode=raw", "[2001:db8::5]:8443", "raw", None, None),
+            (
+                "&direct_port=443",
+                "[2001:db8::5]:443",
+                "wg",
+                None,
+                Some(443),
+            ),
+        ] {
+            let imported = profile(
+                &format!("{link}{parameters}"),
+                "source".into(),
+                "device".into(),
+            )
+            .unwrap();
+            let config = bridge(&imported, "1.1.1.1", "local-password", false).unwrap();
+            assert_eq!(config["peer"], expected_peer);
+            assert_eq!(config["mode"], mode);
+            assert_eq!(config["no_dtls"].as_bool(), no_dtls);
+            assert_eq!(config["direct_fallback_port"].as_u64(), fallback);
+        }
+    }
+
+    #[test]
+    fn exported_profile_keeps_the_diagnostic_key_and_enables_route_discovery() {
+        let token = URL_SAFE_NO_PAD.encode([7; 32]);
+        let link = format!(
+            "qwdtt://config?peer=qwdtt.example%3A56000&hashes=fixture&pass=fixture&dk={token}"
+        );
+        let imported = profile(&link, "source".into(), "device".into()).unwrap();
+        let config = bridge(&imported, "1.1.1.1", "local-password", false).unwrap();
+        assert_eq!(config["discover_route"], true);
+        assert_eq!(config["diag_ports"], "dtls=56000,direct=56002,raw=56003");
+        assert_eq!(config["diag_key"], token);
+
+        let explicit =
+            profile(&format!("{link}&mode=wg"), "source".into(), "device".into()).unwrap();
+        let config = bridge(&explicit, "1.1.1.1", "local-password", false).unwrap();
+        assert!(config.get("discover_route").is_none());
     }
 
     #[cfg(windows)]

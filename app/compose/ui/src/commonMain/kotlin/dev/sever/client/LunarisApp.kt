@@ -17,6 +17,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,6 +41,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,6 +87,7 @@ internal data class Appearance(
     val animateTransitions: Boolean = true,
     val showFlag: Boolean = false,
     val showQuickConnect: Boolean = true,
+    val liteMode: Boolean = false,
     val navigation: String = "auto",
     val font: String = "system",
     val fontScale: String = "100",
@@ -94,6 +99,7 @@ internal data class Appearance(
         "intensity" to JsonPrimitive(intensity / 100f), "glass" to JsonPrimitive(glass.id),
         "animate_transitions" to JsonPrimitive(animateTransitions), "show_flag" to JsonPrimitive(showFlag),
         "show_quick_connect" to JsonPrimitive(showQuickConnect), "navigation" to JsonPrimitive(navigation),
+        "lite_mode" to JsonPrimitive(liteMode),
         "font" to JsonPrimitive(font), "font_scale" to JsonPrimitive(fontScale), "icons" to JsonPrimitive(icons),
     ).toString()
 
@@ -116,6 +122,7 @@ internal data class Appearance(
                 animateTransitions = flag("animate_transitions", defaults.animateTransitions),
                 showFlag = flag("show_flag", defaults.showFlag),
                 showQuickConnect = flag("show_quick_connect", defaults.showQuickConnect),
+                liteMode = flag("lite_mode", defaults.liteMode),
                 navigation = option("navigation", navigationOptions, defaults.navigation),
                 font = option("font", fontOptions, defaults.font),
                 fontScale = option("font_scale", fontSizes, defaults.fontScale),
@@ -175,17 +182,17 @@ fun LunarisApp(
     }
     windowAppearance(look.dark, look.base, look.ink)
     val snapshot = model.snapshot
-    val profile = snapshot?.let { state ->
-        val selected = state.text("selected")
-        state.objects("profiles").find { it.text("key") == selected }
-    }
-    val selectedName = profile?.text("name")?.takeIf { appearance.showFlag }
+    val profiles = snapshot?.objects("profiles").orEmpty()
+    val selected = snapshot?.text("selected")
+    val profile = profiles.find { it.text("key") == selected }
+    val selectedName = profile?.text("name")?.takeIf { appearance.showFlag && !appearance.liteMode }
     val flag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
     val wallpaperTime = rememberWallpaperTime(animateWallpaper && appearance.wallpaper != WallpaperMode.Off)
     val status = snapshot?.text("status")
     val choosing = snapshot?.flag("auto_selecting") == true
+    val hasTarget = profile != null || (model.settings.flag("auto_server") && profiles.isNotEmpty())
     val canToggle = snapshot != null && !model.togglePending && !model.busy && status != "disconnecting" &&
-        (status == "connected" || status == "connecting" || (profile != null && !choosing))
+        (status == "connected" || status == "connecting" || (hasTarget && !choosing))
     val openAppearance = { appearanceOpen = true }
     val family = when (appearance.font) {
         "sans" -> FontFamily.SansSerif
@@ -213,6 +220,21 @@ fun LunarisApp(
                 val navigation = if (appearance.navigation == "auto") {
                     if (wide) "left" else "bottom"
                 } else appearance.navigation
+                if (appearance.liteMode) {
+                    val caption = snapshot?.text("error")?.takeIf { status == "error" }
+                        ?: when {
+                            choosing -> "Подбираем сервер…"
+                            snapshot == null -> model.startupError ?: "Загрузка…"
+                            !hasTarget && status != "connected" -> "Сервер не выбран"
+                            else -> statusLabels[status] ?: "Отключено"
+                        }
+                    val sidebar = if (navigation == "left" || navigation == "right") {
+                        sidebarWidth(narrowSidebar, compact = !wide)
+                    } else 0.dp
+                    LiteConnectionScreen(platform.desktop, sidePadding, sidebar, status, caption, canToggle,
+                        model::toggleConnection, openAppearance)
+                    return@GlassScene
+                }
                 val mobileBottom = !platform.desktop && navigation == "bottom"
                 val overlayBottom = mobileBottom && look.glass
                 var bottomBarHeight by remember { mutableIntStateOf(0) }
@@ -259,9 +281,7 @@ fun LunarisApp(
                                             Page.Subscriptions -> subscriptions(model, snapshot, platform, now,
                                                 { importMode = "subscription" }, { confirmation = it })
                                             Page.Settings -> settings(model, snapshot, platform, now, openAppearance)
-                                            Page.Logs -> items(snapshot.strings("logs").ifEmpty { listOf("Записей пока нет.") }) {
-                                                Panel { Caption(it) }
-                                            }
+                                            Page.Logs -> item("log") { ConnectionLog(snapshot.strings("logs")) }
                                         }
                                     }
                                 }
@@ -384,17 +404,40 @@ private fun Header(page: Page, snapshot: JsonObject?, canToggle: Boolean, showQu
 }
 
 @Composable
+private fun LiteConnectionScreen(
+    desktop: Boolean, sidePadding: Dp, sidebar: Dp, status: String?, caption: String, canToggle: Boolean,
+    toggle: () -> Unit, openAppearance: () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        val cardWidth = (maxWidth - sidebar).coerceAtMost(1100.dp) - sidePadding * 2 - connectionCardPadding(desktop) * 2
+        val size = (connectionOrbSize(cardWidth, desktop) * 1.5f)
+            .coerceAtMost((minOf(maxWidth, maxHeight) - 42.dp).coerceAtLeast(0.dp))
+        PowerOrb(status, canToggle, toggle, Modifier.align(Alignment.Center), size, caption)
+        Box(Modifier.align(Alignment.TopEnd).padding(horizontal = sidePadding, vertical = 15.dp)) {
+            ChromeIconButton(Glyph.Moon, "Кастомизация", openAppearance, size = 48.dp)
+        }
+    }
+}
+
+private fun sidebarWidth(narrow: Boolean, compact: Boolean) = when {
+    compact -> 56.dp
+    narrow -> 184.dp
+    else -> 234.dp
+}
+
+@Composable
 private fun Sidebar(page: Page, version: String?, narrow: Boolean, compact: Boolean, select: (Page) -> Unit) {
     val look = LocalChrome.current
+    val width = sidebarWidth(narrow, compact)
     if (compact) {
-        ChromeSurface(Modifier.width(56.dp).fillMaxHeight(), radius = 0.dp) {
+        ChromeSurface(Modifier.width(width).fillMaxHeight(), radius = 0.dp) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
                 NavigationItems(page, horizontal = false, small = true, select = select)
             }
         }
         return
     }
-    ChromeSurface(Modifier.width(if (narrow) 184.dp else 234.dp).fillMaxHeight()
+    ChromeSurface(Modifier.width(width).fillMaxHeight()
         .padding(start = if (look.glass) 16.dp else 0.dp, top = if (look.glass) 16.dp else 0.dp,
             bottom = if (look.glass) 16.dp else 0.dp),
         radius = if (look.glass) 30.dp else 0.dp) {
@@ -520,6 +563,21 @@ internal fun Caption(value: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun ConnectionLog(lines: List<String>) {
+    val look = LocalChrome.current
+    val text = remember(lines) { lines.joinToString("\n").ifEmpty { "Записей пока нет." } }
+    Panel {
+        BasicTextField(
+            value = text,
+            onValueChange = {},
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Журнал подключения" },
+            readOnly = true,
+            textStyle = TextStyle(color = look.ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp),
+        )
+    }
+}
+
+@Composable
 internal fun Heading(value: String) {
     Text(value, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
 }
@@ -527,7 +585,8 @@ internal fun Heading(value: String) {
 @Composable
 internal fun Picker(
     label: String, value: String, options: List<Pair<String, String>>, modifier: Modifier = Modifier,
-    enabled: Boolean = true, onSelect: (String) -> Unit
+    enabled: Boolean = true, optionContent: @Composable (String) -> Unit = { Text(it) },
+    onSelect: (String) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     Column(modifier) {
@@ -552,7 +611,7 @@ internal fun Picker(
                 shape = RoundedCornerShape(look.radius), containerColor = look.popup,
                 border = androidx.compose.foundation.BorderStroke(1.dp, look.line)) {
                 options.forEach { (key, name) ->
-                    DropdownMenuItem(text = { Text(name) }, onClick = { expanded = false; onSelect(key) })
+                    DropdownMenuItem(text = { optionContent(name) }, onClick = { expanded = false; onSelect(key) })
                 }
             }
         }
@@ -569,6 +628,7 @@ private fun AppearanceDialog(
 ) {
     val look = LocalChrome.current
     ChromeDialog("Кастомизация", Glyph.Moon, dismiss, "Готово", dismiss) {
+        AppearanceSwitch("Lite режим", appearance.liteMode) { checked -> change { it.copy(liteMode = checked) } }
         Picker("Анимированные обои", appearance.wallpaper.id, WallpaperMode.entries.map { it.id to it.title }) { id ->
             change { it.copy(wallpaper = WallpaperMode.entries.first { mode -> mode.id == id }) }
         }
@@ -764,6 +824,12 @@ private fun QwdttVkAuthCard(model: LunarisModel, status: String?) {
     }
 }
 
+private fun connectionCardPadding(desktop: Boolean) = if (desktop) 24.dp else 17.dp
+
+private fun connectionOrbSize(width: Dp, desktop: Boolean) =
+    if (desktop && width >= 440.dp) (width / 4).coerceIn(112.dp, 144.dp)
+    else (width / 2 - 23.dp).coerceIn(72.dp, 120.dp)
+
 @Composable
 private fun ConnectionCard(
     model: LunarisModel, state: JsonObject, profile: JsonObject?, desktop: Boolean, canToggle: Boolean,
@@ -777,10 +843,9 @@ private fun ConnectionCard(
     ChromeSurface(Modifier.fillMaxWidth(), brush = if (look.glass) Brush.linearGradient(
         listOf(look.lens.copy(alpha = if (look.dark) 0.28f else 0.48f), Color.Transparent, look.accent.copy(alpha = 0.12f))
     ) else null) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(if (desktop) 24.dp else 17.dp)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(connectionCardPadding(desktop))) {
             val sideBySideSites = desktop && maxWidth >= 440.dp
-            val orbSize = if (desktop && sideBySideSites) (maxWidth / 4).coerceIn(112.dp, 144.dp)
-                else (maxWidth / 2 - 23.dp).coerceIn(72.dp, 120.dp)
+            val orbSize = connectionOrbSize(maxWidth, desktop)
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(11.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
@@ -1029,12 +1094,15 @@ private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: Lis
         { model.command("select_auto_server") }) {
         Column(Modifier.padding(vertical = 8.dp)) {
             Text("Автовыбор", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-            Caption(when {
-                state.flag("auto_selecting") -> "Подбираем сервер…"
-                auto && state.text("auto_server_error") != null -> state.text("auto_server_error").orEmpty()
-                auto && winner != null -> winner.text("name").orEmpty()
-                else -> "По выбранному источнику и методу"
-            })
+            when {
+                state.flag("auto_selecting") -> Caption("Подбираем сервер…")
+                auto && state.text("auto_server_error") != null -> Caption(state.text("auto_server_error").orEmpty())
+                auto && winner != null -> ServerName(
+                    winner.text("name").orEmpty(), color = LocalChrome.current.muted,
+                    fontSize = 11.sp, fontWeight = FontWeight.Normal,
+                )
+                else -> Caption("По выбранному источнику и методу")
+            }
         }
     }
     if (profiles.isEmpty()) Caption("В этом списке пока нет серверов.")

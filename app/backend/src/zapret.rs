@@ -29,7 +29,7 @@ mod bundle {
     impl Bundle {
         pub(crate) fn load(assets: &Path) -> Option<Self> {
             let root = assets.join("core/zapret2");
-            let bin = root.join("bin");
+            let bin = std::path::absolute(root.join("bin")).ok()?;
             if !bin.join("winws2.exe").is_file() {
                 return None;
             }
@@ -50,13 +50,39 @@ mod bundle {
                 .collect()
         }
 
-        pub(crate) fn args(&self, profile: &Profile) -> Result<&[String]> {
+        pub(crate) fn args(&self, profile: &Profile) -> Result<Vec<String>> {
             let name = profile.outbound["strategy"].as_str().unwrap_or_default();
-            self.strategies
+            let strategy = self
+                .strategies
                 .iter()
                 .find(|strategy| strategy.name == name)
-                .map(|strategy| strategy.args.as_slice())
-                .ok_or_else(|| "Стратегия zapret 2 отсутствует в комплекте приложения.".into())
+                .ok_or("Стратегия zapret 2 отсутствует в комплекте приложения.")?;
+            strategy.args.iter().map(|arg| self.file_arg(arg)).collect()
+        }
+
+        fn file_arg(&self, arg: &str) -> Result<String> {
+            let Some((option, value)) = arg.split_once('=') else {
+                return Ok(arg.into());
+            };
+            let (marker, relative) = match option {
+                "--hostlist" | "--hostlist-exclude" | "--ipset" | "--ipset-exclude" => ("", value),
+                "--lua-init" if value.starts_with('@') => ("@", &value[1..]),
+                _ => return Ok(arg.into()),
+            };
+            let path = if let Some(from_root) = relative.strip_prefix("../") {
+                self.bin.parent().unwrap_or(&self.bin).join(from_root)
+            } else {
+                self.bin.join(relative)
+            };
+            if !path.is_file() {
+                return Err(format!("В комплекте zapret 2 отсутствует файл {relative}."));
+            }
+            // winws2 handles relative list paths differently from Lua includes.
+            let path = path
+                .to_str()
+                .ok_or("Не удалось прочитать путь к файлу zapret 2.")?
+                .replace('\\', "/");
+            Ok(format!("{option}={marker}{path}"))
         }
     }
 }

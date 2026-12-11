@@ -71,6 +71,9 @@ pub trait Host: Send + Sync {
     async fn qwdtt_vk_logout(&self) -> Result<Value> {
         Ok(json!({"logged_in": false}))
     }
+    async fn take_qwdtt_logs(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 pub fn secret() -> String {
     let mut bytes = [0u8; 32];
@@ -689,6 +692,13 @@ impl Engine {
             return Err("Приложение завершает работу.".into());
         }
         if method == "snapshot" {
+            let lines = self.host.take_qwdtt_logs().await;
+            if !lines.is_empty() {
+                let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+                for line in lines {
+                    log.add(&line);
+                }
+            }
             self.refresh().await;
             return Ok(self.snapshot().await);
         }
@@ -1169,6 +1179,13 @@ pub struct AndroidHost {
 impl Host for AndroidHost {
     fn android(&self) -> bool {
         true
+    }
+    async fn take_qwdtt_logs(&self) -> Vec<String> {
+        self.invoke("take_qwdtt_logs", json!({}))
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default()
     }
     async fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         self.vault("vault_encrypt", data).await

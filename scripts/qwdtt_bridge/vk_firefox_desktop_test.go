@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,33 @@ import (
 	fhttptest "github.com/bogdanfinn/fhttp/httptest"
 	"github.com/bogdanfinn/websocket"
 )
+
+func TestLunarisCallNavigationRetriesStalledPage(t *testing.T) {
+	navigation := lunarisCallNavigation{candidates: []string{"stalled", "unreachable", "working"}}
+	var visited []string
+	navigate := func(page string) error {
+		visited = append(visited, page)
+		if page == "unreachable" {
+			return errors.New("navigation failed")
+		}
+		return nil
+	}
+	if err := navigation.advance(navigate, false); err != nil {
+		t.Fatal(err)
+	}
+	if !navigation.deadline.After(time.Now()) {
+		t.Fatal("loaded call page has no time limit")
+	}
+	if err := navigation.advance(navigate, false); err != nil {
+		t.Fatal(err)
+	}
+	if want := navigation.candidates; !reflect.DeepEqual(visited, want) {
+		t.Fatalf("visited pages = %v, want %v", visited, want)
+	}
+	if err := navigation.advance(navigate, true); err == nil || errors.Is(err, errLunarisCallNotFound) {
+		t.Fatalf("mixed navigation outcomes reported as a missing room: %v", err)
+	}
+}
 
 func TestLunarisBrowserFamilyDetection(t *testing.T) {
 	firefoxPaths := []string{
