@@ -456,7 +456,7 @@ async function checkAppUpdate(manual=false){
  finally{appUpdateChecking=false;updateStatus();}
 }
 function importDialog(){openDialog('Добавить сервер',`<div class="dialog-tabs">${btn('Подписка','subscription','link')}${btn('Вставить серверы','manual','servers',true)}</div><label class="field">Ссылки или JSON<textarea name="text" required placeholder="vless://…&#10;trojan://…&#10;hysteria2://…" spellcheck="false"></textarea></label><p class="helper">Поддерживаются несколько ссылок, Base64-подписки и локальная JSON-конфигурация sing-box.</p>`,async form=>{const result=await action('import',{text:form.get('text')});toast(`Импортировано: ${result.imported}. Отклонено: ${result.rejected.length}. Дубликаты: ${result.duplicates}.`);},'Импортировать');}
-const qwdttLink = value => /^\s*qwdtt:\/\//i.test(value);
+const qwdttLink = value => /^\s*(?:lunaris:\/\/import:?\/\/)?qwdtt(?::|%3a)/i.test(value);
 function updateSubscriptionKind(){
  const kind=$('#subscription-kind'), url=$('#subscription-url'), help=$('#subscription-help');
  if(!kind||!url||!help)return;

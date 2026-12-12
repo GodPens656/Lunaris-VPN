@@ -1167,18 +1167,20 @@ private fun LazyListScope.subscriptions(
     }
 }
 
+private val qwdttLink = Regex("""^(?:lunaris://import:?//)?qwdtt(?::|%3a)""", RegexOption.IGNORE_CASE)
+
 @Composable
 private fun ImportDialog(initialMode: String, link: String?, model: LunarisModel, dismiss: () -> Unit) {
     var mode by remember(initialMode, link) { mutableStateOf(initialMode) }
     var input by remember(link) { mutableStateOf(link.orEmpty()) }
     var name by remember { mutableStateOf("") }
-    var kind by remember(link) { mutableStateOf(if (link.orEmpty().startsWith("qwdtt:", true)) "qwdtt" else "http") }
+    var kind by remember(link) { mutableStateOf(if (qwdttLink.containsMatchIn(input)) "qwdtt" else "http") }
     var adding by remember { mutableStateOf(false) }
     var importError by remember { mutableStateOf<String?>(null) }
     ChromeDialog("Добавить серверы", Glyph.Plus, dismiss, "Добавить", onConfirm = {
         importError = null
         val value = input.trim()
-        val qwdtt = value.startsWith("qwdtt:", true) && value.lineSequence().count() == 1
+        val qwdtt = qwdttLink.containsMatchIn(value) && value.lineSequence().count() == 1
         if (mode == "manual" && !qwdtt) {
             model.command("import", arg("text", value)) { result ->
                 val report = result as JsonObject
@@ -1207,7 +1209,12 @@ private fun ImportDialog(initialMode: String, link: String?, model: LunarisModel
         ChromeField(input, {
             input = it
             importError = null
-            if (it.trimStart().startsWith("qwdtt:", true)) kind = "qwdtt"
+            val value = it.trimStart()
+            when {
+                qwdttLink.containsMatchIn(value) -> kind = "qwdtt"
+                value.startsWith("https://", true) || value.startsWith("http://", true) ||
+                    value.startsWith("lunaris://", true) -> kind = "http"
+            }
         }, if (mode == "manual") "Ссылки или JSON" else "Ссылка на подписку",
             minLines = if (mode == "manual") 4 else 1, maxLines = 8, invalid = importError != null)
         if (mode == "subscription") ChromeField(name, { name = it.take(100) }, "Название (необязательно)")

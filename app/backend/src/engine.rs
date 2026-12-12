@@ -1015,6 +1015,12 @@ impl Engine {
             }
             "add_subscription" => {
                 let mut url = string("url").trim().to_string();
+                let original_link = if url.to_lowercase().starts_with("lunaris:") {
+                    let decoded = subscriptions::subscription_url(&url)?;
+                    Some(std::mem::replace(&mut url, decoded))
+                } else {
+                    None
+                };
                 let name = string("name")
                     .trim()
                     .chars()
@@ -1046,6 +1052,7 @@ impl Engine {
                             id,
                             name: profile.name.clone(),
                             url,
+                            original_link,
                             kind: SubscriptionKind::Qwdtt,
                             ..Default::default()
                         });
@@ -1061,12 +1068,6 @@ impl Engine {
                     Some("http") | None => {}
                     _ => return Err("Неизвестный тип подписки.".into()),
                 }
-                let original_link = if url.to_lowercase().starts_with("lunaris:") {
-                    let decoded = subscriptions::subscription_url(&url)?;
-                    Some(std::mem::replace(&mut url, decoded))
-                } else {
-                    None
-                };
                 let parsed = subscriptions::validate_url(&url)?;
                 let sub = Subscription {
                     id: id.clone(),

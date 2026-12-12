@@ -232,7 +232,7 @@ fn call_hash(value: &str) -> Option<String> {
     .then_some(hash)
 }
 
-pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Result<Profile> {
+pub(crate) fn share_url(link: &str) -> Result<Url> {
     let invalid = "Нужна ссылка вида qwdtt://config?…";
     if link.len() > 25000 || link.chars().any(char::is_control) {
         return Err(invalid.into());
@@ -259,6 +259,11 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
     {
         return Err(invalid.into());
     }
+    Ok(url)
+}
+
+pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Result<Profile> {
+    let url = share_url(link)?;
     let mut values = HashMap::new();
     for (key, value) in url.query_pairs() {
         if values.insert(key, value).is_some() {

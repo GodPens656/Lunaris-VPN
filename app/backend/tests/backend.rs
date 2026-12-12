@@ -897,6 +897,46 @@ async fn subscription_copy_returns_exact_saved_link_without_adding_it_to_snapsho
 }
 
 #[tokio::test]
+async fn wrapped_qwdtt_import_saves_a_local_profile_and_copies_the_original_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    let url = "qwdtt://config?peer=192.0.2.1%3A56000&hashes=fixture&pass=a%26b%2Bc#Home%20VPN";
+    let link = format!("lunaris://import://{url}");
+    let snapshot = engine
+        .dispatch("add_subscription", json!({"url":link,"kind":"http"}))
+        .await
+        .unwrap();
+    let sub = &snapshot["subscriptions"][0];
+    assert_eq!(sub["kind"], "qwdtt");
+    assert_eq!(sub["name"], "Home VPN");
+    assert_eq!(sub["count"], 1);
+    assert_eq!(snapshot["profiles"][0]["protocol"], "qwdtt");
+    assert!(!snapshot.to_string().contains("pass="));
+    assert_eq!(
+        engine
+            .dispatch("get_subscription_link", json!({"id":sub["id"]}))
+            .await
+            .unwrap(),
+        link
+    );
+    for invalid in [url, "lunaris://import//qwdtt://config?peer=192.0.2.1"] {
+        assert!(engine
+            .dispatch("add_subscription", json!({"url":invalid,"kind":"qwdtt"}))
+            .await
+            .is_err());
+    }
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    assert_eq!(repo.state.subscriptions.len(), 1);
+    assert_eq!(repo.state.subscriptions[0].url, url);
+    assert_eq!(repo.state.profiles[0].options["password"], "a&b+c");
+}
+
+#[tokio::test]
 async fn qwdtt_connection_error_survives_an_idle_host_snapshot() {
     use std::time::Duration;
 

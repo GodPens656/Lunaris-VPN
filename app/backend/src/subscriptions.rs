@@ -1,6 +1,7 @@
 use crate::{
     models::{Profile, State},
     parser::{self, MAX_BODY},
+    qwdtt,
     Result,
 };
 use base64::Engine;
@@ -28,7 +29,7 @@ pub fn validate_url(value: &str) -> Result<url::Url> {
     Ok(u)
 }
 pub fn subscription_url(link: &str) -> Result<String> {
-    let error = "Некорректная ссылка импорта. Нужна lunaris://import://https://адрес-подписки.";
+    let error = "После lunaris://import:// укажите ссылку HTTP(S) или qwdtt://config?…";
     if link.len() > 25000 {
         return Err(error.into());
     }
@@ -41,14 +42,20 @@ pub fn subscription_url(link: &str) -> Result<String> {
         })
         .ok_or(error)?;
     let value = &link[prefix.len()..];
-    let value = if value.to_lowercase().starts_with("http://")
-        || value.to_lowercase().starts_with("https://")
+    // Keep escapes inside plain URLs intact, including qWDTT passwords.
+    let scheme = value.split_once("://").map(|(scheme, _)| scheme);
+    let value = if qwdtt::is_share(value)
+        || scheme.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
     {
         value.into()
     } else {
         parser::decode(value)?
     };
-    validate_url(&value).map_err(|_| error)?;
+    if qwdtt::is_share(&value) {
+        qwdtt::share_url(&value)?;
+    } else {
+        validate_url(&value).map_err(|_| error)?;
+    }
     Ok(value)
 }
 pub fn title(value: Option<&str>) -> Option<String> {

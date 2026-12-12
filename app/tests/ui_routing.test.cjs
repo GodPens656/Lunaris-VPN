@@ -184,6 +184,10 @@ test('qWDTT links choose the local subscription type and submit it to the backen
   assert.match(form,/<option value="http">HTTP\(S\)<\/option>/);
   assert.match(form,/<option value="qwdtt"[^>]*>qWDTT<\/option>/);
   const link='qwdtt://config?name=Fixture&peer=192.0.2.1%3A56000&hashes=fixture&pass=synthetic';
+  for(const wrapped of ['lunaris://import://'+link,'lunaris://import//'+link,'lunaris://import://'+encodeURIComponent(link)]){
+   ui.run(`subscriptionDialog(${JSON.stringify(wrapped)})`);
+   assert.match(ui.query('#dialog-body').innerHTML,/<option value="qwdtt" selected>/);
+  }
   const url=Object.assign(ui.query('#subscription-url'),{id:'subscription-url',value:link});
   ui.emit('input',url);
   assert.equal(ui.query('#subscription-kind').value,'qwdtt');
