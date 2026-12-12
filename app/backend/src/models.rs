@@ -88,6 +88,7 @@ pub struct Settings {
     pub bypass_russian_domains: bool,
     pub bypass_domains: Vec<String>,
     pub qwdtt_vk_auth: bool,
+    pub qwdtt_mode: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -118,6 +119,7 @@ impl Default for Settings {
             bypass_russian_domains: false,
             bypass_domains: Vec::new(),
             qwdtt_vk_auth: false,
+            qwdtt_mode: "raw".into(),
         }
     }
 }
@@ -167,6 +169,9 @@ impl Settings {
         }
         if !matches!(self.mode.as_str(), "proxy" | "tun") {
             return Err("Неизвестный режим подключения.".into());
+        }
+        if !matches!(self.qwdtt_mode.as_str(), "auto" | "wg" | "raw") {
+            return Err("Допустимые режимы qWDTT — автоматически, WG и Raw.".into());
         }
         if !matches!(self.latency_method.as_str(), "tcp" | "icmp" | "proxy") {
             return Err("Неизвестный метод измерения.".into());

@@ -36,6 +36,9 @@ internal fun LazyListScope.settings(
             if (platform.desktop) SettingPicker(model, "Режим", "mode", connectionModes)
             val cores = listOf("sing-box" to "sing-box / Xray", "mihomo" to "Mihomo")
             SettingPicker(model, "Ядро", "core", if (platform.desktop) cores + ("xray" to "Xray") else cores)
+            SettingPicker(model, "Тип подключения qWDTT", "qwdtt_mode",
+                listOf("auto" to "Автоматически", "wg" to "WG · WireGuard", "raw" to "Raw"))
+            Caption("Применяется при следующем подключении qWDTT.")
             if (platform.desktop) {
                 TextSetting(model, "Порт прокси", "mixed_port", numeric = true)
                 TextSetting(model, "Порт управления", "api_port", numeric = true)
@@ -200,7 +203,7 @@ private fun Exclusions(
     }
     selected.forEach { id ->
         Row(verticalAlignment = Alignment.CenterVertically) {
-            nameContent(options.firstOrNull { it.first == id }?.second ?: "Недоступный сервер", Modifier.weight(1f))
+            nameContent(options.firstOrNull { it.first == id }?.second ?: "Нет в текущем списке", Modifier.weight(1f))
             TextButton(onClick = { model.save(key, strings(selected - id)) }) { Text("Убрать") }
         }
     }

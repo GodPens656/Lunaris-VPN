@@ -6,7 +6,10 @@ use crate::{
 use base64::Engine;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 pub fn validate_url(value: &str) -> Result<url::Url> {
     let u = url::Url::parse(value)
@@ -296,11 +299,35 @@ pub fn replace_profiles(state: &mut State, id: &str, profiles: Vec<Profile>) {
         .filter(|p| p.source_id.as_deref() == Some(id))
         .cloned()
         .collect();
-    let selected = previous
-        .iter()
-        .find(|p| Some(p.key()) == state.selected)
-        .cloned();
-    let alternative = selected.and_then(|p| replacement(&p, &previous, &profiles));
+    let previous_by_key: HashMap<_, _> = previous.iter().map(|p| (p.key(), p)).collect();
+    let updated_keys: HashSet<_> = profiles.iter().map(Profile::key).collect();
+    for key in state
+        .selected
+        .iter_mut()
+        .chain(state.settings.server_exclusions.iter_mut())
+    {
+        if updated_keys.contains(key) {
+            continue;
+        }
+        let updated = previous_by_key
+            .get(key)
+            .and_then(|profile| replacement(profile, &previous, &profiles));
+        if let Some(updated) = updated {
+            *key = updated;
+        }
+    }
+    let mut seen = HashSet::new();
+    state
+        .settings
+        .server_exclusions
+        .retain(|key| seen.insert(key.clone()));
+    if state
+        .auto_server_result
+        .as_ref()
+        .is_some_and(|key| previous_by_key.contains_key(key) && !updated_keys.contains(key))
+    {
+        state.auto_server_result = None;
+    }
     state
         .profiles
         .retain(|p| p.source_id.as_deref() != Some(id));
@@ -310,7 +337,7 @@ pub fn replace_profiles(state: &mut State, id: &str, profiles: Vec<Profile>) {
         .iter()
         .any(|p| Some(p.key()) == state.selected)
     {
-        state.selected = alternative.or_else(|| state.profiles.first().map(Profile::key));
+        state.selected = state.profiles.first().map(Profile::key);
     }
 }
 pub fn b64(data: &[u8]) -> String {

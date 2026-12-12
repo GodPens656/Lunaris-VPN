@@ -748,8 +748,7 @@ fn android_config(
         settings.core = "sing-box".into();
         let mut config =
             sing_box_config(p, &settings, secret, true, Some(sidecar(0, password)), None)?;
-        config["sever_qwdtt"] =
-            crate::qwdtt::bridge(p, &settings.bootstrap_dns, password, settings.qwdtt_vk_auth)?;
+        config["sever_qwdtt"] = crate::qwdtt::bridge(p, &settings, password)?;
         return Ok(config);
     }
     if settings.core == "xray" {

@@ -164,6 +164,14 @@ test('DNS and server autoselection exclusions use separate saved lists on both p
   await click('remove-exclusion','dns','quad9');await ui.flush();
   assert.deepEqual(ui.saved.dns_exclusions,[]);
   assert.deepEqual(ui.saved.server_exclusions,['server-id']);
+  ui.run(`accept({...state,
+    profiles:[{key:'updated-id',name:'Обновлённый VPN',protocol:'qwdtt'}],
+    settings:{...state.settings,server_exclusions:['updated-id']}
+  })`);
+  const updated=ui.query('#server-exclusions').innerHTML;
+  assert.match(updated,/Обновлённый VPN · Вручную · QWDTT/);
+  assert.match(updated,/data-id="updated-id"/);
+  assert.doesNotMatch(updated,/Нет в текущем списке/);
  }
 });
 

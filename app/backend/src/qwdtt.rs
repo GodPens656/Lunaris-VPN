@@ -1,5 +1,5 @@
 use crate::{
-    models::{Profile, State, SubscriptionKind},
+    models::{Profile, Settings, State, SubscriptionKind},
     Result,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -420,18 +420,19 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
     })
 }
 
-pub(crate) fn bridge(
-    profile: &Profile,
-    bootstrap_dns: &str,
-    password: &str,
-    vk_account_auth: bool,
-) -> Result<Value> {
+pub(crate) fn bridge(profile: &Profile, settings: &Settings, password: &str) -> Result<Value> {
     let options: Options =
         serde_json::from_value(profile.options.clone()).map_err(|_| "Профиль qWDTT повреждён.")?;
     let host = profile.outbound["server"]
         .as_str()
         .ok_or("В профиле qWDTT нет адреса.")?;
-    let port = match options.mode.as_str() {
+    let automatic = settings.qwdtt_mode == "auto";
+    let mode = if automatic {
+        options.mode.as_str()
+    } else {
+        settings.qwdtt_mode.as_str()
+    };
+    let port = match mode {
         "raw" => options.raw_port.into(),
         "direct" => options.direct_port.unwrap_or(56002).into(),
         _ => profile.outbound["server_port"]
@@ -443,20 +444,20 @@ pub(crate) fn bridge(
     } else {
         format!("{host}:{port}")
     };
-    let mode = if options.mode == "raw" { "raw" } else { "wg" };
-    let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":mode,
+    let bridge_mode = if mode == "raw" { "raw" } else { "wg" };
+    let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":bridge_mode,
         "workers":options.workers,"turn_transport":options.turn_transport,"device_id":options.device_id,
-        "go_dns":options.go_dns.as_deref().unwrap_or("yandex"),"network_dns":[bootstrap_dns],
-        "vk_auth_mode":if vk_account_auth {"account"}else{"anonymous"},
+        "go_dns":options.go_dns.as_deref().unwrap_or("yandex"),"network_dns":[settings.bootstrap_dns],
+        "vk_auth_mode":if settings.qwdtt_vk_auth {"account"}else{"anonymous"},
         "socks_user":"sever","socks_pass":password});
-    if options.mode == "direct" {
+    if mode == "direct" {
         config["no_dtls"] = json!(true);
-    } else if options.mode == "wg" {
+    } else if automatic && mode == "wg" {
         if let Some(direct_port) = options.direct_port {
             config["direct_fallback_port"] = json!(direct_port);
         }
     }
-    if options.auto_route {
+    if automatic && options.auto_route {
         config["discover_route"] = json!(true);
         config["diag_ports"] = json!(format!(
             "dtls=56000,direct={},raw={}",
@@ -521,7 +522,7 @@ pub(crate) fn restore_share_options(state: &mut State) {
 
 #[cfg(test)]
 mod tests {
-    use super::{bridge, profile, URL_SAFE_NO_PAD};
+    use super::{bridge, profile, Settings, URL_SAFE_NO_PAD};
     use base64::Engine as _;
 
     #[test]
@@ -533,17 +534,27 @@ mod tests {
         };
         for value in [code, invite] {
             let imported = profile(&link(value), "source".into(), "local-device".into()).unwrap();
-            let config = bridge(&imported, "1.1.1.1", "local-password", false).unwrap();
+            let config = bridge(&imported, &Settings::default(), "local-password").unwrap();
+            assert_eq!(config["mode"], "raw");
+            assert_eq!(config["peer"], "qwdtt.example:56003");
             assert_eq!(config["hashes"], serde_json::json!([code]));
             assert_eq!(config["vk_auth_mode"], serde_json::json!("anonymous"));
-            let account = bridge(&imported, "1.1.1.1", "local-password", true).unwrap();
+            let settings = Settings {
+                qwdtt_vk_auth: true,
+                ..Default::default()
+            };
+            let account = bridge(&imported, &settings, "local-password").unwrap();
             assert_eq!(account["vk_auth_mode"], serde_json::json!("account"));
         }
     }
 
     #[test]
-    fn advertised_direct_port_is_used_for_fallback_or_explicit_direct_mode() {
+    fn raw_is_the_default_and_automatic_mode_honors_the_imported_profile() {
         let link = "qwdtt://config?peer=%5B2001%3Adb8%3A%3A5%5D%3A443&hashes=fixture&pass=fixture&raw=8443&direct=9443";
+        let settings = Settings {
+            qwdtt_mode: "auto".into(),
+            ..Default::default()
+        };
         for (parameters, expected_peer, mode, no_dtls, fallback) in [
             ("", "[2001:db8::5]:443", "wg", None, Some(9443)),
             ("&mode=direct", "[2001:db8::5]:9443", "wg", Some(true), None),
@@ -563,7 +574,13 @@ mod tests {
                 "device".into(),
             )
             .unwrap();
-            let config = bridge(&imported, "1.1.1.1", "local-password", false).unwrap();
+            let raw = bridge(&imported, &Settings::default(), "local-password").unwrap();
+            assert_eq!(raw["mode"], "raw");
+            assert_eq!(raw["peer"], "[2001:db8::5]:8443");
+            assert!(raw.get("no_dtls").is_none());
+            assert!(raw.get("direct_fallback_port").is_none());
+            assert!(raw.get("discover_route").is_none());
+            let config = bridge(&imported, &settings, "local-password").unwrap();
             assert_eq!(config["peer"], expected_peer);
             assert_eq!(config["mode"], mode);
             assert_eq!(config["no_dtls"].as_bool(), no_dtls);
@@ -578,14 +595,18 @@ mod tests {
             "qwdtt://config?peer=qwdtt.example%3A56000&hashes=fixture&pass=fixture&dk={token}"
         );
         let imported = profile(&link, "source".into(), "device".into()).unwrap();
-        let config = bridge(&imported, "1.1.1.1", "local-password", false).unwrap();
+        let settings = Settings {
+            qwdtt_mode: "auto".into(),
+            ..Default::default()
+        };
+        let config = bridge(&imported, &settings, "local-password").unwrap();
         assert_eq!(config["discover_route"], true);
         assert_eq!(config["diag_ports"], "dtls=56000,direct=56002,raw=56003");
         assert_eq!(config["diag_key"], token);
 
         let explicit =
             profile(&format!("{link}&mode=wg"), "source".into(), "device".into()).unwrap();
-        let config = bridge(&explicit, "1.1.1.1", "local-password", false).unwrap();
+        let config = bridge(&explicit, &settings, "local-password").unwrap();
         assert!(config.get("discover_route").is_none());
     }
 

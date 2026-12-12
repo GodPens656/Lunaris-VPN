@@ -713,7 +713,7 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
         .await
         .unwrap();
-    let link = "qwdtt:config?peer=%5B2001%3Adb8%3A%3A5%5D%3A80&hashes=first_hash,https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Fsecond_hash&workers=18&port=9000&pass=p%2Bss%26secret&turn_transport=udp&device_id=bound-device&obfs=video&vk_anon_path=legacy&go_dns=doh-yandex&custom_turn_ips=192.0.2.9%3A443#Home%20VPN";
+    let link = "qwdtt:config?peer=%5B2001%3Adb8%3A%3A5%5D%3A80&hashes=first_hash,https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Fsecond_hash&workers=18&port=9000&pass=p%2Bss%26secret&turn_transport=udp&device_id=bound-device&obfs=video&vk_anon_path=legacy&go_dns=doh-yandex&custom_turn_ips=192.0.2.9%3A443&raw=8443&direct=9443#Home%20VPN";
     assert!(engine
         .dispatch(
             "add_subscription",
@@ -741,6 +741,7 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     assert_eq!(initial["subscriptions"][0]["name"], "Home VPN");
     assert_eq!(initial["subscriptions"][0]["count"], 1);
     assert_eq!(initial["profiles"][0]["protocol"], "qwdtt");
+    assert_eq!(initial["settings"]["qwdtt_mode"], "raw");
     assert_eq!(
         initial["profiles"][0]["source_id"],
         initial["subscriptions"][0]["id"]
@@ -769,6 +770,10 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
         .dispatch("settings", json!({"auto_server":true}))
         .await
         .unwrap();
+    assert!(engine
+        .dispatch("settings", json!({"qwdtt_mode":"invalid"}))
+        .await
+        .is_err());
     engine.dispatch("connect", json!({})).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while engine.snapshot().await["status"] != "connected" {
@@ -787,8 +792,15 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
 
     let repo = Repository::open(dir.path().into(), host).await.unwrap();
     let profile = &repo.state.profiles[0];
+    assert_eq!(repo.state.settings.qwdtt_mode, "raw");
+    let raw = config::android(profile, &repo.state.settings, "api", "bridge").unwrap();
+    assert_eq!(raw["sever_qwdtt"]["mode"], "raw");
+    assert_eq!(raw["sever_qwdtt"]["peer"], "[2001:db8::5]:8443");
+    assert!(raw["sever_qwdtt"].get("discover_route").is_none());
+
     let settings = Settings {
         core: "mihomo".into(),
+        qwdtt_mode: "auto".into(),
         ..Default::default()
     };
     let config = config::android(profile, &settings, "api", "bridge").unwrap();
@@ -797,6 +809,8 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     assert_eq!(qwdtt["password"], "p+ss&secret");
     assert_eq!(qwdtt["hashes"], json!(["first_hash", "second_hash"]));
     assert_eq!(qwdtt["mode"], "wg");
+    assert_eq!(qwdtt["discover_route"], true);
+    assert_eq!(qwdtt["direct_fallback_port"], 9443);
     assert_eq!(qwdtt["turn_transport"], "udp");
     assert_eq!(qwdtt["device_id"], "bound-device");
     assert_eq!(qwdtt["obfs"], "video");
@@ -807,6 +821,16 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     assert_eq!(config["outbounds"][0]["type"], "socks");
     assert_eq!(config["outbounds"][0]["password"], "bridge");
     assert!(config.get("sever_mihomo").is_none());
+    let wg_settings = Settings {
+        qwdtt_mode: "wg".into(),
+        ..settings.clone()
+    };
+    let wg = config::android_proxy_probe(profile, &wg_settings, "api", "bridge").unwrap();
+    let wg = &wg["sever_qwdtt"];
+    assert_eq!(wg["peer"], "[2001:db8::5]:80");
+    assert_eq!(wg["mode"], "wg");
+    assert!(wg.get("discover_route").is_none());
+    assert!(wg.get("direct_fallback_port").is_none());
     let desktop = config::sing_box(
         profile,
         &settings,
@@ -917,7 +941,8 @@ async fn qwdtt_connection_error_survives_an_idle_host_snapshot() {
         "bridge",
     )
     .unwrap();
-    assert_eq!(config["sever_qwdtt"]["peer"], "qwdtt.example:56002");
+    assert_eq!(config["sever_qwdtt"]["peer"], "qwdtt.example:56003");
+    assert_eq!(config["sever_qwdtt"]["mode"], "raw");
     assert_eq!(config["sever_qwdtt"]["workers"], 18);
 }
 
@@ -1549,6 +1574,77 @@ async fn subscribed_engine(
     .await
     .unwrap();
     (dir, engine, host)
+}
+
+#[tokio::test]
+async fn automatic_server_selection_keeps_exclusions_after_subscription_refresh() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (url, requested, release, server) = delayed_subscription().await;
+    let (_dir, engine, host) = subscribed_engine(url, false).await;
+    engine
+        .dispatch("select_auto_server", json!({}))
+        .await
+        .unwrap();
+    let previous = timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = engine.snapshot().await;
+            if snapshot["auto_selecting"] == false {
+                break snapshot["auto_server_result"].clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(previous.is_string());
+
+    let refresh = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .dispatch("update_subscription", json!({"id":"slow"}))
+                .await
+                .unwrap()
+        })
+    };
+    timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .unwrap();
+    let settings = engine
+        .dispatch("settings", json!({"server_exclusions":[previous]}))
+        .await
+        .unwrap();
+    assert!(settings["auto_server_result"].is_null());
+    assert!(settings["active"].is_null());
+
+    release.notify_one();
+    let refreshed = refresh.await.unwrap();
+    server.await.unwrap();
+    let updated = &refreshed["selected"];
+    assert_ne!(updated, &previous);
+    assert_eq!(refreshed["settings"]["server_exclusions"], json!([updated]));
+    for command in ["select_auto_server", "connect"] {
+        let error = engine.dispatch(command, json!({})).await.unwrap_err();
+        assert!(error.contains("исключены из автоподбора"));
+    }
+
+    engine
+        .dispatch("select", json!({"key":updated}))
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while engine.snapshot().await["status"] != "connected" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(engine.snapshot().await["active"], *updated);
+    assert_eq!(*host.probes.lock().unwrap(), [previous.as_str().unwrap()]);
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

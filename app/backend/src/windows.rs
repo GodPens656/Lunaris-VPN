@@ -909,12 +909,7 @@ impl WindowsHost {
             .map_err(|_| "Не удалось выделить UDP-порт для qWDTT.")?
             .port();
         let password = secret();
-        let mut config = qwdtt::bridge(
-            profile,
-            &settings.bootstrap_dns,
-            &password,
-            settings.qwdtt_vk_auth,
-        )?;
+        let mut config = qwdtt::bridge(profile, settings, &password)?;
         config["probe_only"] = json!(self.probe);
         config["listen"] = json!(format!("127.0.0.1:{udp_port}"));
         config["socks"] = json!(format!("127.0.0.1:{socks_port}"));

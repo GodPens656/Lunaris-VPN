@@ -81,14 +81,14 @@ pub fn secret() -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
-fn server_candidates(state: &State) -> impl Iterator<Item = (String, &Profile)> {
+fn server_candidates(state: &State) -> Result<Vec<(String, &Profile)>> {
     let excluded = state
         .settings
         .server_exclusions
         .iter()
         .collect::<HashSet<_>>();
     let source = state.server_source();
-    state
+    let mut supported = state
         .profiles
         .iter()
         .filter(move |p| source == "all" || p.source_id.as_deref().unwrap_or("manual") == source)
@@ -97,10 +97,22 @@ fn server_candidates(state: &State) -> impl Iterator<Item = (String, &Profile)> 
                 || state.settings.latency_method == "proxy"
                 || !matches!(p.protocol(), "qwdtt" | zapret::SOURCE)
         })
+        .peekable();
+    if supported.peek().is_none() {
+        return Err("В выбранном источнике нет серверов для этого метода автоподбора.".into());
+    }
+    let candidates: Vec<_> = supported
         .filter_map(move |p| {
             let key = p.key();
             (!excluded.contains(&key)).then_some((key, p))
         })
+        .collect();
+    if candidates.is_empty() {
+        return Err(
+            "Все подходящие серверы в выбранном источнике исключены из автоподбора.".into(),
+        );
+    }
+    Ok(candidates)
 }
 
 async fn ranked_servers(
@@ -406,11 +418,19 @@ impl Engine {
                 .find(|p| Some(p.key()) == state.selected)
                 .cloned();
             let mut settings = state.settings.clone();
-            let candidates = settings.auto_server.then(|| {
-                server_candidates(state)
-                    .map(|(key, p)| (key, p.clone()))
-                    .collect::<Vec<_>>()
-            });
+            if state.profiles.is_empty() || (!settings.auto_server && manual.is_none()) {
+                return Err("Добавьте подписку или импортируйте сервер.".into());
+            }
+            let candidates = if settings.auto_server {
+                Some(
+                    server_candidates(state)?
+                        .into_iter()
+                        .map(|(key, p)| (key, p.clone()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
             let uses_zapret = if settings.auto_server {
                 state.server_source() == zapret::SOURCE
             } else {
@@ -418,14 +438,6 @@ impl Engine {
             };
             if uses_zapret {
                 settings.auto_dns = false;
-            }
-            if state.profiles.is_empty() || (candidates.is_none() && manual.is_none()) {
-                return Err("Добавьте подписку или импортируйте сервер.".into());
-            }
-            if candidates.as_ref().is_some_and(Vec::is_empty) {
-                return Err(
-                    "В выбранном источнике нет серверов для этого метода автоподбора.".into(),
-                );
             }
             i.auto_selecting = candidates.is_some() || settings.auto_dns;
             i.active = if !i.auto_selecting {
@@ -481,14 +493,10 @@ impl Engine {
                 }
                 state.server_source = Some(source.into());
             }
-            let candidates = server_candidates(&state)
+            let candidates = server_candidates(&state)?
+                .into_iter()
                 .map(|(key, p)| (key, p.clone()))
-                .collect::<Vec<_>>();
-            if candidates.is_empty() {
-                return Err(
-                    "В выбранном источнике нет серверов для этого метода автоподбора.".into(),
-                );
-            }
+                .collect();
             if !state.settings.auto_server || state.server_source != i.repo.state.server_source {
                 state.settings.auto_server = true;
                 state.auto_server_result = None;
@@ -529,7 +537,9 @@ impl Engine {
 
     async fn save_auto_server(repo: &mut Repository, ranked: &[String]) -> Result<Profile> {
         let state = &repo.state;
-        let profiles = server_candidates(state).collect::<BTreeMap<_, _>>();
+        let profiles = server_candidates(state)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
         let (key, profile) = ranked
             .iter()
             .find_map(|key| profiles.get(key).map(|profile| (key, profile)))
@@ -977,17 +987,24 @@ impl Engine {
                     i.repo.state.settings.auto_server && !state.settings.auto_server;
                 let method_changed =
                     i.repo.state.settings.latency_method != state.settings.latency_method;
+                let exclusions_changed =
+                    i.repo.state.settings.server_exclusions != state.settings.server_exclusions;
                 if method_changed && i.auto_selecting && i.core.status == "connecting" {
                     return Err("Дождитесь завершения автоподбора для подключения.".into());
                 }
                 let cancel_autopick = (auto_disabled || method_changed)
                     && i.auto_selecting
                     && !matches!(i.core.status.as_str(), "connecting" | "disconnecting");
-                if method_changed {
+                if method_changed
+                    || state
+                        .auto_server_result
+                        .as_ref()
+                        .is_some_and(|key| state.settings.server_exclusions.contains(key))
+                {
                     state.auto_server_result = None;
                 }
                 i.repo.commit(state).await?;
-                if auto_disabled || method_changed {
+                if auto_disabled || method_changed || exclusions_changed {
                     i.auto_server_error = None;
                 }
                 drop(i);

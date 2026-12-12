@@ -216,7 +216,7 @@ function selectDnsPreset(id){
 function exclusionOptions(kind){
  if(kind==='dns')return new Map(dnsPresets().map(({id,label})=>[id,label]));
  const sources=new Map(state.subscriptions.map(({id,name})=>[id,name]));
- return new Map(state.profiles.filter(p=>p.protocol!=='qwdtt').map(p=>[p.key,`${p.name} · ${sources.get(p.source_id)||'Вручную'} · ${p.protocol.toUpperCase()}`]));
+ return new Map(state.profiles.map(p=>[p.key,`${p.name} · ${sources.get(p.source_id)||'Вручную'} · ${p.protocol.toUpperCase()}`]));
 }
 function exclusionFields(kind){
  const key=`${kind}_exclusions`;
@@ -225,7 +225,7 @@ function exclusionFields(kind){
  const choices=available.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
  const disabled=available.length?'':'disabled';
  const rows=[...excluded].map(id=>{
-  const label=esc(options.get(id)||'Недоступный сервер');
+  const label=esc(options.get(id)||'Нет в текущем списке');
   const remove=btn('Убрать','remove-exclusion','',false,`data-kind="${kind}" data-id="${esc(id)}" aria-label="Убрать исключение: ${label}"`);
   return `<li><span>${label}</span>${remove}</li>`;
  }).join('');
@@ -257,7 +257,7 @@ function settings(){
  return `<form id="settings-form">
  ${section('Подключение','shield',`<div class="field-grid">${!a?select('Режим','mode',connectionModes):''}${select('Ядро','core',cores)}${!a?input('Порт прокси','mixed_port','number')+input('Порт управления','api_port','number'):''}</div>${check('IPv6','ipv6')}${check('Проверять HTTPS при подключении','verify_connection','Подтверждает доступ к интернету перед статусом «Подключено».')}${select('Способ проверки задержки','latency_method',latencyMethods)}${input('Адрес проверки HTTPS','probe_url','url')}${!a?input('Путь к sing-box (необязательно)','core_path')+input('Путь к Mihomo (необязательно)','mihomo_path')+'<p class="helper">Режим TUN требует запуска приложения от имени администратора.</p>':''}`)}
  ${section('Маршрутизация','routing',routingSettings())}
- ${section('Серверы','servers',`${check('Автоподбор VPN-сервера','auto_server','При подключении проверяет TCP/UDP до 15 секунд. Профили qWDTT выбираются вручную, их задержку можно проверить через PROXY GET.')}${exclusions('server')}${check('Автосортировка по пингу','auto_sort_ping','Меньший пинг выше; недоступные и непроверенные серверы в конце.')}`)}
+ ${section('Серверы','servers',`${check('Автоподбор VPN-сервера','auto_server','При подключении проверяет серверы выбранным методом. Для qWDTT используется PROXY GET.')}${exclusions('server')}${check('Автосортировка по пингу','auto_sort_ping','Меньший пинг выше; недоступные и непроверенные серверы в конце.')}`)}
  ${!a?section('Окно и трей','settings',`${check('Сворачивать в трей','minimize_to_tray','При нажатии кнопки сворачивания окно скрывается в трей.')}${check('Оставлять в трее при закрытии окна','close_to_tray','VPN продолжает работать. Для завершения выберите «Выход» в меню трея.')}<p class="helper">Нажмите значок в трее, чтобы открыть приложение; правая кнопка открывает меню управления.</p>`):''}
  ${section('DNS','servers',dnsSettings())}
  ${section('Обновление подписок','link',`${check('Обновлять при запуске','update_on_start')}${input('Интервал обновления, минуты','update_minutes','number','0 — автоматическое обновление выключено.')}`)}
@@ -366,7 +366,7 @@ function accept(value){if(value?.snapshot)value=value.snapshot;if(!value?.profil
  state=value;
  if(!$('#view').dataset.ready){$('#view').dataset.ready='1';render();}
  else if(tab!=='settings'&&old!==signature())render();else{
-  if(tab==='settings'&&previous&&JSON.stringify([previous.profiles,previous.subscriptions])!==JSON.stringify([state.profiles,state.subscriptions])){
+  if(tab==='settings'&&previous&&JSON.stringify([previous.profiles,previous.subscriptions,previous.settings.server_exclusions])!==JSON.stringify([state.profiles,state.subscriptions,state.settings.server_exclusions])){
    const choices=$('#server-exclusions');if(choices)choices.innerHTML=exclusionFields('server');
   }
   updateStatus();
