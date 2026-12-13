@@ -185,7 +185,7 @@ function input(label,key,type='text',help='',readOnly=false){return `<label clas
 function select(label,key,options){return `<label class="field">${label}<select name="${key}" ${settingAttributes(key)}>${options.map(([v,l])=>`<option value="${v}" ${settingValue(key)===v?'selected':''}>${l}</option>`).join('')}</select>${settingError(key)}</label>`;}
 function check(label,key,help=''){return `<label class="check-field"><input type="checkbox" name="${key}" ${settingAttributes(key)} ${settingValue(key)?'checked':''}><span>${label}${help?`<small>${help}</small>`:''}${settingError(key)}</span></label>`;}
 function section(title,ico,content,open=false){return `<details class="card settings-section" ${open?'open':''}><summary>${icon(ico)}${title}</summary><div class="settings-content">${content}</div></details>`;}
-function dnsPresets(){return (state.dns_presets??[]).map(preset=>({...preset,bootstrap_dns:preset.dns_server}));}
+function dnsPresets(){return (state.dns_presets??[]).map(preset=>({...preset,bootstrap_dns:preset.bootstrap_dns??preset.dns_server}));}
 function dnsPreset(){return customDns?'custom':dnsPresets().find(preset=>dnsKeys.every(key=>settingValue(key)===preset[key]))?.id||'custom';}
 function dnsFields(){
  const readOnly=dnsPreset()!=='custom';
@@ -214,7 +214,7 @@ function selectDnsPreset(id){
  updateSettingsSaveStatus();
 }
 function exclusionOptions(kind){
- if(kind==='dns')return new Map(dnsPresets().map(({id,label})=>[id,label]));
+ if(kind==='dns')return new Map(dnsPresets().filter(preset=>!preset.manual_only).map(({id,label})=>[id,label]));
  const sources=new Map(state.subscriptions.map(({id,name})=>[id,name]));
  return new Map(state.profiles.map(p=>[p.key,`${p.name} · ${sources.get(p.source_id)||'Вручную'} · ${p.protocol.toUpperCase()}`]));
 }

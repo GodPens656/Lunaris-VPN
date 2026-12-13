@@ -190,7 +190,7 @@ impl Settings {
         if self
             .dns_exclusions
             .iter()
-            .any(|id| !crate::dns::PRESETS.iter().any(|preset| preset.id == id))
+            .any(|id| !crate::dns::auto_presets().any(|preset| preset.id == id))
         {
             return Err("Неизвестный DNS-сервис в исключениях.".into());
         }

@@ -16,45 +16,67 @@ pub struct Preset {
     pub label: &'static str,
     pub dns_server: &'static str,
     pub dns_tls_name: &'static str,
+    pub bootstrap_dns: &'static str,
+    pub manual_only: bool,
 }
 
 // https://developers.cloudflare.com/1.1.1.1/ip-addresses/
 // https://developers.google.com/speed/public-dns/docs/using
 // https://dns.yandex.ru/ and https://docs.quad9.net/services/
-pub const PRESETS: [Preset; 4] = [
+const fn provider(
+    id: &'static str,
+    label: &'static str,
+    dns_server: &'static str,
+    dns_tls_name: &'static str,
+) -> Preset {
     Preset {
-        id: "cloudflare",
-        label: "Cloudflare DNS",
-        dns_server: "1.1.1.1",
-        dns_tls_name: "cloudflare-dns.com",
-    },
+        id,
+        label,
+        dns_server,
+        dns_tls_name,
+        bootstrap_dns: dns_server,
+        manual_only: false,
+    }
+}
+
+const YANDEX: Preset = provider(
+    "yandex",
+    "Яндекс DNS",
+    "77.88.8.8",
+    "common.dot.dns.yandex.net",
+);
+const QUAD9: Preset = provider("quad9", "Quad9 DNS", "9.9.9.9", "dns.quad9.net");
+
+pub const PRESETS: [Preset; 5] = [
+    provider(
+        "cloudflare",
+        "Cloudflare DNS",
+        "1.1.1.1",
+        "cloudflare-dns.com",
+    ),
+    provider("google", "Google DNS", "8.8.8.8", "dns.google"),
+    YANDEX,
+    QUAD9,
     Preset {
-        id: "google",
-        label: "Google DNS",
-        dns_server: "8.8.8.8",
-        dns_tls_name: "dns.google",
-    },
-    Preset {
-        id: "yandex",
-        label: "Яндекс DNS",
-        dns_server: "77.88.8.8",
-        dns_tls_name: "common.dot.dns.yandex.net",
-    },
-    Preset {
-        id: "quad9",
-        label: "Quad9 DNS",
-        dns_server: "9.9.9.9",
-        dns_tls_name: "dns.quad9.net",
+        id: "yandex_quad9",
+        label: "Яндекс + Quad9",
+        bootstrap_dns: YANDEX.dns_server,
+        manual_only: true,
+        ..QUAD9
     },
 ];
+
+// Automatic selection keeps the configured bootstrap and probes each resolver once.
+pub fn auto_presets() -> impl Iterator<Item = Preset> {
+    PRESETS.into_iter().filter(|p| !p.manual_only)
+}
 
 const TEST_NAME: &str = "example.com";
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_MESSAGE: usize = u16::MAX as usize;
 
 pub async fn fastest(settings: &Settings) -> Result<Preset> {
-    let candidates: Vec<_> = PRESETS
-        .into_iter()
+    let candidates: Vec<_> = auto_presets()
         .filter(|p| !settings.dns_exclusions.iter().any(|id| p.id == id))
         .collect();
     if candidates.is_empty() {

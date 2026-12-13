@@ -88,7 +88,11 @@ internal fun LazyListScope.settings(
     }
     item("dns") {
         SettingsSection("DNS", Glyph.Servers) {
-            val presets = state.objects("dns_presets")
+            val presets = state.objects("dns_presets").map { entry ->
+                // Older backends only supplied the resolver IP.
+                if ("bootstrap_dns" in entry) entry
+                else JsonObject(entry + ("bootstrap_dns" to entry.getValue("dns_server")))
+            }
             val keys = listOf("dns_server", "bootstrap_dns", "dns_tls_name")
             var custom by remember { mutableStateOf(false) }
             val preset = presets.firstOrNull { preset -> keys.all { model.settings.text(it) == preset.text(it) } }
@@ -106,10 +110,13 @@ internal fun LazyListScope.settings(
                 TextSetting(model, "TLS-имя DNS", "dns_tls_name")
             }
             Toggle(model, "Автоподбор DNS", "auto_dns")
+            if (model.settings.flag("auto_dns")) {
+                Caption("Автоподбор меняет основной DNS. Bootstrap DNS остаётся выбранным вручную.")
+            }
             state.text("active_dns")?.let { active -> Caption("Активный DNS · " +
                 (presets.find { it.text("id") == active }?.text("label") ?: active)) }
             Exclusions(model, "Исключения DNS", "dns_exclusions",
-                presets.map { it.text("id").orEmpty() to it.text("label").orEmpty() })
+                presets.filterNot { it.flag("manual_only") }.map { it.text("id").orEmpty() to it.text("label").orEmpty() })
         }
     }
     item("subscription-updates") {

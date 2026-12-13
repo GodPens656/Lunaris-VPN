@@ -191,13 +191,14 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
     fun save(key: String, value: JsonElement, debounce: Boolean = false) =
         save(json(key to value), debounce)
 
-    fun updateSubscription(id: String) {
+    fun updateSubscription(id: String, after: () -> Unit = {}) {
         if (id in subscriptionUpdates || "all" in subscriptionUpdates) return
         subscriptionUpdates = subscriptionUpdates + id
         scope.launch {
             try {
                 callAndApply(if (id == "all") "update_all" else "update_subscription",
                     if (id == "all") json() else arg("id", id))
+                after()
             } catch (error: Exception) {
                 notify(fail(error))
             } finally {

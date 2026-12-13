@@ -232,7 +232,7 @@ fun LunarisApp(
                         sidebarWidth(narrowSidebar, compact = !wide)
                     } else 0.dp
                     LiteConnectionScreen(platform.desktop, sidePadding, sidebar, status, caption, canToggle,
-                        model::toggleConnection, openAppearance)
+                        model, snackbars, openAppearance)
                     return@GlassScene
                 }
                 val mobileBottom = !platform.desktop && navigation == "bottom"
@@ -406,16 +406,29 @@ private fun Header(page: Page, snapshot: JsonObject?, canToggle: Boolean, showQu
 @Composable
 private fun LiteConnectionScreen(
     desktop: Boolean, sidePadding: Dp, sidebar: Dp, status: String?, caption: String, canToggle: Boolean,
-    toggle: () -> Unit, openAppearance: () -> Unit,
+    model: LunarisModel, snackbars: SnackbarHostState, openAppearance: () -> Unit,
 ) {
+    val snapshot = model.snapshot
+    val source = snapshot?.text("server_source")
+    val subscriptionId = snapshot?.objects("subscriptions")?.find {
+        it.text("id") == source && it.text("kind") != "qwdtt"
+    }?.text("id")
+    val updating = subscriptionId != null &&
+        (subscriptionId in model.subscriptionUpdates || "all" in model.subscriptionUpdates)
     BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
         val cardWidth = (maxWidth - sidebar).coerceAtMost(1100.dp) - sidePadding * 2 - connectionCardPadding(desktop) * 2
         val size = (connectionOrbSize(cardWidth, desktop) * 1.5f)
             .coerceAtMost((minOf(maxWidth, maxHeight) - 42.dp).coerceAtLeast(0.dp))
-        PowerOrb(status, canToggle, toggle, Modifier.align(Alignment.Center), size, caption)
+        PowerOrb(status, canToggle, model::toggleConnection, Modifier.align(Alignment.Center), size, caption)
+        Box(Modifier.align(Alignment.TopStart).padding(horizontal = sidePadding, vertical = 15.dp)) {
+            ChromeIconButton(Glyph.Refresh, if (updating) "Обновляем подписку…" else "Обновить подписку", {
+                subscriptionId?.let { model.updateSubscription(it) { model.notify("Подписка обновлена.") } }
+            }, size = 48.dp, enabled = subscriptionId != null && !updating)
+        }
         Box(Modifier.align(Alignment.TopEnd).padding(horizontal = sidePadding, vertical = 15.dp)) {
             ChromeIconButton(Glyph.Moon, "Кастомизация", openAppearance, size = 48.dp)
         }
+        SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp))
     }
 }
 

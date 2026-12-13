@@ -1,5 +1,10 @@
 # Lunaris client
 
+**1.0.1** — исправлено заполнение и сохранение всех трёх полей при выборе DNS.
+В профиле «Яндекс + Quad9» Bootstrap DNS использует Яндекс (`77.88.8.8`),
+а основной DNS — Quad9 (`9.9.9.9`, `dns.quad9.net`). Чтобы всегда использовать
+Quad9, отключите автоподбор DNS.
+
 **1.0.0** — общий интерфейс на Kotlin и Compose Multiplatform для Windows и Android. Приложение использует существующее зашифрованное хранилище и Rust-бэкенд.
 
 В Windows в списке **«Серверы → Источник → zapret 2»** доступны 20 стратегий ALT
@@ -166,11 +171,11 @@ GitHub API и отсутствие релизов не мешают запуск
 
 ## Готовые сборки
 
-Готовые файлы версии 1.0.0:
+Готовые файлы версии 1.0.1:
 
-- `dist/LunarisClient-1.0.0-windows-x64.exe` — установщик Windows x64.
-- `dist/LunarisClient-1.0.0-arm64.apk` — Android ARM64, versionCode **33**.
-- `dist/SHA256SUMS-1.0.0.txt` — контрольные суммы.
+- `dist/LunarisClient-1.0.1-windows-x64.exe` — установщик Windows x64.
+- `dist/LunarisClient-1.0.1-arm64.apk` — Android ARM64, versionCode **37**.
+- `dist/SHA256SUMS-1.0.1.txt` — контрольные суммы.
 
 Режим TUN на Windows требует прав администратора. По умолчанию закрытие окна Windows
 оставляет приложение и VPN в трее.
@@ -192,7 +197,7 @@ UTF-8 и `base64:` ([формат метаданных](https://www.happ.su/main
 не более 72 часов, и сообщения об истёкших подписках. Число оставшихся дней
 округляется вверх; состояние пересчитывается при открытом приложении.
 
-## Сборка 1.0.0
+## Сборка 1.0.1
 
 Нужны JDK 17, Rust stable MSVC, Go 1.27+, Visual Studio C++ Build Tools и Python 3.13.
 Для Android установите SDK 36, NDK 28.2 и Rust target `aarch64-linux-android`.

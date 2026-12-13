@@ -13,7 +13,10 @@ function harness(platform='windows',request=()=>{},profiles=[]){
  const saved={mode:'proxy',core:'mihomo',bypass_domains:[],bypass_russian_domains:false,
   auto_dns:false,dns_exclusions:[],auto_server:false,server_exclusions:[],
   dns_server:'9.9.9.9',bootstrap_dns:'9.9.9.9',dns_tls_name:'dns.quad9.net'};
- const dns_presets=[{id:'quad9',label:'Quad9 DNS',dns_server:'9.9.9.9',dns_tls_name:'dns.quad9.net'}];
+ const dns_presets=[
+  {id:'quad9',label:'Quad9 DNS',dns_server:'9.9.9.9',dns_tls_name:'dns.quad9.net'},
+  {id:'yandex_quad9',label:'Яндекс + Quad9',dns_server:'9.9.9.9',bootstrap_dns:'77.88.8.8',dns_tls_name:'dns.quad9.net',manual_only:true}
+ ];
  const snapshot=()=>({platform,settings:{...saved},status:'disconnected',profiles,dns_presets,subscriptions:[],cores:{},latency:{},logs:[],stats:{upload:0,download:0,duration:0}});
  const context=vm.createContext({
   document:{documentElement:element(),querySelector:query,querySelectorAll:()=>[],
@@ -138,6 +141,21 @@ test('a newer domain draft wins during an in-flight save and HTML is escaped',as
  const html=ui.run('settings()');
  assert.doesNotMatch(html,/<script>bad/);
  assert.match(html,/&lt;\/textarea&gt;&lt;script&gt;bad/);
+});
+
+test('switching DNS presets saves the complete profile and distinguishes the bootstrap IP',async()=>{
+ for(const platform of ['windows','android']){
+  const ui=harness(platform);
+  assert.equal(ui.run("exclusionOptions('dns').has('yandex_quad9')"),false);
+  for(const [id,bootstrap] of [['yandex_quad9','77.88.8.8'],['quad9','9.9.9.9']]){
+   ui.emit('change',{id:'dns-preset',value:id});
+   await ui.flush();
+   assert.equal(ui.saved.dns_server,'9.9.9.9');
+   assert.equal(ui.saved.bootstrap_dns,bootstrap);
+   assert.equal(ui.saved.dns_tls_name,'dns.quad9.net');
+   assert.equal(ui.run('dnsPreset()'),id);
+  }
+ }
 });
 
 test('DNS and server autoselection exclusions use separate saved lists on both platforms',async()=>{

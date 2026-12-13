@@ -1349,6 +1349,45 @@ async fn automatic_server_selection_keeps_scope_and_uses_selected_proxy_method()
 }
 
 #[tokio::test]
+async fn dns_presets_save_all_three_fields_in_one_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(
+        dir.path().into(),
+        Arc::new(Fake::default()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let state = engine.snapshot().await;
+    let presets = state["dns_presets"].as_array().unwrap();
+    for (id, server, bootstrap, tls) in [
+        ("google", "8.8.8.8", "8.8.8.8", "dns.google"),
+        ("cloudflare", "1.1.1.1", "1.1.1.1", "cloudflare-dns.com"),
+        (
+            "yandex",
+            "77.88.8.8",
+            "77.88.8.8",
+            "common.dot.dns.yandex.net",
+        ),
+        ("yandex_quad9", "9.9.9.9", "77.88.8.8", "dns.quad9.net"),
+        ("quad9", "9.9.9.9", "9.9.9.9", "dns.quad9.net"),
+    ] {
+        let preset = presets.iter().find(|p| p["id"] == id).unwrap();
+        let fields = json!({
+            "dns_server": preset["dns_server"],
+            "bootstrap_dns": preset["bootstrap_dns"],
+            "dns_tls_name": preset["dns_tls_name"],
+        });
+        engine.dispatch("settings", fields).await.unwrap();
+        let saved = &engine.snapshot().await["settings"];
+        assert_eq!(saved["dns_server"], server);
+        assert_eq!(saved["bootstrap_dns"], bootstrap);
+        assert_eq!(saved["dns_tls_name"], tls);
+    }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn automatic_dns_keeps_the_error_when_all_providers_are_excluded() {
     use std::time::Duration;
 
@@ -1371,9 +1410,11 @@ async fn automatic_dns_keeps_the_error_when_all_providers_are_excluded() {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|p| p["manual_only"] != true)
         .map(|p| p["id"].clone())
         .collect::<Vec<_>>();
     assert!(providers.contains(&json!("quad9")));
+    assert!(!providers.contains(&json!("yandex_quad9")));
     engine
         .dispatch(
             "settings",
