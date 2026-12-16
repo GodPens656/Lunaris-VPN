@@ -71,8 +71,9 @@ internal fun LazyListScope.settings(
     item("servers") {
         SettingsSection("Серверы", Glyph.Servers) {
             Toggle(model, "Автоподбор VPN-сервера", "auto_server")
+            Toggle(model, "Не сменять автовыбранный сервер, если он работает", "keep_working_auto_server")
             TextSetting(model, "Интервал автоподбора, минуты", "auto_server_minutes", numeric = true,
-                help = "При включённом автоподборе VPN проверяет серверы выбранного источника и переключается на более быстрый. От 1 до 10 080 минут.")
+                help = "Как часто проверять серверы выбранного источника при включённом автоподборе. От 1 до 10 080 минут.")
             Toggle(model, "Автосортировка по пингу", "auto_sort_ping")
             val sourceNames = state.objects("subscriptions").associate { it.text("id") to it.text("name") }
             Exclusions(model, "Исключения автоподбора", "server_exclusions", state.objects("profiles").map {

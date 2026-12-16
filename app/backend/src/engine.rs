@@ -776,7 +776,7 @@ impl Engine {
                 .min_by(|(_, a), (_, b)| a.total_cmp(b))
                 .ok_or("Ни один VPN-сервер не ответил при автоподборе.")?;
             let current_ms = i.results.get(active).and_then(|r| r.milliseconds);
-            if current_ms.is_some_and(|ms| ms <= best_ms) {
+            if current_ms.is_some_and(|ms| settings.keep_working_auto_server || ms <= best_ms) {
                 return Ok(());
             }
             key

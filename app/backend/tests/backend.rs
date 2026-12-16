@@ -25,6 +25,7 @@ struct Fake {
     starts: Mutex<Vec<String>>,
     probes: Mutex<Vec<String>>,
     active_ms: Mutex<f64>,
+    active_no_reply: AtomicBool,
     no_reply: AtomicBool,
     block_probes: bool,
     probe_barrier: Option<tokio::sync::Barrier>,
@@ -73,7 +74,7 @@ impl Host for Fake {
         Ok(self.state.lock().unwrap().clone())
     }
     async fn probe_active(&self, _: &Settings) -> latency::Latency {
-        if self.no_reply.load(Ordering::SeqCst) {
+        if self.no_reply.load(Ordering::SeqCst) || self.active_no_reply.load(Ordering::SeqCst) {
             return latency::Latency::error("Нет ответа");
         }
         latency::Latency::ok(*self.active_ms.lock().unwrap())
@@ -1226,6 +1227,7 @@ async fn periodic_server_check_respects_exclusions_and_only_switches_to_a_faster
         .map(|p| p["key"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(before["settings"]["auto_server_minutes"], 10);
+    assert_eq!(before["settings"]["keep_working_auto_server"], false);
     engine
         .dispatch(
             "settings",
@@ -1272,6 +1274,56 @@ async fn periodic_server_check_respects_exclusions_and_only_switches_to_a_faster
     tick_server_timer(600).await;
     assert!(host.probes.lock().unwrap().is_empty());
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_server_check_keeps_a_working_server_until_it_stops_responding() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake {
+        active_ms: Mutex::new(50.0),
+        ..Default::default()
+    });
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .dispatch(
+            "import",
+            json!({"text":"trojan://a@example.com:443#A\ntrojan://b@example.com:444#B"}),
+        )
+        .await
+        .unwrap();
+    engine
+        .dispatch(
+            "settings",
+            json!({"auto_server":true, "keep_working_auto_server":true}),
+        )
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    let initial = engine.snapshot().await;
+    let first = initial["active"].as_str().unwrap();
+    let second = initial["profiles"][1]["key"].as_str().unwrap();
+
+    tick_server_timer(600).await;
+    let checked = engine.snapshot().await;
+    assert_eq!(checked["latency"][first]["milliseconds"], 50.0);
+    assert_eq!(checked["latency"][second]["milliseconds"], 10.0);
+    assert_eq!(checked["active"], first);
+    assert_eq!(checked["auto_server_result"], first);
+    assert_eq!(*host.starts.lock().unwrap(), [first]);
+
+    host.active_no_reply.store(true, Ordering::SeqCst);
+    tick_server_timer(600).await;
+    let switched = engine.snapshot().await;
+    assert_eq!(switched["active"], second);
+    assert_eq!(switched["auto_server_result"], second);
+    assert_eq!(*host.starts.lock().unwrap(), [first, second]);
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    assert!(repo.state.settings.keep_working_auto_server);
 }
 
 #[tokio::test(start_paused = true)]

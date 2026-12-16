@@ -11,7 +11,7 @@ function harness(platform='windows',request=()=>{},profiles=[]){
   attributes:{},addEventListener(){},setAttribute(k,v){this.attributes[k]=v;},removeAttribute(k){delete this.attributes[k];}});
  const query=s=>{if(!elements.has(s))elements.set(s,element());return elements.get(s);};
  const saved={mode:'proxy',core:'mihomo',bypass_domains:[],bypass_russian_domains:false,
-  cloudflare_dns:true,auto_dns:false,dns_exclusions:[],auto_server:false,auto_server_minutes:10,server_exclusions:[],
+  cloudflare_dns:true,auto_dns:false,dns_exclusions:[],auto_server:false,keep_working_auto_server:false,auto_server_minutes:10,server_exclusions:[],
   dns_server:'9.9.9.9',bootstrap_dns:'9.9.9.9',dns_tls_name:'dns.quad9.net'};
  const dns_presets=[
   {id:'cloudflare',label:'Cloudflare DNS',dns_server:'1.1.1.1',dns_tls_name:'cloudflare-dns.com'},
@@ -178,6 +178,20 @@ test('Cloudflare switch filters manual and automatic DNS choices without clearin
   assert.doesNotMatch(ui.query('#dns-settings').innerHTML,/id="dns-preset"/);
   assert.match(ui.query('#dns-settings').innerHTML,/name="bootstrap_dns"/);
   assert.deepEqual(ui.saved.dns_exclusions,['quad9']);
+ }
+});
+
+test('keeping a working server can be toggled independently of the recheck interval',async()=>{
+ for(const platform of ['windows','android']){
+  const ui=harness(platform);
+  const name='keep_working_auto_server';
+  assert.match(ui.run('settings()'),/type="checkbox" name="keep_working_auto_server"/);
+  for(const checked of [true,false]){
+   ui.emit('change',{name,type:'checkbox',checked,form:{id:'settings-form'},checkValidity:()=>true});
+   await ui.flush();
+   assert.deepEqual(ui.calls.at(-1),{method:'settings',args:{[name]:checked}});
+   assert.equal(/name="keep_working_auto_server"[^>]*checked/.test(ui.run('settings()')),checked);
+  }
  }
 });
 
