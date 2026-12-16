@@ -88,7 +88,9 @@ internal fun LazyListScope.settings(
     }
     item("dns") {
         SettingsSection("DNS", Glyph.Servers) {
-            val presets = state.objects("dns_presets").map { entry ->
+            val cloudflare = model.settings.flag("cloudflare_dns")
+            val automatic = model.settings.flag("auto_dns")
+            val presets = state.objects("dns_presets").filter { cloudflare || it.text("id") != "cloudflare" }.map { entry ->
                 // Older backends only supplied the resolver IP.
                 if ("bootstrap_dns" in entry) entry
                 else JsonObject(entry + ("bootstrap_dns" to entry.getValue("dns_server")))
@@ -96,26 +98,34 @@ internal fun LazyListScope.settings(
             val keys = listOf("dns_server", "bootstrap_dns", "dns_tls_name")
             var custom by remember { mutableStateOf(false) }
             val preset = presets.firstOrNull { preset -> keys.all { model.settings.text(it) == preset.text(it) } }
-            Picker("DNS-сервис", if (custom) "custom" else preset?.text("id") ?: "custom",
-                presets.map { it.text("id").orEmpty() to it.text("label").orEmpty() } + ("custom" to "Свой вариант")) { id ->
-                custom = id == "custom"
-                presets.find { it.text("id") == id }?.let { entry ->
-                    model.save(JsonObject(keys.associateWith { JsonPrimitive(entry.text(it).orEmpty()) }))
+            Toggle(model, "Включить Cloudflare DNS", "cloudflare_dns")
+            Toggle(model, "Автоподбор DNS", "auto_dns")
+            state.text("active_dns")?.let { active ->
+                val label = state.objects("dns_presets").find { it.text("id") == active }?.text("label")
+                Caption("DNS текущего сеанса · ${label ?: active}")
+            }
+            if (!automatic) {
+                Picker("DNS-сервис", if (custom) "custom" else preset?.text("id") ?: "custom",
+                    presets.map { it.text("id").orEmpty() to it.text("label").orEmpty() } + ("custom" to "Свой вариант")) { id ->
+                    custom = id == "custom"
+                    presets.find { it.text("id") == id }?.let { entry ->
+                        model.save(JsonObject(keys.associateWith { JsonPrimitive(entry.text(it).orEmpty()) }))
+                    }
                 }
             }
             SettingPicker(model, "Протокол DNS", "dns_kind", listOf("https" to "HTTPS", "tls" to "TLS", "udp" to "UDP"))
-            if (custom || preset == null) {
+            if (automatic) {
+                Caption("При подключении выбирается самый быстрый DNS вне списка исключений. Bootstrap DNS задаётся отдельно.")
+                TextSetting(model, "Bootstrap DNS", "bootstrap_dns")
+            } else if (custom || preset == null) {
                 TextSetting(model, "IP-адрес DNS", "dns_server")
                 TextSetting(model, "Bootstrap DNS", "bootstrap_dns")
                 TextSetting(model, "TLS-имя DNS", "dns_tls_name")
             }
-            Toggle(model, "Автоподбор DNS", "auto_dns")
-            if (model.settings.flag("auto_dns")) {
-                Caption("Автоподбор меняет основной DNS. Bootstrap DNS остаётся выбранным вручную.")
+            if (state.text("status") in listOf("connected", "connecting")) {
+                Caption("Изменения DNS вступят в силу при следующем подключении.")
             }
-            state.text("active_dns")?.let { active -> Caption("Активный DNS · " +
-                (presets.find { it.text("id") == active }?.text("label") ?: active)) }
-            Exclusions(model, "Исключения DNS", "dns_exclusions",
+            Exclusions(model, "Исключения автоподбора DNS", "dns_exclusions",
                 presets.filterNot { it.flag("manual_only") }.map { it.text("id").orEmpty() to it.text("label").orEmpty() })
         }
     }
@@ -204,14 +214,14 @@ private fun Exclusions(
     model: LunarisModel, label: String, key: String, options: List<Pair<String, String>>,
     nameContent: @Composable (String, Modifier) -> Unit = { name, modifier -> Text(name, modifier) },
 ) {
-    val selected = model.settings.strings(key)
+    val selected = model.settings.strings(key).filter { id -> key != "dns_exclusions" || options.any { it.first == id } }
     Picker(label, "", options.filterNot { it.first in selected }, optionContent = { nameContent(it, Modifier) }) {
-        model.save(key, strings(selected + it))
+        model.save(key, strings((model.settings.strings(key) + it).distinct()))
     }
     selected.forEach { id ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             nameContent(options.firstOrNull { it.first == id }?.second ?: "Нет в текущем списке", Modifier.weight(1f))
-            TextButton(onClick = { model.save(key, strings(selected - id)) }) { Text("Убрать") }
+            TextButton(onClick = { model.save(key, strings(model.settings.strings(key) - id)) }) { Text("Убрать") }
         }
     }
 }

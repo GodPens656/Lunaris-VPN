@@ -565,7 +565,7 @@ impl Engine {
         }
         let dns = async {
             if settings.auto_dns {
-                dns::fastest(&settings).await.map(Some)
+                dns::ranked(&settings).await.map(Some)
             } else {
                 Ok(None)
             }
@@ -579,14 +579,31 @@ impl Engine {
             }
         };
         let (dns, ranked) = tokio::try_join!(dns, servers)?;
-        if let Some(preset) = dns {
-            settings.dns_server = preset.dns_server.into();
-            settings.dns_tls_name = preset.dns_tls_name.into();
-        }
-
         // Recheck the candidates against the current list after probing outside the gate.
         let _gate = self.gate.lock().await;
         let mut i = self.inner.lock().await;
+        let current = &i.repo.state.settings;
+        let dns = match dns {
+            Some(ranked) if current.auto_dns => {
+                if current.dns_kind != settings.dns_kind {
+                    return Err("Протокол DNS изменился. Повторите подключение.".into());
+                }
+                Some(dns::fastest_allowed(ranked, current)?)
+            }
+            _ => None,
+        };
+        settings.cloudflare_dns = current.cloudflare_dns;
+        settings.dns_exclusions.clone_from(&current.dns_exclusions);
+        settings.bootstrap_dns.clone_from(&current.bootstrap_dns);
+        settings.dns_kind.clone_from(&current.dns_kind);
+        settings.auto_dns = dns.is_some();
+        if let Some(preset) = dns {
+            settings.dns_server = preset.dns_server.into();
+            settings.dns_tls_name = preset.dns_tls_name.into();
+        } else {
+            settings.dns_server.clone_from(&current.dns_server);
+            settings.dns_tls_name.clone_from(&current.dns_tls_name);
+        }
         let profile = if let Some(ranked) = &ranked {
             Self::save_auto_server(&mut i.repo, ranked).await?
         } else {
@@ -981,6 +998,9 @@ impl Engine {
                 }
                 state.settings =
                     serde_json::from_value(settings).map_err(|_| "Некорректный тип настройки.")?;
+                if i.repo.state.settings.cloudflare_dns && !state.settings.cloudflare_dns {
+                    dns::replace_cloudflare(&mut state.settings);
+                }
                 state.settings.bypass_domains = state.settings.normalized_bypass_domains()?;
                 state.settings.validate()?;
                 let auto_disabled =

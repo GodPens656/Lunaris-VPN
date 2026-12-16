@@ -69,6 +69,7 @@ pub struct Settings {
     pub dns_tls_name: String,
     pub dns_kind: String,
     pub bootstrap_dns: String,
+    pub cloudflare_dns: bool,
     pub auto_dns: bool,
     pub dns_exclusions: Vec<String>,
     pub ipv6: bool,
@@ -100,6 +101,7 @@ impl Default for Settings {
             dns_tls_name: "cloudflare-dns.com".into(),
             dns_kind: "https".into(),
             bootstrap_dns: "1.1.1.1".into(),
+            cloudflare_dns: true,
             auto_dns: false,
             dns_exclusions: Vec::new(),
             ipv6: true,
@@ -186,6 +188,11 @@ impl Settings {
         }
         if !matches!(self.dns_kind.as_str(), "https" | "tls" | "udp") {
             return Err("Выберите HTTPS, TLS или UDP DNS.".into());
+        }
+        if !self.cloudflare_dns && crate::dns::uses_cloudflare(self) {
+            return Err(
+                "Cloudflare DNS выключен. Выберите другой DNS или включите Cloudflare DNS.".into(),
+            );
         }
         if self
             .dns_exclusions

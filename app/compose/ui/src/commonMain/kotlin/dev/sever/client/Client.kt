@@ -176,8 +176,10 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
                 commandGate.withLock { callAndApply("settings", values) }
             } catch (error: Exception) {
                 val message = fail(error)
-                settingsErrors = settingsErrors + keys.associateWith { message }
-                if (!debounce) notify(message)
+                // Keep invalid text editable, but roll failed switches and lists back
+                // to the saved settings that the next connection will actually use.
+                if (debounce) settingsErrors = settingsErrors + keys.associateWith { message }
+                else notify(message)
             } finally {
                 if (keys.all { connectionValues[it] == values[it] } && keys.none { it in settingsErrors }) {
                     connectionValues = connectionValues - keys

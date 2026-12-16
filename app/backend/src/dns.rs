@@ -46,6 +46,7 @@ const YANDEX: Preset = provider(
     "common.dot.dns.yandex.net",
 );
 const QUAD9: Preset = provider("quad9", "Quad9 DNS", "9.9.9.9", "dns.quad9.net");
+const GOOGLE: Preset = provider("google", "Google DNS", "8.8.8.8", "dns.google");
 
 pub const PRESETS: [Preset; 5] = [
     provider(
@@ -54,7 +55,7 @@ pub const PRESETS: [Preset; 5] = [
         "1.1.1.1",
         "cloudflare-dns.com",
     ),
-    provider("google", "Google DNS", "8.8.8.8", "dns.google"),
+    GOOGLE,
     YANDEX,
     QUAD9,
     Preset {
@@ -71,27 +72,94 @@ pub fn auto_presets() -> impl Iterator<Item = Preset> {
     PRESETS.into_iter().filter(|p| !p.manual_only)
 }
 
+fn cloudflare_ip(value: &str) -> bool {
+    // Include secondary and Families resolvers, including IPv4-mapped IPv6.
+    match value.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => matches!(ip.octets(), [1, 1, 1, 1..=3] | [1, 0, 0, 1..=3]),
+        Ok(IpAddr::V6(ip)) => matches!(
+            ip.segments(),
+            [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111..=0x1113 | 0x1001..=0x1003]
+        ),
+        Err(_) => false,
+    }
+}
+
+fn cloudflare_name(value: &str) -> bool {
+    let name = value.trim_end_matches('.').to_ascii_lowercase();
+    name == "cloudflare-dns.com"
+        || name.ends_with(".cloudflare-dns.com")
+        || name == "one.one.one.one"
+        || cloudflare_ip(&name)
+}
+
+pub fn uses_cloudflare(settings: &Settings) -> bool {
+    cloudflare_ip(&settings.dns_server)
+        || cloudflare_ip(&settings.bootstrap_dns)
+        || cloudflare_name(&settings.dns_tls_name)
+}
+
+fn allowed(preset: &Preset, settings: &Settings) -> bool {
+    (settings.cloudflare_dns || preset.id != "cloudflare")
+        && !settings.dns_exclusions.iter().any(|id| preset.id == id)
+}
+
+// Only migrate existing values on the enabled -> disabled transition.
+// Subsequent attempts to enter Cloudflare addresses are validation errors.
+pub fn replace_cloudflare(settings: &mut Settings) {
+    let fallback = auto_presets()
+        .find(|p| allowed(p, settings))
+        .unwrap_or(GOOGLE);
+    if cloudflare_ip(&settings.dns_server) {
+        settings.dns_server = fallback.dns_server.into();
+        settings.dns_tls_name = fallback.dns_tls_name.into();
+    } else if cloudflare_name(&settings.dns_tls_name) {
+        if let Some(preset) = auto_presets().find(|p| p.dns_server == settings.dns_server) {
+            settings.dns_tls_name = preset.dns_tls_name.into();
+        } else if settings.dns_kind == "udp" {
+            settings.dns_tls_name.clear();
+        } else {
+            settings.dns_server = fallback.dns_server.into();
+            settings.dns_tls_name = fallback.dns_tls_name.into();
+        }
+    }
+    if cloudflare_ip(&settings.bootstrap_dns) {
+        settings.bootstrap_dns = settings.dns_server.clone();
+    }
+}
+
 const TEST_NAME: &str = "example.com";
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_MESSAGE: usize = u16::MAX as usize;
 
-pub async fn fastest(settings: &Settings) -> Result<Preset> {
-    let candidates: Vec<_> = auto_presets()
-        .filter(|p| !settings.dns_exclusions.iter().any(|id| p.id == id))
-        .collect();
+const ALL_EXCLUDED: &str = "Все DNS-сервисы исключены из автоподбора.";
+const NO_REPLY: &str = "Ни один DNS-сервис не ответил по выбранному протоколу.";
+
+pub async fn ranked(settings: &Settings) -> Result<Vec<Preset>> {
+    let candidates: Vec<_> = auto_presets().filter(|p| allowed(p, settings)).collect();
     if candidates.is_empty() {
-        return Err("Все DNS-сервисы исключены из автоподбора.".into());
+        return Err(ALL_EXCLUDED.into());
     }
-    stream::iter(candidates)
+    let mut replies = stream::iter(candidates)
         .map(|preset| async move { (preset, probe(preset, &settings.dns_kind).await) })
         .buffer_unordered(PRESETS.len())
         .filter_map(|(preset, elapsed)| async move { elapsed.map(|elapsed| (elapsed, preset)) })
         .collect::<Vec<_>>()
-        .await
+        .await;
+    if replies.is_empty() {
+        return Err(NO_REPLY.into());
+    }
+    replies.sort_by_key(|(elapsed, _)| *elapsed);
+    Ok(replies.into_iter().map(|(_, p)| p).collect())
+}
+
+pub fn fastest_allowed(ranked: Vec<Preset>, settings: &Settings) -> Result<Preset> {
+    if !auto_presets().any(|p| allowed(&p, settings)) {
+        return Err(ALL_EXCLUDED.into());
+    }
+    ranked
         .into_iter()
-        .min_by_key(|(elapsed, _)| *elapsed)
-        .map(|(_, preset)| preset)
-        .ok_or_else(|| "Ни один DNS-сервис не ответил по выбранному протоколу.".into())
+        .find(|p| allowed(p, settings))
+        .ok_or_else(|| NO_REPLY.into())
 }
 
 async fn probe(preset: Preset, protocol: &str) -> Option<Duration> {
@@ -177,4 +245,53 @@ async fn tls_query(name: &'static str, ip: IpAddr, packet: &[u8]) -> Option<Vec<
     let tcp = TcpStream::connect((ip, 853)).await.ok()?;
     let mut stream = tls.connect(name.try_into().ok()?, tcp).await.ok()?;
     bootstrap::stream_query(&mut stream, packet).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_rechecks_exclusions_after_probes() {
+        let mut settings = Settings::default();
+        let replies = vec![PRESETS[0], GOOGLE, QUAD9];
+        settings.dns_exclusions = vec!["cloudflare".into()];
+        assert_eq!(
+            fastest_allowed(replies.clone(), &settings).unwrap().id,
+            "google"
+        );
+        settings.cloudflare_dns = false;
+        settings.dns_exclusions = vec!["google".into()];
+        assert_eq!(
+            fastest_allowed(replies.clone(), &settings).unwrap().id,
+            "quad9"
+        );
+        settings.dns_exclusions.push("quad9".into());
+        assert!(fastest_allowed(replies.clone(), &settings).is_err());
+        settings.dns_exclusions.push("yandex".into());
+        assert_eq!(
+            fastest_allowed(replies, &settings).err().unwrap(),
+            ALL_EXCLUDED
+        );
+    }
+
+    #[test]
+    fn dns_replaces_only_cloudflare_fields() {
+        let mut settings = Settings {
+            cloudflare_dns: false,
+            dns_server: "9.9.9.9".into(),
+            dns_tls_name: "dns.quad9.net".into(),
+            bootstrap_dns: "2606:4700:4700::1001".into(),
+            ..Default::default()
+        };
+        replace_cloudflare(&mut settings);
+        assert_eq!(settings.dns_server, "9.9.9.9");
+        assert_eq!(settings.dns_tls_name, "dns.quad9.net");
+        assert_eq!(settings.bootstrap_dns, "9.9.9.9");
+        settings.dns_server = "1.0.0.1".into();
+        settings.dns_tls_name = "cloudflare-dns.com".into();
+        replace_cloudflare(&mut settings);
+        assert_eq!(settings.dns_server, "8.8.8.8");
+        assert_eq!(settings.bootstrap_dns, "9.9.9.9");
+    }
 }

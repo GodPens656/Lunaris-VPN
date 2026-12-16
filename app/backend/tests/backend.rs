@@ -1388,6 +1388,82 @@ async fn dns_presets_save_all_three_fields_in_one_request() {
 }
 
 #[tokio::test]
+async fn cloudflare_dns_switch_is_persistent_and_blocks_manual_and_automatic_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(engine.snapshot().await["settings"]["cloudflare_dns"], true);
+    engine
+        .dispatch(
+            "settings",
+            json!({
+                "cloudflare_dns":false, "dns_exclusions":["google"], "auto_dns":true
+            }),
+        )
+        .await
+        .unwrap();
+    let saved = engine.snapshot().await["settings"].clone();
+    assert_eq!(saved["dns_server"], "77.88.8.8");
+    assert_eq!(saved["bootstrap_dns"], "77.88.8.8");
+    assert_eq!(saved["dns_tls_name"], "common.dot.dns.yandex.net");
+    for patch in [
+        json!({"dns_server":"1.1.1.1"}),
+        json!({"dns_server":"::ffff:1.0.0.1"}),
+        json!({"bootstrap_dns":"1.0.0.3"}),
+        json!({"bootstrap_dns":"2606:4700:4700:0:0:0:0:1111"}),
+        json!({"dns_tls_name":"Cloudflare-DNS.com."}),
+        json!({"dns_tls_name":"one.one.one.one"}),
+        json!({"dns_tls_name":"family.cloudflare-dns.com"}),
+    ] {
+        assert!(engine.dispatch("settings", patch).await.is_err());
+        assert_eq!(engine.snapshot().await["settings"], saved);
+    }
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(engine.snapshot().await["settings"], saved);
+    engine
+        .dispatch("import", json!({"text":uri()}))
+        .await
+        .unwrap();
+    let exclusions = json!(["google", "yandex", "quad9"]);
+    engine
+        .dispatch("settings", json!({"dns_exclusions":exclusions}))
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while engine.snapshot().await["status"] == "connecting" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        engine.snapshot().await["error"],
+        "Все DNS-сервисы исключены из автоподбора."
+    );
+    assert!(host.starts.lock().unwrap().is_empty());
+    engine
+        .dispatch("settings", json!({"cloudflare_dns":true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.snapshot().await["settings"]["dns_exclusions"],
+        exclusions
+    );
+    engine
+        .dispatch("settings", json!({"bootstrap_dns":"1.1.1.1"}))
+        .await
+        .unwrap();
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn automatic_dns_keeps_the_error_when_all_providers_are_excluded() {
     use std::time::Duration;
 

@@ -11,9 +11,10 @@ function harness(platform='windows',request=()=>{},profiles=[]){
   attributes:{},addEventListener(){},setAttribute(k,v){this.attributes[k]=v;},removeAttribute(k){delete this.attributes[k];}});
  const query=s=>{if(!elements.has(s))elements.set(s,element());return elements.get(s);};
  const saved={mode:'proxy',core:'mihomo',bypass_domains:[],bypass_russian_domains:false,
-  auto_dns:false,dns_exclusions:[],auto_server:false,server_exclusions:[],
+  cloudflare_dns:true,auto_dns:false,dns_exclusions:[],auto_server:false,server_exclusions:[],
   dns_server:'9.9.9.9',bootstrap_dns:'9.9.9.9',dns_tls_name:'dns.quad9.net'};
  const dns_presets=[
+  {id:'cloudflare',label:'Cloudflare DNS',dns_server:'1.1.1.1',dns_tls_name:'cloudflare-dns.com'},
   {id:'quad9',label:'Quad9 DNS',dns_server:'9.9.9.9',dns_tls_name:'dns.quad9.net'},
   {id:'yandex_quad9',label:'Яндекс + Quad9',dns_server:'9.9.9.9',bootstrap_dns:'77.88.8.8',dns_tls_name:'dns.quad9.net',manual_only:true}
  ];
@@ -155,6 +156,28 @@ test('switching DNS presets saves the complete profile and distinguishes the boo
    assert.equal(ui.saved.dns_tls_name,'dns.quad9.net');
    assert.equal(ui.run('dnsPreset()'),id);
   }
+ }
+});
+
+test('Cloudflare switch filters manual and automatic DNS choices without clearing exclusions',async()=>{
+ for(const platform of ['windows','android']){
+  const ui=harness(platform);
+  const set=async(name,checked)=>{
+   ui.emit('change',{name,type:'checkbox',checked,form:{id:'settings-form'},checkValidity:()=>true});
+   await ui.flush();
+  };
+  assert.match(ui.run('dnsSettings()'),/Включить Cloudflare DNS/);
+  ui.run("changeExclusion('dns','quad9',true)");
+  await set('cloudflare_dns',false);
+  assert.equal(ui.saved.cloudflare_dns,false);
+  assert.doesNotMatch(ui.query('#dns-settings').innerHTML,/value="cloudflare"/);
+  assert.equal(ui.run("exclusionOptions('dns').has('cloudflare')"),false);
+  await set('cloudflare_dns',true);
+  assert.match(ui.query('#dns-settings').innerHTML,/value="cloudflare"/);
+  await set('auto_dns',true);
+  assert.doesNotMatch(ui.query('#dns-settings').innerHTML,/id="dns-preset"/);
+  assert.match(ui.query('#dns-settings').innerHTML,/name="bootstrap_dns"/);
+  assert.deepEqual(ui.saved.dns_exclusions,['quad9']);
  }
 });
 

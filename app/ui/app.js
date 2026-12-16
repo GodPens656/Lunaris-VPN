@@ -185,7 +185,7 @@ function input(label,key,type='text',help='',readOnly=false){return `<label clas
 function select(label,key,options){return `<label class="field">${label}<select name="${key}" ${settingAttributes(key)}>${options.map(([v,l])=>`<option value="${v}" ${settingValue(key)===v?'selected':''}>${l}</option>`).join('')}</select>${settingError(key)}</label>`;}
 function check(label,key,help=''){return `<label class="check-field"><input type="checkbox" name="${key}" ${settingAttributes(key)} ${settingValue(key)?'checked':''}><span>${label}${help?`<small>${help}</small>`:''}${settingError(key)}</span></label>`;}
 function section(title,ico,content,open=false){return `<details class="card settings-section" ${open?'open':''}><summary>${icon(ico)}${title}</summary><div class="settings-content">${content}</div></details>`;}
-function dnsPresets(){return (state.dns_presets??[]).map(preset=>({...preset,bootstrap_dns:preset.bootstrap_dns??preset.dns_server}));}
+function dnsPresets(){return (state.dns_presets??[]).filter(preset=>preset.id!=='cloudflare'||settingValue('cloudflare_dns')!==false).map(preset=>({...preset,bootstrap_dns:preset.bootstrap_dns??preset.dns_server}));}
 function dnsPreset(){return customDns?'custom':dnsPresets().find(preset=>dnsKeys.every(key=>settingValue(key)===preset[key]))?.id||'custom';}
 function dnsFields(){
  const readOnly=dnsPreset()!=='custom';
@@ -193,10 +193,13 @@ function dnsFields(){
 }
 function dnsSettings(){
  const selected=dnsPreset();
- return `${check('Автоподбор DNS','auto_dns','Перед подключением проверяет DNS-сервисы по выбранному протоколу и использует самый быстрый из ответивших. Bootstrap DNS берётся из поля ниже.')}
+ return `${check('Включить Cloudflare DNS','cloudflare_dns','Для ручного выбора, автоподбора и Bootstrap DNS. Изменения вступят в силу при следующем подключении.')}
+ ${check('Автоподбор DNS','auto_dns','При подключении выбирается самый быстрый DNS вне списка исключений. Bootstrap DNS задаётся отдельно.')}
  ${exclusions('dns')}<p class="helper" id="active-dns" role="status"></p>
- <label class="field">DNS-сервис вручную<select id="dns-preset">${[...dnsPresets(),{id:'custom',label:'Свой вариант'}].map(({id,label})=>`<option value="${esc(id)}" ${selected===id?'selected':''}>${esc(label)}</option>`).join('')}</select><span class="helper">IP и TLS-имя из этих полей используются, когда автоподбор выключен.</span></label>
- ${select('Протокол DNS','dns_kind',[['https','HTTPS'],['tls','TLS'],['udp','UDP']])}<div id="dns-fields">${dnsFields()}</div>`;
+ ${select('Протокол DNS','dns_kind',[['https','HTTPS'],['tls','TLS'],['udp','UDP']])}
+ ${settingValue('auto_dns')?input('Bootstrap DNS','bootstrap_dns'):`
+ <label class="field">DNS-сервис вручную<select id="dns-preset">${[...dnsPresets(),{id:'custom',label:'Свой вариант'}].map(({id,label})=>`<option value="${esc(id)}" ${selected===id?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
+ <div id="dns-fields">${dnsFields()}</div>`}`;
 }
 function selectDnsPreset(id){
  const preset=dnsPresets().find(preset=>preset.id===id);
@@ -224,7 +227,7 @@ function exclusionFields(kind){
  const available=[...options].filter(([id])=>!excluded.has(id));
  const choices=available.map(([id,label])=>`<option value="${esc(id)}">${esc(label)}</option>`).join('');
  const disabled=available.length?'':'disabled';
- const rows=[...excluded].map(id=>{
+ const rows=[...excluded].filter(id=>kind!=='dns'||options.has(id)).map(id=>{
   const label=esc(options.get(id)||'Нет в текущем списке');
   const remove=btn('Убрать','remove-exclusion','',false,`data-kind="${kind}" data-id="${esc(id)}" aria-label="Убрать исключение: ${label}"`);
   return `<li><span>${label}</span>${remove}</li>`;
@@ -259,7 +262,7 @@ function settings(){
  ${section('Маршрутизация','routing',routingSettings())}
  ${section('Серверы','servers',`${check('Автоподбор VPN-сервера','auto_server','При подключении проверяет серверы выбранным методом. Для qWDTT используется PROXY GET.')}${exclusions('server')}${check('Автосортировка по пингу','auto_sort_ping','Меньший пинг выше; недоступные и непроверенные серверы в конце.')}`)}
  ${!a?section('Окно и трей','settings',`${check('Сворачивать в трей','minimize_to_tray','При нажатии кнопки сворачивания окно скрывается в трей.')}${check('Оставлять в трее при закрытии окна','close_to_tray','VPN продолжает работать. Для завершения выберите «Выход» в меню трея.')}<p class="helper">Нажмите значок в трее, чтобы открыть приложение; правая кнопка открывает меню управления.</p>`):''}
- ${section('DNS','servers',dnsSettings())}
+ ${section('DNS','servers',`<div id="dns-settings">${dnsSettings()}</div>`)}
  ${section('Обновление подписок','link',`${check('Обновлять при запуске','update_on_start')}${input('Интервал обновления, минуты','update_minutes','number','0 — автоматическое обновление выключено.')}`)}
  ${section('Обновление приложения','refresh',`<p class="helper">Новые версии проверяются при запуске. Источник: GitHub · GodPens656/Lunaris-VPN.</p>${btn('Проверить обновление','check-app-update','refresh')}`)}
  <div class="settings-footer"><span id="settings-save-status" class="helper" role="status" aria-live="polite">Настройки сохраняются автоматически.</span><span class="helper">Изменения подключения применятся при следующем сеансе.</span></div></form>
@@ -338,7 +341,7 @@ function updateStatus(){
  }
  const trayButton=$('[data-action="tray"]');if(trayButton){trayButton.hidden=state.platform!=='windows';trayButton.innerHTML=icon('tray');}
  const activeDns=$('#active-dns');
- if(activeDns){const provider=dnsPresets().find(preset=>preset.id===state.active_dns);activeDns.textContent=s==='connected'&&provider?`DNS в этом сеансе · ${provider.label}`:'';}
+ if(activeDns){const provider=state.dns_presets?.find(preset=>preset.id===state.active_dns);activeDns.textContent=s==='connected'&&provider?`DNS в этом сеансе · ${provider.label}`:'';}
  $('#status-pill').textContent=state.auto_selecting?'Автоподбор…':statusNames[s]||s;$('#status-pill').className='status-pill '+s;
  if(tab==='home'){
   const connected=s==='connected',result=connected?state.latency[state.selected]:null;
@@ -368,6 +371,9 @@ function accept(value){if(value?.snapshot)value=value.snapshot;if(!value?.profil
  else if(tab!=='settings'&&old!==signature())render();else{
   if(tab==='settings'&&previous&&JSON.stringify([previous.profiles,previous.subscriptions,previous.settings.server_exclusions])!==JSON.stringify([state.profiles,state.subscriptions,state.settings.server_exclusions])){
    const choices=$('#server-exclusions');if(choices)choices.innerHTML=exclusionFields('server');
+  }
+  if(tab==='settings'&&previous&&['cloudflare_dns','auto_dns'].some(key=>previous.settings[key]!==state.settings[key])){
+   const dns=$('#dns-settings');if(dns)dns.innerHTML=dnsSettings();
   }
   updateStatus();
  }
