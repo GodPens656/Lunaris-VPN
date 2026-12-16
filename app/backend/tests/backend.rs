@@ -17,18 +17,26 @@ use std::sync::{
 
 #[derive(Default)]
 struct Fake {
+    android: bool,
     builtin_profiles: Vec<Profile>,
     state: Mutex<CoreState>,
     fail: AtomicBool,
     reject_connection: AtomicBool,
     starts: Mutex<Vec<String>>,
     probes: Mutex<Vec<String>>,
+    active_ms: Mutex<f64>,
+    no_reply: AtomicBool,
+    block_probes: bool,
     probe_barrier: Option<tokio::sync::Barrier>,
     stop: tokio::sync::Notify,
     wait_stop: AtomicBool,
 }
 #[async_trait]
 impl Host for Fake {
+    fn android(&self) -> bool {
+        self.android
+    }
+
     fn builtin_profiles(&self) -> Vec<Profile> {
         self.builtin_profiles.clone()
     }
@@ -44,7 +52,7 @@ impl Host for Fake {
     }
     async fn connect(&self, p: &Profile, _: &Settings) -> Result<CoreState> {
         self.starts.lock().unwrap().push(p.key());
-        if self.reject_connection.load(Ordering::SeqCst) {
+        if self.reject_connection.swap(false, Ordering::SeqCst) {
             return Err("Сервер qWDTT отклонил пароль подключения.".into());
         }
         let s = CoreState {
@@ -64,10 +72,22 @@ impl Host for Fake {
     async fn snapshot(&self) -> Result<CoreState> {
         Ok(self.state.lock().unwrap().clone())
     }
+    async fn probe_active(&self, _: &Settings) -> latency::Latency {
+        if self.no_reply.load(Ordering::SeqCst) {
+            return latency::Latency::error("Нет ответа");
+        }
+        latency::Latency::ok(*self.active_ms.lock().unwrap())
+    }
     async fn probe(&self, profile: &Profile, _: &Settings) -> latency::Latency {
         self.probes.lock().unwrap().push(profile.key());
+        if self.block_probes {
+            std::future::pending::<()>().await;
+        }
         if let Some(barrier) = &self.probe_barrier {
             barrier.wait().await;
+        }
+        if self.no_reply.load(Ordering::SeqCst) {
+            return latency::Latency::error("Нет ответа");
         }
         latency::Latency::ok(if profile.name == "Быстрый" {
             1.0
@@ -1177,6 +1197,227 @@ async fn android_selected_proxy_check_starts_the_candidate_when_disconnected() {
     assert_eq!(calls[0].0, "proxy_probe_start");
     assert_eq!(calls[1].0, "proxy_probe_stop");
     assert_eq!(calls[0].1, calls[1].1);
+}
+
+// Advance the monotonic timer without waiting for real minutes. Let the monitor,
+// measurement and connector tasks run while the clock stays at the requested time.
+async fn tick_server_timer(seconds: u64) {
+    tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+    for _ in 0..12 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_server_check_respects_exclusions_and_only_switches_to_a_faster_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    engine.dispatch("import", json!({"text":
+        "trojan://a@example.com:443#First\ntrojan://b@example.com:444#Second\ntrojan://c@example.com:445#Excluded"
+    })).await.unwrap();
+    let before = engine.snapshot().await;
+    let keys = before["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["key"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(before["settings"]["auto_server_minutes"], 10);
+    engine
+        .dispatch(
+            "settings",
+            json!({"auto_server":true, "server_exclusions":[keys[2]]}),
+        )
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    assert_eq!(engine.snapshot().await["active"], keys[0]);
+    host.probes.lock().unwrap().clear();
+    *host.active_ms.lock().unwrap() = 10.0;
+    tick_server_timer(599).await;
+    assert!(host.probes.lock().unwrap().is_empty());
+    tick_server_timer(1).await;
+    let tied = engine.snapshot().await;
+    assert_eq!(tied["latency"][&keys[0]]["milliseconds"], 10.0);
+    assert_eq!(tied["latency"][&keys[1]]["milliseconds"], 10.0);
+    assert!(tied["latency"].get(&keys[2]).is_none());
+    assert_eq!(host.starts.lock().unwrap().len(), 1);
+    *host.active_ms.lock().unwrap() = 20.0;
+    tick_server_timer(600).await;
+    let switched = engine.snapshot().await;
+    assert_eq!(switched["status"], "connected");
+    for field in ["active", "selected", "auto_server_result"] {
+        assert_eq!(switched[field], keys[1]);
+    }
+    assert_eq!(switched["settings"]["auto_server"], true);
+    assert_eq!(
+        *host.probes.lock().unwrap(),
+        [keys[1].clone(), keys[1].clone()]
+    );
+    assert_eq!(*host.starts.lock().unwrap(), keys[..2]);
+
+    *host.active_ms.lock().unwrap() = 5.0;
+    tick_server_timer(600).await;
+    assert_eq!(host.probes.lock().unwrap().last(), Some(&keys[0]));
+    host.no_reply.store(true, Ordering::SeqCst);
+    tick_server_timer(600).await;
+    assert_eq!(engine.snapshot().await["status"], "connected");
+    assert_eq!(host.starts.lock().unwrap().len(), 2);
+    engine.dispatch("disconnect", json!({})).await.unwrap();
+    host.probes.lock().unwrap().clear();
+    tick_server_timer(600).await;
+    assert!(host.probes.lock().unwrap().is_empty());
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_server_check_follows_android_service_without_ui_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake {
+        android: true,
+        active_ms: Mutex::new(25.0),
+        ..Default::default()
+    });
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .dispatch("import", json!({"text":"trojan://a@example.com:443#A\ntrojan://b@example.com:444#B"}))
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    tick_server_timer(600).await;
+    assert!(host.probes.lock().unwrap().is_empty());
+    engine
+        .dispatch("settings", json!({"auto_server":true, "auto_server_minutes":1}))
+        .await
+        .unwrap();
+    tick_server_timer(60).await;
+    assert_eq!(host.starts.lock().unwrap().len(), 2);
+    // The user stops the VPN from Android's notification, outside dispatch().
+    host.disconnect().await.unwrap();
+    tick_server_timer(60).await;
+    assert_eq!(host.probes.lock().unwrap().len(), 1);
+    assert_eq!(engine.snapshot().await["status"], "disconnected");
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_server_check_restores_previous_server_only_if_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .dispatch(
+            "import",
+            json!({"text":"trojan://a@example.com:443#A\ntrojan://b@example.com:444#B"}),
+        )
+        .await
+        .unwrap();
+    engine
+        .dispatch("settings", json!({"auto_server":true}))
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    let before = engine.snapshot().await;
+    let first = before["active"].as_str().unwrap();
+    let second = before["profiles"][1]["key"].as_str().unwrap();
+    *host.active_ms.lock().unwrap() = 50.0;
+    host.reject_connection.store(true, Ordering::SeqCst);
+    tick_server_timer(600).await;
+    let restored = engine.snapshot().await;
+    assert_eq!(*host.starts.lock().unwrap(), [first, second, first]);
+    assert_eq!(restored["active"], first);
+    assert_eq!(restored["auto_server_result"], first);
+    assert_eq!(restored["status"], "connected");
+    engine
+        .dispatch("settings", json!({"server_exclusions":[first]}))
+        .await
+        .unwrap();
+    host.reject_connection.store(true, Ordering::SeqCst);
+    tick_server_timer(600).await;
+    assert_eq!(*host.starts.lock().unwrap(), [first, second, first, second]);
+    assert_eq!(engine.snapshot().await["status"], "error");
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_server_check_reschedules_and_cancels_stale_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake {
+        block_probes: true,
+        active_ms: Mutex::new(50.0),
+        ..Default::default()
+    });
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .dispatch(
+            "import",
+            json!({"text":"trojan://a@example.com:443#A\ntrojan://b@example.com:444#B"}),
+        )
+        .await
+        .unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    let initial = engine.snapshot().await;
+    let other = initial["profiles"][1]["key"].clone();
+    for minutes in [0, 10081] {
+        assert!(engine
+            .dispatch("settings", json!({"auto_server_minutes":minutes}))
+            .await
+            .is_err());
+    }
+    engine
+        .dispatch("settings", json!({"auto_server":true}))
+        .await
+        .unwrap();
+    tick_server_timer(60).await;
+    engine
+        .dispatch("settings", json!({"auto_server_minutes":1}))
+        .await
+        .unwrap();
+    tick_server_timer(59).await;
+    assert!(host.probes.lock().unwrap().is_empty());
+    tick_server_timer(1).await;
+    assert_eq!(engine.snapshot().await["measuring"], true);
+    tick_server_timer(60).await;
+    assert_eq!(host.probes.lock().unwrap().len(), 1);
+    engine
+        .dispatch("settings", json!({"server_exclusions":[other]}))
+        .await
+        .unwrap();
+    tick_server_timer(60).await;
+    assert_eq!(engine.snapshot().await["measuring"], false);
+    assert_eq!(engine.snapshot().await["active"], initial["active"]);
+    assert_eq!(host.probes.lock().unwrap().len(), 1);
+    engine
+        .dispatch("settings", json!({"server_exclusions":[]}))
+        .await
+        .unwrap();
+    tick_server_timer(60).await;
+    assert_eq!(engine.snapshot().await["measuring"], true);
+    engine
+        .dispatch("select", json!({"key":initial["active"]}))
+        .await
+        .unwrap();
+    tick_server_timer(600).await;
+    assert_eq!(engine.snapshot().await["measuring"], false);
+    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    assert_eq!(host.starts.lock().unwrap().len(), 1);
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    assert_eq!(repo.state.settings.auto_server_minutes, 1);
 }
 
 #[tokio::test]

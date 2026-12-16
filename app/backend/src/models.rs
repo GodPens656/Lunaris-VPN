@@ -80,6 +80,7 @@ pub struct Settings {
     pub latency_method: String,
     pub auto_sort_ping: bool,
     pub auto_server: bool,
+    pub auto_server_minutes: u32,
     pub server_exclusions: Vec<String>,
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
@@ -112,6 +113,7 @@ impl Default for Settings {
             latency_method: "proxy".into(),
             auto_sort_ping: true,
             auto_server: false,
+            auto_server_minutes: 10,
             server_exclusions: Vec::new(),
             minimize_to_tray: true,
             close_to_tray: true,
@@ -209,6 +211,9 @@ impl Settings {
                     .any(|c| c.is_whitespace() || c.is_control() || "/:".contains(c)))
         {
             return Err("Введите корректное TLS-имя DNS-сервера.".into());
+        }
+        if !(1..=10080).contains(&self.auto_server_minutes) {
+            return Err("Интервал автоподбора серверов — от 1 до 10 080 минут.".into());
         }
         if self.update_minutes > 10080 {
             return Err("Интервал обновления: 0 (выключено) или 1–10080 минут.".into());

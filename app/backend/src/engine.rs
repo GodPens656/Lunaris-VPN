@@ -20,7 +20,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::Mutex, task::JoinHandle, time::Instant};
 pub type Log = Arc<StdMutex<SafeLog>>;
 
 #[async_trait]
@@ -115,6 +115,33 @@ fn server_candidates(state: &State) -> Result<Vec<(String, &Profile)>> {
     Ok(candidates)
 }
 
+fn server_measurements<'a>(
+    host: &'a dyn Host,
+    profiles: Vec<(String, Profile)>,
+    settings: &'a Settings,
+    method: &'a str,
+    active: Option<&str>,
+) -> BoxStream<'a, (String, Latency)> {
+    if method == "proxy" {
+        let (mut connected, candidates): (Vec<_>, Vec<_>) = profiles
+            .into_iter()
+            .partition(|(key, _)| Some(key.as_str()) == active);
+        let current = stream::iter(connected.pop())
+            .then(move |(key, _)| async move { (key, host.probe_active(settings).await) });
+        stream::select(current, host.probe_many(candidates, settings)).boxed()
+    } else {
+        stream::iter(profiles)
+            .map(move |(key, profile)| async move {
+                (
+                    key,
+                    latency::measure(&profile, settings, method, false).await,
+                )
+            })
+            .buffer_unordered(8)
+            .boxed()
+    }
+}
+
 async fn ranked_servers(
     host: &dyn Host,
     candidates: Vec<(String, Profile)>,
@@ -165,6 +192,17 @@ struct Inner {
     keep_connection_error: bool,
     results: BTreeMap<String, Latency>,
     measure_total: usize,
+    last_server_check: Instant,
+}
+impl Inner {
+    fn server_check_due(&self) -> bool {
+        let settings = &self.repo.state.settings;
+        settings.auto_server
+            && self.core.status == "connected"
+            && self.active.is_some()
+            && self.last_server_check.elapsed()
+                >= Duration::from_secs(u64::from(settings.auto_server_minutes) * 60)
+    }
 }
 pub struct Engine {
     inner: Mutex<Inner>,
@@ -206,6 +244,7 @@ impl Engine {
                 keep_connection_error: false,
                 results: BTreeMap::new(),
                 measure_total: 0,
+                last_server_check: Instant::now(),
             }),
             host,
             log,
@@ -277,7 +316,7 @@ impl Engine {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         }));
-        if !e.host.android() {
+        {
             let weak = Arc::downgrade(&e);
             *e.monitor.lock().await = Some(tokio::spawn(async move {
                 loop {
@@ -288,7 +327,16 @@ impl Engine {
                     if e.closed.load(Ordering::SeqCst) {
                         return;
                     }
-                    e.refresh().await;
+                    // Android normally receives status through the UI. Also follow
+                    // asynchronous connection starts when the UI is in the background.
+                    if !e.host.android() || {
+                        let i = e.inner.lock().await;
+                        i.repo.state.settings.auto_server
+                            && (i.core.status == "connecting" || i.server_check_due())
+                    } {
+                        e.refresh().await;
+                    }
+                    e.check_server_interval().await;
                 }
             }));
         }
@@ -343,6 +391,9 @@ impl Engine {
                             .unwrap_or_else(|e| e.into_inner())
                             .add(error);
                     }
+                }
+                if core.status == "connected" && i.core.status != "connected" {
+                    i.last_server_check = Instant::now();
                 }
                 i.core = core;
                 if matches!(i.core.status.as_str(), "disconnected" | "error") {
@@ -460,24 +511,31 @@ impl Engine {
                 Ok((profile, settings)) => e.host.connect(&profile, &settings).await,
                 Err(error) => Err(error),
             };
-            let mut i = e.inner.lock().await;
-            i.auto_selecting = false;
-            match result {
-                Ok(core) => {
-                    i.keep_connection_error = core.status == "error" && core.error.is_some();
-                    i.core = core;
-                }
-                Err(error) => {
-                    e.log.lock().unwrap_or_else(|e| e.into_inner()).add(&error);
-                    i.keep_connection_error = true;
-                    i.core.status = "error".into();
-                    i.core.error = Some(error);
-                    i.active = None;
-                    i.active_dns = None;
-                }
-            }
+            e.connection_result(result).await;
         }));
         Ok(())
+    }
+    async fn connection_result(&self, result: Result<CoreState>) {
+        let mut i = self.inner.lock().await;
+        i.auto_selecting = false;
+        match result {
+            Ok(core) => {
+                i.last_server_check = Instant::now();
+                i.keep_connection_error = core.status == "error" && core.error.is_some();
+                i.core = core;
+            }
+            Err(error) => {
+                self.log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .add(&error);
+                i.keep_connection_error = true;
+                i.core.status = "error".into();
+                i.core.error = Some(error);
+                i.active = None;
+                i.active_dns = None;
+            }
+        }
     }
     async fn select_auto_server(
         self: &Arc<Self>,
@@ -623,6 +681,172 @@ impl Engine {
         i.auto_selecting = false;
         Ok((profile, settings))
     }
+    async fn check_server_interval(self: &Arc<Self>) {
+        let Ok(_gate) = self.gate.try_lock() else {
+            return;
+        };
+        if self.closed.load(Ordering::SeqCst) || !self.inner.lock().await.server_check_due() {
+            return;
+        }
+        if self
+            .measurement
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            return;
+        }
+        let (profiles, settings, active) = {
+            let mut i = self.inner.lock().await;
+            i.last_server_check = Instant::now();
+            let state = &i.repo.state;
+            // Local zapret strategies cannot run alongside an established session.
+            if state.server_source() == zapret::SOURCE {
+                return;
+            }
+            let profiles = match server_candidates(state) {
+                Ok(profiles) => profiles
+                    .into_iter()
+                    .filter(|(_, p)| p.protocol() != zapret::SOURCE)
+                    .map(|(key, p)| (key, p.clone()))
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    i.auto_server_error = Some(error);
+                    return;
+                }
+            };
+            if profiles.is_empty() {
+                return;
+            }
+            i.auto_server_error = None;
+            (profiles, i.repo.state.settings.clone(), i.active.clone())
+        };
+        let method = settings.latency_method.clone();
+        self.start_measurement(profiles, settings, method, active, true)
+            .await;
+    }
+
+    async fn start_measurement(
+        self: &Arc<Self>,
+        profiles: Vec<(String, Profile)>,
+        settings: Settings,
+        method: String,
+        active: Option<String>,
+        periodic: bool,
+    ) {
+        {
+            let mut i = self.inner.lock().await;
+            i.results.clear();
+            i.measure_total = profiles.len();
+        }
+        let e = self.clone();
+        *self.measurement.lock().await = Some(tokio::spawn(async move {
+            let mut measurements = server_measurements(
+                e.host.as_ref(),
+                profiles,
+                &settings,
+                &method,
+                active.as_deref(),
+            );
+            while let Some((key, result)) = measurements.next().await {
+                e.inner.lock().await.results.insert(key, result);
+            }
+            drop(measurements);
+            if periodic {
+                if let Some(active) = active {
+                    if let Err(error) = e.finish_server_check(&active, settings).await {
+                        e.inner.lock().await.auto_server_error = Some(error);
+                    }
+                }
+            }
+        }));
+    }
+
+    async fn finish_server_check(self: &Arc<Self>, active: &str, settings: Settings) -> Result<()> {
+        let winner = {
+            let i = self.inner.lock().await;
+            let candidates = server_candidates(&i.repo.state)?;
+            let (key, best_ms) = candidates
+                .into_iter()
+                .filter_map(|(key, _)| {
+                    let ms = i.results.get(&key)?.milliseconds?;
+                    Some((key, ms))
+                })
+                .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                .ok_or("Ни один VPN-сервер не ответил при автоподборе.")?;
+            let current_ms = i.results.get(active).and_then(|r| r.milliseconds);
+            if current_ms.is_some_and(|ms| ms <= best_ms) {
+                return Ok(());
+            }
+            key
+        };
+        // Resolve DNS before interrupting the working tunnel. The command gate
+        // remains free so a user action can cancel the entire measurement.
+        let mut next = settings.clone();
+        let mut active_dns = None;
+        if settings.auto_dns {
+            let preset = dns::fastest_allowed(dns::ranked(&settings).await?, &settings)?;
+            next.dns_server = preset.dns_server.into();
+            next.dns_tls_name = preset.dns_tls_name.into();
+            active_dns = Some(preset.id);
+        }
+        let _gate = self.gate.lock().await;
+        if self.closed.load(Ordering::SeqCst) || self.host.snapshot().await?.status != "connected" {
+            return Ok(());
+        }
+        let profile = {
+            let mut i = self.inner.lock().await;
+            if i.core.status != "connected"
+                || i.active.as_deref() != Some(active)
+                || !i.repo.state.settings.auto_server
+                || i.repo.state.settings != settings
+            {
+                return Ok(());
+            }
+            Self::save_auto_server(&mut i.repo, &[winner]).await?
+        };
+        // We hold the command gate. Detach this completed measurement before
+        // disconnect() cancels measurement jobs, then use the measured winner once.
+        self.measurement.lock().await.take();
+        self.disconnect().await?;
+        {
+            let mut i = self.inner.lock().await;
+            i.active = Some(profile.key());
+            i.active_dns = active_dns;
+            i.core.status = "connecting".into();
+        }
+        let previous = active.to_owned();
+        let e = self.clone();
+        *self.connector.lock().await = Some(tokio::spawn(async move {
+            let mut result = e.host.connect(&profile, &next).await;
+            if result.is_err() || result.as_ref().is_ok_and(|core| core.status == "error") {
+                // A latency probe can succeed even when starting the real tunnel
+                // fails. Only retry the previous server if it is still eligible.
+                let fallback = {
+                    let _gate = e.gate.lock().await;
+                    let mut i = e.inner.lock().await;
+                    if !e.closed.load(Ordering::SeqCst) && i.repo.state.settings == settings {
+                        let fallback = Self::save_auto_server(&mut i.repo, &[previous]).await.ok();
+                        if let Some(p) = &fallback {
+                            i.active = Some(p.key());
+                            i.auto_server_error =
+                                Some("Не удалось переключиться на новый сервер.".into());
+                        }
+                        fallback
+                    } else {
+                        None
+                    }
+                };
+                if let Some(fallback) = fallback {
+                    result = e.host.connect(&fallback, &next).await;
+                }
+            }
+            e.connection_result(result).await;
+        }));
+        Ok(())
+    }
+
     async fn update_subscription(&self, id: &str) -> Result<()> {
         // Serialize refreshes without blocking VPN commands during network I/O.
         let _subscription_gate = self.subscription_gate.lock().await;
@@ -879,8 +1103,11 @@ impl Engine {
                             if reconnect {
                                 self.disconnect().await?;
                                 self.connect().await?;
-                            } else if !running {
-                                self.cancel_connector().await;
+                            } else {
+                                self.cancel_measurement().await;
+                                if !running {
+                                    self.cancel_connector().await;
+                                }
                             }
                         }
                     }
@@ -1005,6 +1232,10 @@ impl Engine {
                 state.settings.validate()?;
                 let auto_disabled =
                     i.repo.state.settings.auto_server && !state.settings.auto_server;
+                let reset_interval = state.settings.auto_server
+                    && (!i.repo.state.settings.auto_server
+                        || i.repo.state.settings.auto_server_minutes
+                            != state.settings.auto_server_minutes);
                 let method_changed =
                     i.repo.state.settings.latency_method != state.settings.latency_method;
                 let exclusions_changed =
@@ -1024,6 +1255,9 @@ impl Engine {
                     state.auto_server_result = None;
                 }
                 i.repo.commit(state).await?;
+                if reset_interval {
+                    i.last_server_check = Instant::now();
+                }
                 if auto_disabled || method_changed || exclusions_changed {
                     i.auto_server_error = None;
                 }
@@ -1149,39 +1383,9 @@ impl Engine {
                 if !["tcp", "icmp", "proxy"].contains(&method.as_str()) {
                     return Err("Неизвестный метод измерения.".into());
                 }
-                {
-                    let mut i = self.inner.lock().await;
-                    i.results.clear();
-                    i.measure_total = profiles.len();
-                }
-                let e = self.clone();
-                *self.measurement.lock().await = Some(tokio::spawn(async move {
-                    let profiles = profiles.into_iter().map(|p| (p.key(), p));
-                    let mut measurements = if method == "proxy" {
-                        let (mut connected, candidates): (Vec<_>, Vec<_>) =
-                            profiles.partition(|(key, _)| active.as_ref() == Some(key));
-                        let active = stream::iter(connected.pop())
-                            .then(|(key, _)| async { (key, e.host.probe_active(&settings).await) });
-                        stream::select(active, e.host.probe_many(candidates, &settings)).boxed()
-                    } else {
-                        stream::iter(profiles)
-                            .map(|(key, profile)| {
-                                let settings = &settings;
-                                let method = &method;
-                                async move {
-                                    (
-                                        key,
-                                        latency::measure(&profile, settings, method, false).await,
-                                    )
-                                }
-                            })
-                            .buffer_unordered(8)
-                            .boxed()
-                    };
-                    while let Some((key, result)) = measurements.next().await {
-                        e.inner.lock().await.results.insert(key, result);
-                    }
-                }));
+                let profiles = profiles.into_iter().map(|p| (p.key(), p)).collect();
+                self.start_measurement(profiles, settings, method, active, false)
+                    .await;
             }
             _ => return Err("Неизвестная команда интерфейса.".into()),
         }
