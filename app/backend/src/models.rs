@@ -91,6 +91,7 @@ pub struct Settings {
     pub bypass_russian_domains: bool,
     pub bypass_domains: Vec<String>,
     pub qwdtt_vk_auth: bool,
+    pub qwdtt_vk_teams: bool,
     pub qwdtt_mode: String,
 }
 impl Default for Settings {
@@ -125,6 +126,7 @@ impl Default for Settings {
             bypass_russian_domains: false,
             bypass_domains: Vec::new(),
             qwdtt_vk_auth: false,
+            qwdtt_vk_teams: false,
             qwdtt_mode: "raw".into(),
         }
     }

@@ -31,7 +31,9 @@ pub(crate) fn startup_stage(line: &str) -> Option<&'static str> {
             _ => None,
         };
     }
-    if line.contains("] Запрос кредов (хеш:") {
+    if line.contains("] Запрос кредов (хеш: vkteams...)") {
+        Some("qWDTT: запрашиваем параметры TURN через VK Teams.")
+    } else if line.contains("] Запрос кредов (хеш:") {
         Some("qWDTT: запрашиваем параметры звонка VK.")
     } else if line.contains("] Креды OK, TURN:") {
         Some("qWDTT: параметры TURN получены. Подключаемся к ретранслятору.")
@@ -51,6 +53,7 @@ pub(crate) fn startup_error(line: &str) -> Option<&'static str> {
     // The carrier can print secrets. Only return fixed messages for terminal failures.
     if let Some(reason) = line.strip_prefix("LUNARIS_QWDTT_VK_ERROR ") {
         return match reason.trim() {
+            "teams_unavailable" => Some("Не удалось получить параметры TURN через VK Teams."),
             "invalid_room_code" => Some("VK отклонил код комнаты звонка."),
             "room_unavailable" => Some("VK не нашёл комнату звонка или она закрыта."),
             "room_rejected" => Some("VK отказал во входе в комнату звонка."),
@@ -316,8 +319,13 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
             hashes.push(hash);
         }
     }
-    if !(1..=6).contains(&hashes.len()) {
-        return Err("В ссылке qWDTT нужны от одного до шести хешей VK-звонков.".into());
+    if hashes.len() > 6 {
+        return Err("В ссылке qWDTT допускается до шести хешей VK-звонков.".into());
+    }
+    // qWDTT exports Teams profiles with an empty hashes field. Its native
+    // client also uses "vkteams" internally in place of a call code.
+    if hashes == ["vkteams"] || get("vk_auth_mode") == Some("teams") {
+        hashes.clear();
     }
     let workers = get("workers")
         .unwrap_or("9")
@@ -425,6 +433,23 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
     })
 }
 
+pub(crate) fn teams_only(profile: &Profile) -> bool {
+    profile.protocol() == "qwdtt"
+        && profile.options["hashes"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+}
+
+pub(crate) fn auth_mode(profile: &Profile, settings: &Settings) -> &'static str {
+    if settings.qwdtt_vk_teams || teams_only(profile) {
+        "teams"
+    } else if settings.qwdtt_vk_auth {
+        "account"
+    } else {
+        "anonymous"
+    }
+}
+
 pub(crate) fn bridge(profile: &Profile, settings: &Settings, password: &str) -> Result<Value> {
     let options: Options =
         serde_json::from_value(profile.options.clone()).map_err(|_| "Профиль qWDTT повреждён.")?;
@@ -450,10 +475,16 @@ pub(crate) fn bridge(profile: &Profile, settings: &Settings, password: &str) -> 
         format!("{host}:{port}")
     };
     let bridge_mode = if mode == "raw" { "raw" } else { "wg" };
-    let mut config = json!({"peer":peer,"password":options.password,"hashes":options.hashes,"mode":bridge_mode,
-        "workers":options.workers,"turn_transport":options.turn_transport,"device_id":options.device_id,
+    let auth = auth_mode(profile, settings);
+    let (hashes, workers) = if auth == "teams" {
+        (Vec::new(), options.workers.clamp(9, 54) / 9 * 9)
+    } else {
+        (options.hashes, options.workers)
+    };
+    let mut config = json!({"peer":peer,"password":options.password,"hashes":hashes,"mode":bridge_mode,
+        "workers":workers,"turn_transport":options.turn_transport,"device_id":options.device_id,
         "go_dns":options.go_dns.as_deref().unwrap_or("yandex"),"network_dns":[settings.bootstrap_dns],
-        "vk_auth_mode":if settings.qwdtt_vk_auth {"account"}else{"anonymous"},
+        "vk_auth_mode":auth,
         "socks_user":"sever","socks_pass":password});
     if mode == "direct" {
         config["no_dtls"] = json!(true);
@@ -529,6 +560,47 @@ pub(crate) fn restore_share_options(state: &mut State) {
 mod tests {
     use super::{bridge, profile, Settings, URL_SAFE_NO_PAD};
     use base64::Engine as _;
+
+    #[test]
+    fn teams_accepts_exports_without_calls_and_overrides_account_login() {
+        let settings = Settings {
+            qwdtt_vk_auth: true,
+            ..Default::default()
+        };
+        for suffix in [
+            "",
+            "&hashes=",
+            "&hashes=vkteams",
+            "&vk_auth_mode=teams&hashes=test",
+        ] {
+            let link = format!("qwdtt://config?peer=qwdtt.example:56000&pass=fixture{suffix}");
+            let imported = profile(&link, "source".into(), "device".into()).unwrap();
+            assert!(super::teams_only(&imported));
+            let config = bridge(&imported, &settings, "local-password").unwrap();
+            assert_eq!(config["vk_auth_mode"], "teams");
+            assert_eq!(config["hashes"], serde_json::json!([]));
+            assert_eq!(config["workers"], 9);
+        }
+    }
+
+    #[test]
+    fn teams_switch_preserves_call_profile_and_limits_groups() {
+        let mut settings = Settings::default();
+        for (workers, expected) in [(1, 9), (26, 18), (54, 54), (162, 54)] {
+            let link = format!("qwdtt://config?peer=qwdtt.example:56000&pass=fixture&hashes=room&workers={workers}");
+            let imported = profile(&link, "source".into(), "device".into()).unwrap();
+            settings.qwdtt_vk_teams = true;
+            let config = bridge(&imported, &settings, "local-password").unwrap();
+            assert_eq!(config["vk_auth_mode"], "teams");
+            assert_eq!(config["hashes"], serde_json::json!([]));
+            assert_eq!(config["workers"], expected);
+            settings.qwdtt_vk_teams = false;
+            let original = bridge(&imported, &settings, "local-password").unwrap();
+            assert_eq!(original["vk_auth_mode"], "anonymous");
+            assert_eq!(original["hashes"], serde_json::json!(["room"]));
+            assert_eq!(original["workers"], workers);
+        }
+    }
 
     #[test]
     fn bare_vk_room_code_matches_an_invite_url_and_reaches_the_carrier_unchanged() {

@@ -535,6 +535,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 val stages = mutableSetOf<String>()
                 lines.forEach { line ->
                     val stage = when {
+                        "] Запрос кредов (хеш: vkteams...)" in line -> "qWDTT: запрашиваем параметры TURN через VK Teams."
                         "] Запрос кредов (хеш:" in line -> "qWDTT: запрашиваем параметры звонка VK."
                         "] Креды OK, TURN:" in line -> "qWDTT: параметры TURN получены. Подключаемся к ретранслятору."
                         line == "LUNARIS_QWDTT_STAGE relay_allocated" -> "qWDTT: соединение с ретранслятором TURN установлено."
@@ -635,6 +636,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             "vk_account_login_required" -> "Сначала войдите в аккаунт VK."
             "vk_account_browser_unavailable" -> "Не удалось запустить браузер для входа в VK."
             "network" -> "qWDTT не удалось связаться с VK для получения параметров звонка."
+            "teams_unavailable" -> "Не удалось получить параметры TURN через VK Teams."
             "credentials_unavailable" -> "VK не вернул данные TURN для комнаты звонка."
             else -> null
         }

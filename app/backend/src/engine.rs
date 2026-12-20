@@ -25,6 +25,9 @@ pub type Log = Arc<StdMutex<SafeLog>>;
 
 #[async_trait]
 pub trait Host: Send + Sync {
+    async fn prepare_zapret_selection(&self) -> Result<()> {
+        Ok(())
+    }
     fn android(&self) -> bool {
         false
     }
@@ -359,7 +362,13 @@ impl Engine {
         json!({"version":crate::VERSION,"platform":if self.host.android(){"android"}else{"windows"},"cores":{"sing-box":crate::SING_BOX,"mihomo":crate::MIHOMO},"status":i.core.status,"error":i.core.error,"stats":i.core.stats,"selected":state.selected,"active":i.active,"settings":state.settings,
             "dns_presets":dns::PRESETS,"active_dns":i.active_dns,"auto_selecting":i.auto_selecting,
             "auto_server_result":state.auto_server_result,"auto_server_error":i.auto_server_error,"server_source":state.server_source(),"builtin_sources":builtin_sources,
-            "profiles":state.profiles.iter().map(|p|json!({"key":p.key(),"name":p.name,"protocol":p.protocol(),"source_id":p.source_id})).collect::<Vec<_>>(),
+            "profiles":state.profiles.iter().map(|p| {
+                let mut summary = json!({"key":p.key(),"name":p.name,"protocol":p.protocol(),"source_id":p.source_id});
+                if qwdtt::teams_only(p) {
+                    summary["qwdtt_teams_only"] = json!(true);
+                }
+                summary
+            }).collect::<Vec<_>>(),
             "subscriptions":state.subscriptions.iter().map(|s|json!({"id":s.id,"name":s.name,"kind":s.kind,"description":s.description,"error":s.error,"last_success":s.last_success,"userinfo":s.userinfo,"count":state.profiles.iter().filter(|p|p.source_id.as_ref()==Some(&s.id)).count(),"rejected":s.rejected.len(),"duplicates":s.duplicates})).collect::<Vec<_>>(),
             "logs":self.log.lock().unwrap_or_else(|e|e.into_inner()).lines,"latency":i.results,"measuring":measuring,"measure_total":i.measure_total})
     }
@@ -618,6 +627,12 @@ impl Engine {
         candidates: Option<Vec<(String, Profile)>>,
         mut settings: Settings,
     ) -> Result<(Profile, Settings)> {
+        // Automatic selection runs a series of real connections before connect().
+        if candidates.as_ref().is_some_and(|items| {
+            !items.is_empty() && items.iter().all(|(_, p)| p.protocol() == zapret::SOURCE)
+        }) {
+            self.host.prepare_zapret_selection().await?;
+        }
         if candidates.is_none() && !settings.auto_dns {
             return Ok((manual.ok_or("Сервер уже удалён.")?, settings));
         }

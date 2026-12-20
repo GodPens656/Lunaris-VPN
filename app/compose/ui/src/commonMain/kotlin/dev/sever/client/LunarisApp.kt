@@ -712,7 +712,7 @@ private fun LazyListScope.home(
     }
     if (profile?.text("protocol") == "qwdtt") {
         item("qwdtt-vk") {
-            QwdttVkAuthCard(model, status)
+            QwdttVkAuthCard(model, status, profile.flag("qwdtt_teams_only"))
         }
     }
     item {
@@ -755,7 +755,7 @@ private fun LazyListScope.home(
                         model.save("latency_method", JsonPrimitive(it))
                     }
                 }
-                Caption("Способ подключения применится при следующем сеансе. TUN требует прав администратора.")
+                Caption("Режим изменится при следующем подключении. Для TUN и zapret 2 достаточно один раз разрешить установку службы Lunaris.")
             } else Picker("Способ проверки задержки", model.settings.text("latency_method").orEmpty(), probeMethods,
                 enabled = status !in listOf("connecting", "disconnecting")) {
                 model.save("latency_method", JsonPrimitive(it))
@@ -784,30 +784,49 @@ private fun LazyListScope.home(
 }
 
 @Composable
-private fun QwdttVkAuthCard(model: LunarisModel, status: String?) {
+private fun QwdttAuthSwitch(
+    title: String, description: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .chromeToggle(checked, Role.Switch, enabled = enabled, onChange = onChange)
+            .heightIn(min = 42.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Caption(description)
+        }
+        Switch(checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+@Composable
+private fun QwdttVkAuthCard(model: LunarisModel, status: String?, teamsOnly: Boolean) {
     val look = LocalChrome.current
     val tunnelBusy = status == "connected" || status == "connecting" || status == "disconnecting"
-    val vkAccountAuth = model.settings.flag("qwdtt_vk_auth")
+    val teams = teamsOnly || model.settings.flag("qwdtt_vk_teams")
+    val vkAccountAuth = !teams && model.settings.flag("qwdtt_vk_auth")
+    val canChange = !tunnelBusy && !model.qwdttVkBusy
     LaunchedEffect(vkAccountAuth) {
         if (vkAccountAuth) model.refreshQwdttVkStatus()
     }
     Panel {
-        Row(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .chromeToggle(vkAccountAuth, Role.Switch, enabled = !tunnelBusy && !model.qwdttVkBusy) {
-                    model.save("qwdtt_vk_auth", JsonPrimitive(it))
-                }
-                .heightIn(min = 42.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Вход через аккаунт VK", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Caption("Если анонимный режим qWDTT не работает — включите и войдите в свой аккаунт VK.")
-            }
-            Switch(vkAccountAuth, onCheckedChange = null, enabled = !tunnelBusy && !model.qwdttVkBusy)
+        if (teamsOnly) {
+            Text("VK Teams", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Caption("Гостевое подключение без аккаунта VK и ссылки на звонок.")
+            return@Panel
         }
+        QwdttAuthSwitch(
+            "VK Teams", "Подключаться ко всем серверам qWDTT без аккаунта VK и ссылки на звонок.",
+            teams, canChange,
+        ) { model.save("qwdtt_vk_teams", JsonPrimitive(it)) }
+        if (teams) return@Panel
+        QwdttAuthSwitch(
+            "Вход через аккаунт VK", "Если анонимный режим qWDTT не работает, войдите в свой аккаунт VK.",
+            vkAccountAuth, canChange,
+        ) { model.save("qwdtt_vk_auth", JsonPrimitive(it)) }
         if (vkAccountAuth) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -817,12 +836,12 @@ private fun QwdttVkAuthCard(model: LunarisModel, status: String?) {
                 ChromeButton(
                     if (model.qwdttVkBusy) "Ожидание входа VK…" else "Войти в VK",
                     { model.loginQwdttVk() },
-                    enabled = !tunnelBusy && !model.qwdttVkBusy,
+                    enabled = canChange,
                 )
                 if (model.qwdttVkLoggedIn) {
                     TextButton(
                         onClick = { model.logoutQwdttVk() },
-                        enabled = !tunnelBusy && !model.qwdttVkBusy,
+                        enabled = canChange,
                     ) { Text("Выйти") }
                 }
                 Spacer(Modifier.weight(1f))

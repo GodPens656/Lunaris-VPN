@@ -13,31 +13,33 @@ ROOT = Path(__file__).resolve().parents[1]
 REVISION = "1b4277fda92a8364f17315f6651dd28392a90cfc"
 ARCHIVE_SHA256 = "5af8e54438283854768f6a4ddac3637035e74154878902b15a6ee0f5f66ba477"
 SOURCE = f"https://codeload.github.com/ttrroyy/Rawline/zip/{REVISION}"
+TEAMS_VERSION = "1.5.1"
+TEAMS_SOURCE = f"https://codeload.github.com/SpaceNeuroX/proxy-turn-vk-android/zip/refs/tags/v{TEAMS_VERSION}"
+TEAMS_SHA256 = "5975fd90dca78fc21474aa4208547c52ab7b12f6ae62684e6fa68c456abd3a4c"
 ANDROID = ROOT / "app/plugins/lunaris-native/android/src/main"
 
 
-def checked_archive(cache):
-    archive = cache / f"rawline-{REVISION}.zip"
+def checked_archive(archive, url, checksum):
     if not archive.is_file():
-        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as temporary:
+        with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as temporary:
             downloaded = Path(temporary.name)
             try:
-                request = Request(SOURCE, headers={"User-Agent": "Lunaris qWDTT build"})
+                request = Request(url, headers={"User-Agent": "Lunaris qWDTT build"})
                 with urlopen(request, timeout=90) as response:
                     shutil.copyfileobj(response, temporary)
                 temporary.close()
-                verify(downloaded)
+                verify(downloaded, checksum)
                 downloaded.replace(archive)
             finally:
                 temporary.close()
                 downloaded.unlink(missing_ok=True)
-    verify(archive)
+    verify(archive, checksum)
     return archive
 
 
-def verify(path):
+def verify(path, checksum):
     with path.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != ARCHIVE_SHA256:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
             raise SystemExit(f"qWDTT source archive checksum mismatch: {path}")
 
 
@@ -211,10 +213,80 @@ def prepare_tunnel_startup(package):
     )
 
 
+def prepare_teams_source(package):
+    # Keep Rawline's desktop bridge and use the upstream guest provider unchanged.
+    archive = checked_archive(ROOT / f"build/qwdtt/qwdtt-v{TEAMS_VERSION}.zip", TEAMS_SOURCE, TEAMS_SHA256)
+    with zipfile.ZipFile(archive) as source:
+        prefix = f"proxy-turn-vk-android-{TEAMS_VERSION}/go_client/"
+        for name in ("creds_teams.go", "creds_teams_store.go", "creds_teams_test.go"):
+            (package / name).write_bytes(source.read(prefix + name))
+    # Windows exposes ACLs instead of POSIX permission bits.
+    patch_source(package, "creds_teams_test.go", 'import (\n', 'import (\n\t"runtime"\n')
+    patch_source(package, "creds_teams_test.go", 'info.Mode().Perm() != 0o600',
+                 '(runtime.GOOS != "windows" && info.Mode().Perm() != 0o600)')
+    patch_source(
+        package, "vk_account.go", 'if mode != "anonymous" {',
+        'if mode != "anonymous" && mode != vkAuthModeTeams {',
+    )
+    patch_source(
+        package, "bridge_config.go", '\tif len(c.Hashes) == 0 || len(c.Hashes) > 6 {',
+        '\tif c.VKAuthMode == vkAuthModeTeams {\n'
+        '\t\tc.Hashes = []string{teamsLinkPlaceholder}\n'
+        '\t\tc.VKCredsFile, c.VKProfileDir = "", ""\n'
+        '\t}\n'
+        '\tif len(c.Hashes) == 0 || len(c.Hashes) > 6 {',
+    )
+    patch_source(
+        package, "bridge_config.go", '\treturn enterDesktopState(c.DeviceID)',
+        '\tif err := enterDesktopState(c.DeviceID); err != nil {\n'
+        '\t\treturn err\n'
+        '\t}\n'
+        '\tif c.VKAuthMode == vkAuthModeTeams {\n'
+        '\t\tsetTeamsCacheFile("teams_creds.json")\n'
+        '\t}\n'
+        '\treturn nil',
+    )
+    patch_source(
+        package, "creds.go", '\tuser, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)',
+        '\tif getVkAuthMode() == vkAuthModeTeams {\n'
+        '\t\tfresh, err := fetchTeamsCredentials(ctx, link, streamID)\n'
+        '\t\tif err != nil {\n'
+        '\t\t\treturn "", "", nil, err\n'
+        '\t\t}\n'
+        '\t\tfresh.Link = link\n'
+        '\t\tcache.creds = fresh\n'
+        '\t\treturn fresh.Username, fresh.Password, cloneStringSlice(fresh.ServerAddrs), nil\n'
+        '\t}\n'
+        '\tuser, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)',
+    )
+    patch_source(
+        package, "creds.go", '\tc.creds = TurnCredentials{}',
+        '\tc.creds = TurnCredentials{}\n'
+        '\tif getVkAuthMode() == vkAuthModeTeams {\n'
+        '\t\tdropTeamsStored(getCacheID(streamID))\n'
+        '\t}',
+    )
+    patch_source(
+        package, "main.go", '\tnumGroups := (*numW + workersPerGroup - 1) / workersPerGroup',
+        '\tif activeVkAuthMode == vkAuthModeTeams {\n'
+        '\t\tenableTeamsUseTracking()\n'
+        '\t}\n'
+        '\tnumGroups := (*numW + workersPerGroup - 1) / workersPerGroup',
+    )
+    patch_source(
+        package, "session.go", '\tlog.Printf("[ВОРКЕР #%d] [READY]',
+        '\tif getVkAuthMode() == vkAuthModeTeams {\n'
+        '\t\tconfirmTeamsStored(getCacheID(creds.CacheStreamID))\n'
+        '\t}\n'
+        '\tlog.Printf("[ВОРКЕР #%d] [READY]',
+    )
+
+
 def prepare_vk_source(package):
     for source in (ROOT / "scripts/qwdtt_bridge").glob("*.go"):
         shutil.copyfile(source, package / f"lunaris_{source.name}")
     prepare_tunnel_startup(package)
+    prepare_teams_source(package)
     patch_source(
         package, "creds_vkcalls.go",
         'step5URL := fmt.Sprintf(\n'
@@ -267,7 +339,9 @@ def prepare_vk_source(package):
     patch_source(
         package, "bridge_config.go",
         '\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9',
-        '\tif c.VKAuthMode != "account" {\n'
+        '\tif c.VKAuthMode == vkAuthModeTeams {\n'
+        '\t\tc.Workers = max(9, min(c.Workers, 54)) / 9 * 9\n'
+        '\t} else if c.VKAuthMode != "account" {\n'
         '\t\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9\n'
         '\t}',
     )
@@ -279,7 +353,7 @@ def prepare_vk_source(package):
         '\tif c.VKAuthMode == "" {\n'
         '\t\tc.VKAuthMode = "anonymous"\n'
         '\t}\n'
-        '\tif c.VKAuthMode != "anonymous" && c.VKAuthMode != "account" {\n'
+        '\tif c.VKAuthMode != "anonymous" && c.VKAuthMode != "account" && c.VKAuthMode != vkAuthModeTeams {\n'
         '\t\treturn nil, fmt.Errorf("invalid VK auth mode")\n'
         '\t}\n'
         '\tif c.VKAnonPath == "" {\n'
@@ -375,7 +449,7 @@ func init() {
 def build(target, ndk):
     cache = ROOT / "build/qwdtt"
     cache.mkdir(parents=True, exist_ok=True)
-    archive = checked_archive(cache)
+    archive = checked_archive(cache / f"rawline-{REVISION}.zip", SOURCE, ARCHIVE_SHA256)
     env = dict(os.environ, GOOS=target, GOARCH="amd64", CGO_ENABLED="0", GOTOOLCHAIN="local")
     flags = ["-ldflags=-s -w"]
     binary = ROOT / "assets/core/qwdtt.exe"

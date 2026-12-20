@@ -13,17 +13,32 @@ import (
 )
 
 func TestLunarisWorkerRetriesWhenServerReturnsNoConfig(t *testing.T) {
-	testLunarisWorkerRetry(t, false)
+	testLunarisWorkerRetry(t, false, "account")
+}
+
+func TestLunarisTeamsWorkerRetriesWhenServerReturnsNoConfig(t *testing.T) {
+	testLunarisWorkerRetry(t, false, vkAuthModeTeams)
 }
 
 func TestLunarisWorkerUsesAdvertisedDirectPortAfterDTLSTimeout(t *testing.T) {
-	testLunarisWorkerRetry(t, true)
+	testLunarisWorkerRetry(t, true, "account")
 }
 
-func testLunarisWorkerRetry(t *testing.T, useDirectFallback bool) {
+func testLunarisWorkerRetry(t *testing.T, useDirectFallback bool, auth string) {
 	t.Helper()
-	const room, device, password = "lunaris-test-room", "test-device", "test-password"
+	const device, password = "test-device", "test-password"
+	room := "lunaris-test-room"
 	creds := lunarisTestRelay(t)
+	if auth == vkAuthModeTeams {
+		room = teamsLinkPlaceholder
+		reply, err := json.Marshal(map[string]any{"turn_server": map[string]any{
+			"username": creds.User, "credential": creds.Pass, "urls": []string{"turn:" + creds.TurnURLs[0]},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		withFakeSource(t, fakeTeams(t, time.Now(), string(reply)))
+	}
 
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -68,13 +83,16 @@ func testLunarisWorkerRetry(t *testing.T, useDirectFallback bool) {
 	defer cancel()
 	oldMode, oldAuth, oldCancel := desktopBridgeMode, getVkAuthMode(), bridgeCancel
 	desktopBridgeMode, bridgeCancel = true, cancel
-	setVkAuthMode("account")
-	injectTurnCreds(room, creds.User, creds.Pass, creds.TurnURLs)
+	setVkAuthMode(auth)
+	if auth == "account" {
+		injectTurnCreds(room, creds.User, creds.Pass, creds.TurnURLs)
+		defer invalidateInjectedTurnCreds(room)
+	}
 	defer func() {
+		getStreamCache(groupID * 100).invalidate(groupID * 100)
 		lunarisDirectFallbackPort = oldDirectPort
 		desktopBridgeMode, bridgeCancel = oldMode, oldCancel
 		setVkAuthMode(oldAuth)
-		invalidateInjectedTurnCreds(room)
 	}()
 
 	var requests atomic.Int32

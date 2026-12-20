@@ -744,7 +744,7 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
         .is_err());
     for invalid in [
         "qwdtt://config?peer=localhost:0&hashes=test&pass=test",
-        "qwdtt://config?peer=localhost:80&hashes=&pass=test",
+        "qwdtt://config?peer=localhost:80&hashes=invalid%2Fhash&pass=test",
         "qwdtt://config?peer=localhost:80&hashes=test&pass=test&pass=other",
     ] {
         assert!(engine
@@ -915,6 +915,28 @@ async fn subscription_copy_returns_exact_saved_link_without_adding_it_to_snapsho
         .await
         .is_err());
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn qwdtt_teams_import_survives_restart_without_a_vk_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake::default());
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
+        .await
+        .unwrap();
+    let url = "qwdtt://config?peer=192.0.2.1:56000&hashes=&workers=18&pass=private-pass";
+    let state = engine
+        .dispatch("add_subscription", json!({"url":url,"kind":"qwdtt"}))
+        .await
+        .unwrap();
+    assert_eq!(state["profiles"][0]["qwdtt_teams_only"], true);
+    assert!(!state.to_string().contains("private-pass"));
+    engine.shutdown().await.unwrap();
+    drop(engine);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    let profile = &repo.state.profiles[0];
+    assert_eq!(profile.options["hashes"], json!([]));
+    assert_eq!(repo.state.subscriptions[0].url, url);
 }
 
 #[tokio::test]

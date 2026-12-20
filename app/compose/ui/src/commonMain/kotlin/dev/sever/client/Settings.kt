@@ -51,7 +51,7 @@ internal fun LazyListScope.settings(
             if (platform.desktop) {
                 TextSetting(model, "Путь к sing-box (необязательно)", "core_path")
                 TextSetting(model, "Путь к Mihomo (необязательно)", "mihomo_path")
-                Caption("Для режима TUN запустите приложение от имени администратора.")
+                Caption("При первом подключении через TUN или zapret 2 Windows запросит разрешение на установку общей службы Lunaris.")
             }
         }
     }

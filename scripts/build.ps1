@@ -3,7 +3,8 @@ param(
     [string]$BuildDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'lunaris-compose-release'),
     [string]$Gradle,
     [string]$InnoSetup,
-    [switch]$UsePreparedCores
+    [switch]$UsePreparedCores,
+    [string]$OutputDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,9 +55,19 @@ try {
     $cargoTarget = Join-Path $BuildDir 'rust'
     $tasks = @()
     if ($windows) {
-        & cargo rustc --locked --manifest-path $manifest --target-dir $cargoTarget --features compose --release --lib --crate-type cdylib
-        Check-Step 'Windows Rust backend'
         $resources = Join-Path $project 'ui/build/installer-resources/common'
+        & cargo build --locked --manifest-path $manifest --target-dir $cargoTarget --release --bin lunaris-service
+        Check-Step 'Windows service'
+        $service = Join-Path $cargoTarget 'release/lunaris-service.exe'
+        Copy-Item -LiteralPath $service -Destination (Join-Path $resources 'assets')
+        $previousHash = $env:LUNARIS_SERVICE_SHA256
+        try {
+            $env:LUNARIS_SERVICE_SHA256 = (Get-FileHash -LiteralPath $service -Algorithm SHA256).Hash
+            & cargo rustc --locked --manifest-path $manifest --target-dir $cargoTarget --features compose --release --lib --crate-type cdylib
+            Check-Step 'Windows Rust backend'
+        } finally {
+            $env:LUNARIS_SERVICE_SHA256 = $previousHash
+        }
         Copy-Item -LiteralPath (Join-Path $cargoTarget 'release/lunaris_backend.dll') -Destination $resources
         $tasks += ':ui:packageMsi'
     }
@@ -76,7 +87,8 @@ try {
 
     & $Gradle -p $project @tasks --console=plain
     Check-Step 'Gradle release'
-    $dist = New-Item -ItemType Directory -Force (Join-Path $root 'dist')
+    if (-not $OutputDir) { $OutputDir = Join-Path $root 'dist' }
+    $dist = New-Item -ItemType Directory -Force $OutputDir
     $outputs = @()
     if ($windows) {
         $msi = Get-ChildItem -LiteralPath (Join-Path $project 'ui/build/compose/binaries/main/msi') -Filter "*$version.msi" |

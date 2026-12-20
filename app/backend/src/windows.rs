@@ -34,6 +34,7 @@ use winreg::{enums::*, RegKey};
 
 #[cfg(feature = "compose")]
 mod compose_window;
+pub mod service;
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -472,6 +473,7 @@ enum CoreApi {
 }
 
 struct Session {
+    privileged: Option<service::Lease>,
     children: Vec<Child>,
     job: Option<Job>,
     paths: Vec<PathBuf>,
@@ -485,6 +487,7 @@ struct Session {
 impl Session {
     fn new(directory: &Path, probe: bool) -> Self {
         Self {
+            privileged: None,
             children: Vec::new(),
             job: None,
             paths: Vec::new(),
@@ -498,6 +501,9 @@ impl Session {
     }
     async fn stop(&mut self) -> Result<()> {
         self.http_check_proxy.send_replace(None);
+        if let Some(lease) = self.privileged.take() {
+            lease.stop().await;
+        }
         if let Some(CoreApi::FlClash(mut core)) = self.api.take() {
             core.stop().await;
             drop(core);
@@ -589,9 +595,8 @@ impl Session {
         Ok(())
     }
     fn alive(&mut self) -> bool {
-        self.children
-            .iter_mut()
-            .all(|c| matches!(c.try_wait(), Ok(None)))
+        self.privileged.as_mut().is_none_or(service::Lease::alive)
+            && self.children.iter_mut().all(|c| matches!(c.try_wait(), Ok(None)))
     }
     async fn traffic(&mut self) -> Result<Stats> {
         if !self.alive() {
@@ -675,6 +680,7 @@ fn read_core_output(
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.privileged.take();
         self.api.take();
         self.job.take();
         for child in &mut self.children {
@@ -795,9 +801,6 @@ impl WindowsHost {
             .then(|| free_port(&[settings.mixed_port, settings.api_port]))
             .transpose()?;
         let config = config::xray_desktop(profile, settings, hosts, verify_port)?;
-        if settings.mode == "tun" && !exe.with_file_name("wintun.dll").is_file() {
-            return Err("Для TUN в режиме Xray нужен wintun.dll из комплекта ядер.".into());
-        }
         check_xray(exe, &self.log).await?;
         let path = session.config(&self.directory, "xray", &config, &self.log)?;
         let path = path.to_string_lossy();
@@ -913,22 +916,23 @@ impl WindowsHost {
         config["probe_only"] = json!(self.probe);
         config["listen"] = json!(format!("127.0.0.1:{udp_port}"));
         config["socks"] = json!(format!("127.0.0.1:{socks_port}"));
-        if settings.qwdtt_vk_auth {
+        let auth = qwdtt::auth_mode(profile, settings);
+        if auth == "account" {
             config["vk_profile_dir"] = json!(self.qwdtt_vk_profile_dir().to_string_lossy());
         }
         let path = session.config(&self.directory, "qwdtt", &config, &self.log)?;
         if !self.probe {
-            self.log_qwdtt(if settings.qwdtt_vk_auth {
-                "qWDTT: запускаем ядро с входом через аккаунт VK."
-            } else {
-                "qWDTT: запускаем ядро с анонимным входом в звонок VK."
+            self.log_qwdtt(match auth {
+                "teams" => "qWDTT: запускаем ядро с гостевым входом через VK Teams.",
+                "account" => "qWDTT: запускаем ядро с входом через аккаунт VK.",
+                _ => "qWDTT: запускаем ядро с анонимным входом в звонок VK.",
             });
         }
         let mut diagnostics = session
             .spawn(&exe, &["-config", &path.to_string_lossy()], &self.log)
             .await?
             .ok_or("Не удалось отследить запуск qWDTT.")?;
-        let startup_timeout = if settings.qwdtt_vk_auth && !self.probe {
+        let startup_timeout = if auth == "account" && !self.probe {
             Duration::from_secs(310)
         } else {
             qwdtt::STARTUP_TIMEOUT
@@ -970,17 +974,12 @@ impl WindowsHost {
             .zapret
             .as_ref()
             .ok_or("Ядро zapret 2 отсутствует в комплекте приложения.")?;
-        if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0 {
-            return Err("Для zapret 2 запустите Lunaris от имени администратора.".into());
-        }
-        let mut process = command(bundle.bin.join("winws2.exe"));
-        process.current_dir(&bundle.bin).args(bundle.args(profile)?);
-        session.job = Some(Job::new()?);
-        session.spawn_command(process, false, &self.log)?;
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        if !session.alive() {
-            return Err("Не удалось запустить стратегию zapret 2. Подробности в журнале.".into());
-        }
+        bundle.args(profile)?;
+        let strategy = profile.outbound["strategy"]
+            .as_str()
+            .ok_or("Не выбрана стратегия zapret 2.")?;
+        session.privileged =
+            Some(service::zapret(&self.assets, strategy, session.proxy.is_some()).await?);
         session.api = Some(CoreApi::Zapret);
         Ok(())
     }
@@ -1022,6 +1021,7 @@ impl WindowsHost {
             session.state.status = "connected".into();
             return Ok(session.state.clone());
         }
+        let connection_settings = settings;
         let mut settings = settings.clone();
         let qwdtt = p.protocol() == "qwdtt";
         if qwdtt {
@@ -1047,9 +1047,6 @@ impl WindowsHost {
                 "Ядро не найдено. Проверьте комплект приложения или путь в настройках.".into(),
             );
         }
-        if s.mode == "tun" && unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0 {
-            return Err("TUN требует запуска приложения от имени администратора.".into());
-        }
         let a = std::net::TcpListener::bind(("127.0.0.1", s.mixed_port))
             .map_err(|_| "Локальный порт занят. Измените порты в настройках.")?;
         if !flclash {
@@ -1062,16 +1059,20 @@ impl WindowsHost {
         } else {
             None
         };
+        // The adapter runs separately. Keep the original mode for WinINET and
+        // bootstrap resolution, but never start a second TUN in a user core.
+        settings.mode = "proxy".into();
+        let s = &settings;
         restrict(&self.directory).await?;
         session.job = Some(Job::new()?);
         if s.core == "xray" {
             self.start_xray(session, &exe, p, s, hosts.as_ref()).await?;
-            return self.connected(session, s);
+            return self.connected(session, connection_settings);
         }
         if flclash {
             self.start_flclash(session, &exe, p, s, hosts.as_ref())
                 .await?;
-            return self.connected(session, s);
+            return self.connected(session, connection_settings);
         }
         let version = checked(&exe, &[if mihomo { "-v" } else { "version" }], &self.log).await?;
         if if mihomo {
@@ -1211,7 +1212,7 @@ impl WindowsHost {
             base: api,
             secret,
         });
-        let state = self.connected(session, s)?;
+        let state = self.connected(session, connection_settings)?;
         if qwdtt && !self.probe {
             self.log_qwdtt("qWDTT: подключение установлено.");
         }
@@ -1386,6 +1387,9 @@ mod http_check_tests {
 
 #[async_trait]
 impl Host for WindowsHost {
+    async fn prepare_zapret_selection(&self) -> Result<()> {
+        service::prepare(&self.assets, true).await.map(|_| ())
+    }
     fn builtin_profiles(&self) -> Vec<Profile> {
         self.zapret
             .as_ref()
@@ -1414,9 +1418,21 @@ impl Host for WindowsHost {
         let _probe = self.zapret_probe.lock().await;
         let mut session = self.session.lock().await;
         session.stop().await?;
-        let start = self.start(&mut session, p, s);
+        let start = async {
+            if s.mode != "tun" || p.protocol() == zapret::SOURCE {
+                return self.start(&mut session, p, s).await;
+            }
+            s.validate()?;
+            let pid = service::prepare(&self.assets, !self.probe).await?;
+            // Keep subscription data, custom executables and core APIs unprivileged.
+            // The service only routes the adapter to this session's local SOCKS port.
+            let state = self.start(&mut session, p, s).await?;
+            session.privileged =
+                Some(service::tunnel(pid, s, &session.children, p.protocol() == "qwdtt").await?);
+            Ok(state)
+        };
         let result = if p.protocol() == "qwdtt" {
-            let timeout = if s.qwdtt_vk_auth {
+            let timeout = if qwdtt::auth_mode(p, s) == "account" {
                 Duration::from_secs(340)
             } else {
                 qwdtt::STARTUP_TIMEOUT + Duration::from_secs(45)

@@ -38,6 +38,9 @@ var (
 )
 
 func lunarisVKFailure(err error) string {
+	if getVkAuthMode() == vkAuthModeTeams {
+		return "teams_unavailable"
+	}
 	if call, ok := asCallUnavailableError(err); ok {
 		switch call.Code {
 		case 951:

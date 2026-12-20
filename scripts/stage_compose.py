@@ -1,5 +1,6 @@
 """Stage release inputs in an ASCII path for the Android NDK and jpackage."""
 import argparse
+import hashlib
 from math import hypot
 from pathlib import Path
 import shutil
@@ -55,6 +56,12 @@ def stage(output: Path, target: str):
         for relative in ("core", "licenses"):
             shutil.copytree(ROOT / "assets" / relative, resources / "assets" / relative, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns(".gitkeep"))
+        manifest = ROOT / "app/backend/src/windows/service-files.sha256"
+        for line in manifest.read_text(encoding="ascii").splitlines():
+            expected, name = line.split("  ", 1)
+            with (resources / "assets/core" / name).open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != expected:
+                    raise SystemExit(f"Windows service payload checksum mismatch: {name}")
         shutil.copy2(ROOT / "LICENSE", resources / "assets/licenses/Lunaris-LICENSE")
         brand = output / "app/compose/ui/src/commonMain/composeResources/drawable/lunaris_brand.png"
         stage_windows_branding(resources, brand)
