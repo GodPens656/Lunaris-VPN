@@ -931,11 +931,23 @@ async fn qwdtt_teams_import_survives_restart_without_a_vk_call() {
         .unwrap();
     assert_eq!(state["profiles"][0]["qwdtt_teams_only"], true);
     assert!(!state.to_string().contains("private-pass"));
+    assert_eq!(state["settings"]["qwdtt_teams_obfs"], "profile");
+    assert!(engine
+        .dispatch("settings", json!({"qwdtt_teams_obfs":"bad"}))
+        .await
+        .is_err());
+    engine
+        .dispatch("settings", json!({"qwdtt_teams_obfs":"unified"}))
+        .await
+        .unwrap();
     engine.shutdown().await.unwrap();
     drop(engine);
     let repo = Repository::open(dir.path().into(), host).await.unwrap();
     let profile = &repo.state.profiles[0];
     assert_eq!(profile.options["hashes"], json!([]));
+    let config = config::android(profile, &repo.state.settings, "api", "bridge").unwrap();
+    assert_eq!(config["sever_qwdtt"]["obfs"], "unified");
+    assert_eq!(config["sever_qwdtt"]["vk_auth_mode"], "teams");
     assert_eq!(repo.state.subscriptions[0].url, url);
 }
 

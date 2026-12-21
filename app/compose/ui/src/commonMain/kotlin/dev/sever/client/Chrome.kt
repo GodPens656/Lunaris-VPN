@@ -106,10 +106,10 @@ internal data class Chrome(
         dark -> Color(0xFF172622)
         else -> Color.White
     }
-    val panel = if (glass) solidPanel.copy(alpha = if (dark) 0.60f else 0.56f) else solidPanel
+    val panel = if (glass) solidPanel.copy(alpha = if (dark) 0.79f else 0.76f) else solidPanel
     val field = when {
         violet && glass && dark -> Color(0x33A7ABED)
-        glass && dark -> accent.copy(alpha = 0.17f)
+        glass && dark -> lerp(solidPanel, ink, 0.09f).copy(alpha = 0.94f)
         glass -> Color(0xAEFFFFFF)
         violet && dark -> Color(0xFF30344B)
         violet -> Color(0xFFFFFBFF)
@@ -126,9 +126,14 @@ internal data class Chrome(
     val lens = if (violet) {
         if (dark) Color(0x80524591) else Color(0xBFD9D3FF)
     } else lerp(base, accent, if (dark) 0.35f else 0.16f)
-    val accentInk = if (dark) accent else lerp(accent, ink, 0.22f)
+    val accentInk = when {
+        dark && accent.luminance() < 0.36f -> lerp(accent, Color.White, 0.55f)
+        !dark && accent.luminance() > 0.35f -> lerp(accent, ink, 0.67f)
+        dark -> accent
+        else -> lerp(accent, ink, 0.22f)
+    }
     val primary = if (violet && dark) lerp(accent, Color(0xFF392A65), 0.48f) else accent
-    val onPrimary = if (theme != "glass" && dark) Color(0xFF08251B) else Color.White
+    val onPrimary = if (primary.luminance() > 0.18f) Color(0xFF071915) else Color.White
 
     fun scheme(): ColorScheme {
         val scheme = if (dark) darkColorScheme() else lightColorScheme()
@@ -207,6 +212,9 @@ internal enum class Glyph(vararg val paths: String, val filledPaths: IntRange = 
         filledPaths = 0..0),
     Moon("M20.8 13A9 9 0 0 1 11 3.2 9 9 0 1 0 20.8 13Z"),
     Tray("M12 3v11m-4-4 4 4 4-4 M4 15v5h16v-5"),
+    Globe("M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20Z M2 12h20 M12 2c-6 5-6 15 0 20 6-5 6-15 0-20Z"),
+    Search("M10 3a7 7 0 1 0 0 14 7 7 0 1 0 0-14Z M15 15l6 6"),
+    Close("M6 6l12 12M18 6 6 18"),
     Plus("M12 5v14 M5 12h14"),
     Minus("M5 12h14"),
     Refresh("M20 7v5h-5 M4 17v-5h5 M6 7a7 7 0 0 1 12-1l2 3 M4 15l2 3a7 7 0 0 0 12-1"),
@@ -249,6 +257,7 @@ internal fun ChromeSurface(
     color: Color = LocalChrome.current.panel,
     brush: Brush? = null,
     border: Color = LocalChrome.current.line,
+    highlights: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val look = LocalChrome.current
@@ -256,17 +265,17 @@ internal fun ChromeSurface(
     val frosted = look.effect == GlassEffect.Full && color == look.panel
     val backdrop = if (frosted) LocalGlassBackdrop.current else null
     val tint = if (frosted && backdrop == null) lerp(color, look.base, 0.39f) else color
-    val finish = brush ?: if (look.glass) null else remember(look) {
+    val finish = brush ?: if (look.glass || !highlights) null else remember(look) {
         Brush.linearGradient(listOf(look.shine.copy(alpha = if (look.dark) 0.09f else 0.19f),
             Color.Transparent, look.accent.copy(alpha = 0.04f)))
     }
     val clipped = modifier.clip(shape)
     val surface = if (backdrop == null) clipped else clipped.frostedBackdrop(backdrop)
     Box(surface.background(tint).border(1.dp, border, shape)) {
-        if (finish != null || look.glass) {
+        if (finish != null || (look.glass && highlights)) {
             var overlay = Modifier.matchParentSize()
             if (finish != null) overlay = overlay.background(finish)
-            if (look.glass) overlay = overlay.glassHighlights(radius, look)
+            if (look.glass && highlights) overlay = overlay.glassHighlights(radius, look)
             Box(overlay)
         }
         content()
@@ -366,15 +375,15 @@ internal fun ChromeButton(
     ChromeSurface(
         modifier, radius = if (look.glass) 14.dp else 11.dp,
         color = if (primary) look.primary.copy(alpha = if (enabled) 1f else 0.45f) else look.field,
-        brush = if (look.glass) Brush.linearGradient(listOf(look.shine.copy(alpha = 0.24f), Color.Transparent)) else null,
+        highlights = !primary,
         border = if (primary) Color.Transparent else look.line,
     ) {
         Row(Modifier.chromeClick(enabled = enabled, role = Role.Button, onClick = action)
-            .heightIn(min = 40.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+            .heightIn(min = 42.dp).padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             val ink = color.copy(alpha = if (enabled) 1f else 0.48f)
             if (glyph != null) LineIcon(glyph, 16.dp, ink)
-            Text(text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ink,
+            Text(text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = ink,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -407,8 +416,8 @@ internal fun ChromeBadge(text: String) {
 @Composable
 internal fun ChromeRadio(selected: Boolean) {
     val look = LocalChrome.current
-    val ring by animateDpAsState(if (selected) 5.dp else 1.dp, spring(stiffness = 650f))
-    Box(Modifier.size(16.dp).border(ring, if (selected) look.accentInk else look.line, CircleShape))
+    val ring by animateDpAsState(if (selected) 5.dp else 1.5.dp, spring(stiffness = 650f))
+    Box(Modifier.size(16.dp).border(ring, if (selected) look.accentInk else look.muted.copy(alpha = 0.65f), CircleShape))
 }
 
 @Composable
@@ -454,6 +463,7 @@ internal fun ServerName(
 internal fun ChromeField(
     value: String, change: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier,
     minLines: Int = 1, maxLines: Int = 1, invalid: Boolean = false, keyboard: KeyboardOptions = KeyboardOptions.Default,
+    search: Boolean = false,
 ) {
     val look = LocalChrome.current
     val interactions = remember { MutableInteractionSource() }
@@ -465,14 +475,28 @@ internal fun ChromeField(
     }
     val fontFamily = LocalTextStyle.current.fontFamily
     ChromeSurface(modifier.fillMaxWidth(), radius = 12.dp, color = look.field, border = color) {
-        BasicTextField(value, change, Modifier.fillMaxWidth().heightIn(min = 40.dp),
+        BasicTextField(value, change, Modifier.fillMaxWidth().heightIn(min = 42.dp)
+            .semantics { if (placeholder.isNotBlank()) contentDescription = placeholder },
             textStyle = TextStyle(color = look.ink, fontSize = 13.sp, lineHeight = 19.sp, fontFamily = fontFamily),
             cursorBrush = SolidColor(look.accentInk), singleLine = maxLines == 1, minLines = minLines, maxLines = maxLines,
             interactionSource = interactions, keyboardOptions = keyboard, decorationBox = { field ->
-                Box(Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
-                    contentAlignment = if (maxLines == 1) Alignment.CenterStart else Alignment.TopStart) {
-                    if (value.isEmpty() && placeholder.isNotEmpty()) Text(placeholder, fontSize = 13.sp, color = look.muted)
-                    field()
+                Row(Modifier.padding(start = 11.dp, end = if (search && value.isNotEmpty()) 0.dp else 11.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (search) LineIcon(Glyph.Search, 18.dp, look.muted)
+                    Box(Modifier.weight(1f).padding(vertical = 9.dp),
+                        contentAlignment = if (maxLines == 1) Alignment.CenterStart else Alignment.TopStart) {
+                        if (value.isEmpty() && placeholder.isNotEmpty()) {
+                            Text(placeholder, fontSize = 13.sp, color = look.muted,
+                                maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+                        }
+                        field()
+                    }
+                    if (search && value.isNotEmpty()) {
+                        Box(Modifier.size(42.dp).semantics { contentDescription = "Очистить поиск" }
+                            .chromeClick(role = Role.Button) { change("") }, contentAlignment = Alignment.Center) {
+                            LineIcon(Glyph.Close, 18.dp, look.muted)
+                        }
+                    }
                 }
             })
     }
@@ -486,48 +510,28 @@ internal fun PowerOrb(
     val look = LocalChrome.current
     val connected = status == "connected"
     val switching = status == "connecting" || status == "disconnecting"
-    val failed = caption != null && status == "error"
-    val hue = when {
-        failed -> MaterialTheme.colorScheme.error
-        switching -> Color(0xFFC58120)
-        connected && look.glass -> Color(0xFF208273)
-        connected -> look.primary
-        else -> look.muted
-    }
-    val glow = if (switching) {
+    val failed = status == "error"
+    val hue = connectionTone(status)
+    val glow = if (switching && LocalScreenTransitions.current) {
         val pulse = rememberInfiniteTransition().animateFloat(0.24f, 0.68f,
             infiniteRepeatable(tween(850, easing = FastOutSlowInEasing), RepeatMode.Reverse))
         pulse.value
-    } else if (connected) 0.85f else 0.12f
+    } else if (connected || switching) 0.85f else 0.12f
     val shape = CircleShape
     val fill = when {
-        connected -> {
-            val accentDarkness = (1f - hue.luminance() / 0.12f).coerceIn(0f, 1f)
-            lerp(hue, Color.White, 0.30f + 0.34f * accentDarkness)
-        }
-        switching -> look.field
-        look.dark -> lerp(look.base, Color.Black, 0.24f)
-        else -> lerp(look.base, look.ink, 0.73f)
+        connected -> if (look.dark) Color(0xFF54E5BD) else Color(0xFF08745C)
+        switching -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFFFFE6B4)
+        else -> look.popup.copy(alpha = 1f)
     }
-    val face = when {
-        switching && look.glass -> {
-            val tint = hue.copy(alpha = if (look.dark) 0.49f else 0.31f)
-            Brush.linearGradient(listOf(look.shine, tint, look.panel))
-        }
-        connected && look.glass -> Brush.linearGradient(
-            listOf(lerp(fill, Color.White, 0.18f), fill.copy(alpha = 0.88f))
-        )
-        else -> SolidColor(fill)
-    }
+    val face = Brush.verticalGradient(listOf(lerp(fill, Color.White, if (look.dark) 0.08f else 0.13f), fill))
     val halo = if (connected) fill else hue
     Box(modifier.size(size + 42.dp), contentAlignment = Alignment.Center) {
-        if (look.glass || connected || switching || failed) {
-            Box(Modifier.fillMaxSize().border(1.dp, halo.copy(alpha = 0.20f * glow + 0.08f), shape))
-            Box(Modifier.size(size + 23.dp).background(halo.copy(alpha = 0.15f * glow), shape)
-                .border(1.dp, halo.copy(alpha = 0.25f * glow), shape))
-        }
+        Box(Modifier.fillMaxSize().background(halo.copy(alpha = 0.12f * glow), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.45f), shape))
+        Box(Modifier.size(size + 22.dp).background(Color.White.copy(alpha = 0.25f), shape)
+            .border(1.dp, Color.White.copy(alpha = 0.64f), shape))
         val name = if (connected || switching) "Отключить VPN" else "Подключить VPN"
-        ChromeSurface(Modifier.size(size), radius = size / 2, brush = face,
+        ChromeSurface(Modifier.size(size), radius = size / 2, brush = face, highlights = false,
             border = if (look.glass) look.shine else look.line) {
             Box(Modifier.fillMaxSize().semantics {
                 contentDescription = name
@@ -535,15 +539,25 @@ internal fun PowerOrb(
             }
                 .chromeClick(enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
                 val ink = when {
-                    switching -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFF7E4B08)
-                    failed -> lerp(hue, Color.White, 0.30f)
-                    connected -> if (fill.luminance() > 0.18f) Color.Black else Color.White
-                    look.dark -> look.muted
-                    else -> look.base
+                    switching -> Color(0xFF754600)
+                    failed -> hue
+                    connected -> if (look.dark) Color(0xFF073929) else Color.White
+                    else -> look.ink
                 }
-                LineIcon(Glyph.Power, 44.dp, ink.copy(alpha = if (enabled || switching) 1f else 0.59f))
+                LineIcon(Glyph.Power, (size * 0.41f).coerceAtMost(62.dp), ink.copy(alpha = if (enabled || switching) 1f else 0.42f))
             }
         }
+    }
+}
+
+@Composable
+internal fun connectionTone(status: String?): Color {
+    val look = LocalChrome.current
+    return when (status) {
+        "connected" -> if (look.dark) Color(0xFF6DDFB6) else Color(0xFF08745C)
+        "connecting", "disconnecting" -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFF895104)
+        "error" -> MaterialTheme.colorScheme.error
+        else -> look.muted
     }
 }
 
@@ -551,12 +565,7 @@ internal fun PowerOrb(
 internal fun MiniPowerButton(status: String?, caption: String, enabled: Boolean, action: () -> Unit, size: Dp) {
     val look = LocalChrome.current
     val switching = status == "connecting" || status == "disconnecting"
-    val tone = when (status) {
-        "connected" -> if (look.dark) Color(0xFF6DDFB6) else Color(0xFF116B51)
-        "connecting", "disconnecting" -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFF7E4B08)
-        "error" -> MaterialTheme.colorScheme.error
-        else -> look.muted
-    }
+    val tone = connectionTone(status)
     val active = status == "connected" || switching || status == "error"
     val name = if (status == "connected" || switching) "Отключить VPN" else "Подключить VPN"
     ChromeSurface(Modifier.size(size), radius = size / 2,

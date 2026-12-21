@@ -1,5 +1,10 @@
 # Lunaris client
 
+**1.1.0** — обновлён интерфейс Windows и Android. На главном экране видны
+состояние VPN и статистика сеанса. Нажмите на текущий сервер, чтобы выбрать
+другой. В настройках появились пояснения, а в подписках с лимитом трафика
+теперь видна шкала расхода.
+
 В разделе **Настройки → Серверы** можно задать интервал автоподбора от 1 до
 10 080 минут. По умолчанию каждые 10 минут при включённом автоподборе и
 активном VPN приложение проверяет серверы выбранного источника с учётом
@@ -63,6 +68,17 @@ Lunaris автоматически подключается через **VK Team
 **VK Teams** на главном экране до подключения. Выключите переключатель, чтобы
 вернуться к прежнему способу входа. VK Teams использует от 9 до 54 потоков
 группами по 9.
+
+В **Настройки → Подключение → Маскировка qWDTT · VK Teams** выберите **Аудио**,
+**Видео** или **Микс**. В режиме **Микс** совместимый сервер позволяет разделять
+аудио и видео на два потока. По умолчанию действует режим **Из профиля**.
+Если в ссылке режим не указан, используется **Аудио**. Изменения применяются
+при следующем подключении через VK Teams.
+
+Если сервер сообщает о лимите устройств, проверьте привязки профиля.
+Lunaris и исходный клиент qWDTT могут занимать разные места даже на одном
+устройстве. Для переноса можно отвязать прежний клиент в qWDTT или попросить
+администратора добавить место.
 
 Ядро qWDTT входит в сборки Windows x64 и Android ARM64. Сборка ядра требует Go 1.27.
 
@@ -207,11 +223,11 @@ GitHub API и отсутствие релизов не мешают запуск
 
 ## Готовые сборки
 
-Готовые файлы версии 1.0.1:
+Сборка версии 1.1.0 создаёт следующие файлы в `dist`.
 
-- `dist/LunarisClient-1.0.1-windows-x64.exe` — установщик Windows x64.
-- `dist/LunarisClient-1.0.1-arm64.apk` — Android ARM64, versionCode **37**.
-- `dist/SHA256SUMS-1.0.1.txt` — контрольные суммы.
+- `dist/LunarisClient-1.1.0-windows-x64.exe` — установщик Windows x64.
+- `dist/LunarisClient-1.1.0-arm64.apk` — Android ARM64, versionCode **40**.
+- `dist/SHA256SUMS-1.1.0.txt` — контрольные суммы.
 
 При первом подключении через TUN или zapret 2 подтвердите установку **Lunaris Service**
 в окне Windows. Одного подтверждения достаточно для обоих режимов, в том числе
@@ -250,7 +266,11 @@ UTF-8 и `base64:` ([формат метаданных](https://www.happ.su/main
 не более 72 часов, и сообщения об истёкших подписках. Число оставшихся дней
 округляется вверх; состояние пересчитывается при открытом приложении.
 
-## Сборка 1.0.1
+## Сборка Windows и Android
+
+Запускайте команды в PowerShell из корня репозитория.
+
+### Первая сборка
 
 Нужны JDK 17, Rust stable MSVC, Go 1.27+, Visual Studio C++ Build Tools и Python 3.13.
 Для Android установите SDK 36, NDK 28.2 и Rust target `aarch64-linux-android`.
@@ -263,8 +283,61 @@ rustup target add aarch64-linux-android
 ./scripts/build.ps1 -Target all
 ```
 
-`-Target windows` или `-Target apk` собирает одну платформу. Инструменты
-проверяют SHA-256 ядер и переносят сборку в отдельный каталог с ASCII-путём.
+### Повторная сборка с готовыми ядрами
+
+Если Rust, WiX и Inno Setup установлены локально в `build\compose-tools`,
+подготовьте окружение один раз в текущем окне PowerShell. Если они уже
+доступны в `PATH`, этот блок можно пропустить.
+
+```powershell
+$tools = (Resolve-Path .\build\compose-tools).Path
+$env:Path = "$tools\rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;$tools\wix;$tools\inno-6.7.2;$env:Path"
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:NDK_HOME = "$env:ANDROID_HOME\ndk\28.2.13676358"
+```
+
+Для нового выпуска задайте одинаковую версию в `app/compose/gradle.properties`
+(`lunaris.version`), `app/backend/Cargo.toml` и блоке `lunaris-backend` в
+`app/backend/Cargo.lock`. Увеличьте `lunaris.androidVersionCode` относительно
+предыдущего APK. Для повторной сборки той же версии эти правки не нужны.
+
+Выберите одну из трёх команд сборки. Скрипт копирует исходники во временный
+каталог с ASCII-путём. Для каждой версии используется отдельный каталог.
+
+```powershell
+$version = (Get-Content .\app\compose\gradle.properties -Raw | ConvertFrom-StringData).'lunaris.version'
+$buildDir = Join-Path $env:TEMP "lunaris-compose-$version"
+
+# Обе платформы
+.\scripts\build.ps1 -Target all -UsePreparedCores -BuildDir $buildDir
+
+# Только Android ARM64
+.\scripts\build.ps1 -Target apk -UsePreparedCores -BuildDir $buildDir
+
+# Только установщик Windows x64
+.\scripts\build.ps1 -Target windows -UsePreparedCores -BuildDir $buildDir
+```
+
+Если изменились исходники или версии сетевых ядер, уберите `-UsePreparedCores`,
+чтобы скрипт заново подготовил их. При изменении состава файлов используйте
+новый пустой каталог `-BuildDir`, чтобы исключить старые файлы.
+
+Проект подписывает APK ключом Android `debug` даже при сборке `release`.
+Для обновления поверх предыдущего APK сохраните прежний ключ подписи.
+
+### Проверка результата
+
+В том же окне PowerShell сверьте файлы с контрольными суммами из `dist`.
+
+```powershell
+Get-Content ".\dist\SHA256SUMS-$version.txt" -ErrorAction Stop | ForEach-Object {
+    $expected, $name = $_ -split '  ', 2
+    $actual = (Get-FileHash -LiteralPath (Join-Path .\dist $name) -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($actual -ne $expected) { throw "Неверная контрольная сумма $name" }
+    Write-Output "OK $name"
+}
+```
+
 После установки приложение можно запустить из меню «Пуск» или через `scripts/run.ps1`.
 Мастер обновляет обнаруженную установку в её текущей папке. Папку зашифрованного хранилища и настроек оформления можно указать отдельно. При смене папки мастер копирует эти файлы и сохраняет оригиналы.
 `LUNARIS_DATA_DIR` задаёт отдельное тестовое хранилище и отключает регистрацию

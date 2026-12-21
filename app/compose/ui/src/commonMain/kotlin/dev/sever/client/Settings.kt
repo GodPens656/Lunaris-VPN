@@ -7,7 +7,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -17,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -29,16 +33,18 @@ internal fun LazyListScope.settings(
     model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, openAppearance: () -> Unit,
 ) {
     item("appearance") {
-        SettingsPanel("Кастомизация", Glyph.Moon, openAppearance, Glyph.Arrow)
+        SettingsPanel("Кастомизация", Glyph.Moon, "Тема, обои, шрифт и навигация", openAppearance, Glyph.Arrow)
     }
     item("connection") {
-        SettingsSection("Подключение", Glyph.Shield) {
+        SettingsSection("Подключение", Glyph.Shield, "Ядро, IPv6 и проверка соединения") {
             if (platform.desktop) SettingPicker(model, "Режим", "mode", connectionModes)
             val cores = listOf("sing-box" to "sing-box / Xray", "mihomo" to "Mihomo")
             SettingPicker(model, "Ядро", "core", if (platform.desktop) cores + ("xray" to "Xray") else cores)
             SettingPicker(model, "Тип подключения qWDTT", "qwdtt_mode",
                 listOf("auto" to "Автоматически", "wg" to "WG · WireGuard", "raw" to "Raw"))
-            Caption("Применяется при следующем подключении qWDTT.")
+            SettingPicker(model, "Маскировка qWDTT · VK Teams", "qwdtt_teams_obfs",
+                listOf("profile" to "Из профиля", "audio" to "Аудио", "video" to "Видео", "unified" to "Микс"))
+            Caption("Изменения вступят в силу при следующем подключении qWDTT.")
             if (platform.desktop) {
                 TextSetting(model, "Порт прокси", "mixed_port", numeric = true)
                 TextSetting(model, "Порт управления", "api_port", numeric = true)
@@ -56,7 +62,7 @@ internal fun LazyListScope.settings(
         }
     }
     item("routing") {
-        SettingsSection("Маршрутизация", Glyph.Routing) {
+        SettingsSection("Маршрутизация", Glyph.Routing, "Домены, которые открываются без VPN") {
             Toggle(model, "Напрямую для доменов .ru, .su и .рф", "bypass_russian_domains")
             var entry by rememberSaveable { mutableStateOf(model.settings.strings("bypass_domains").joinToString("\n")) }
             Caption("Свои домены в обход VPN")
@@ -69,7 +75,7 @@ internal fun LazyListScope.settings(
         }
     }
     item("servers") {
-        SettingsSection("Серверы", Glyph.Servers) {
+        SettingsSection("Серверы", Glyph.Servers, "Автоподбор, сортировка и исключения") {
             Toggle(model, "Автоподбор VPN-сервера", "auto_server")
             Toggle(model, "Не сменять автовыбранный сервер, если он работает", "keep_working_auto_server")
             TextSetting(model, "Интервал автоподбора, минуты", "auto_server_minutes", numeric = true,
@@ -84,13 +90,13 @@ internal fun LazyListScope.settings(
         }
     }
     if (platform.desktop) item("tray") {
-        SettingsSection("Окно и трей", Glyph.Tray) {
+        SettingsSection("Окно и трей", Glyph.Tray, "Сворачивание и закрытие окна") {
             Toggle(model, "Сворачивать в трей", "minimize_to_tray")
             Toggle(model, "Оставлять в трее при закрытии окна", "close_to_tray")
         }
     }
     item("dns") {
-        SettingsSection("DNS", Glyph.Servers) {
+        SettingsSection("DNS", Glyph.Globe, "Выбор сервиса, протокол и Bootstrap DNS") {
             val cloudflare = model.settings.flag("cloudflare_dns")
             val automatic = model.settings.flag("auto_dns")
             val presets = state.objects("dns_presets").filter { cloudflare || it.text("id") != "cloudflare" }.map { entry ->
@@ -133,27 +139,26 @@ internal fun LazyListScope.settings(
         }
     }
     item("subscription-updates") {
-        SettingsSection("Обновление подписок", Glyph.Link) {
+        SettingsSection("Обновление подписок", Glyph.Link, "При запуске и по расписанию") {
             Toggle(model, "Обновлять подписки при запуске", "update_on_start")
             TextSetting(model, "Интервал обновления подписок, минуты", "update_minutes", numeric = true,
                 help = "0 отключает автоматическое обновление.")
         }
     }
     item("app-updates") {
-        SettingsSection("Обновление приложения", Glyph.Refresh) {
+        SettingsSection("Обновление приложения", Glyph.Refresh, "Версия " + state.text("version").orEmpty()) {
             ChromeButton(if (model.updateChecking) "Проверяем…" else "Проверить обновление",
                 { model.checkUpdates(true, now()) }, enabled = !model.updateChecking)
-            Caption("Версия " + state.text("version").orEmpty())
         }
     }
     item("settings-note") { Caption("Настройки сохраняются автоматически.", Modifier.padding(top = 5.dp)) }
 }
 
 @Composable
-private fun SettingsSection(title: String, glyph: Glyph, content: @Composable ColumnScope.() -> Unit) {
+private fun SettingsSection(title: String, glyph: Glyph, summary: String, content: @Composable ColumnScope.() -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     val angle by animateFloatAsState(if (open) 180f else 0f, tween(190))
-    SettingsPanel(title, glyph, { open = !open }, Glyph.Chevron, angle) {
+    SettingsPanel(title, glyph, summary, { open = !open }, Glyph.Chevron, angle, open) {
         AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
@@ -162,16 +167,24 @@ private fun SettingsSection(title: String, glyph: Glyph, content: @Composable Co
 }
 
 @Composable
-private fun SettingsPanel(title: String, glyph: Glyph, action: () -> Unit, indicator: Glyph,
-    rotation: Float = 0f, content: @Composable () -> Unit = {}) {
+private fun SettingsPanel(title: String, glyph: Glyph, summary: String, action: () -> Unit, indicator: Glyph,
+    rotation: Float = 0f, expanded: Boolean? = null, content: @Composable () -> Unit = {}) {
     val look = LocalChrome.current
     ChromeSurface(Modifier.fillMaxWidth()) {
         Column {
-            Row(Modifier.fillMaxWidth().chromeClick(role = Role.Button, onClick = action)
-                .heightIn(min = 60.dp).padding(horizontal = 18.dp, vertical = 11.dp),
+            Row(Modifier.fillMaxWidth().semantics {
+                if (expanded != null) stateDescription = if (expanded) "Развёрнуто" else "Свёрнуто"
+            }.chromeClick(role = Role.Button, onClick = action)
+                .heightIn(min = 68.dp).padding(horizontal = 16.dp, vertical = 11.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                LineIcon(glyph, color = look.accentInk)
-                Text(title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.size(38.dp).background(look.accent.copy(alpha = 0.12f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center) {
+                    LineIcon(glyph, color = look.accentInk)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(title, fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
+                    Caption(summary)
+                }
                 Box(Modifier.graphicsLayer { rotationZ = rotation }) {
                     LineIcon(indicator, 17.dp, look.muted)
                 }
@@ -191,7 +204,7 @@ private fun SettingPicker(model: LunarisModel, label: String, key: String,
 private fun Toggle(model: LunarisModel, label: String, key: String, enabled: Boolean = true) {
     val checked = model.settings.flag(key)
     Row(Modifier.fillMaxWidth().chromeToggle(checked, enabled = enabled) { model.save(key, JsonPrimitive(it)) }
-        .heightIn(min = 34.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+        .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
         Checkbox(checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.size(22.dp))
         Text(label, fontSize = 13.sp, lineHeight = 17.sp)
     }

@@ -92,6 +92,7 @@ pub struct Settings {
     pub bypass_domains: Vec<String>,
     pub qwdtt_vk_auth: bool,
     pub qwdtt_vk_teams: bool,
+    pub qwdtt_teams_obfs: String,
     pub qwdtt_mode: String,
 }
 impl Default for Settings {
@@ -111,7 +112,7 @@ impl Default for Settings {
             update_on_start: true,
             update_minutes: 360,
             probe_url: "https://www.gstatic.com/generate_204".into(),
-            verify_connection: true,
+            verify_connection: false,
             latency_method: "proxy".into(),
             auto_sort_ping: true,
             auto_server: false,
@@ -127,6 +128,7 @@ impl Default for Settings {
             bypass_domains: Vec::new(),
             qwdtt_vk_auth: false,
             qwdtt_vk_teams: false,
+            qwdtt_teams_obfs: "profile".into(),
             qwdtt_mode: "raw".into(),
         }
     }
@@ -177,6 +179,12 @@ impl Settings {
         }
         if !matches!(self.mode.as_str(), "proxy" | "tun") {
             return Err("Неизвестный режим подключения.".into());
+        }
+        if !matches!(
+            self.qwdtt_teams_obfs.as_str(),
+            "profile" | "audio" | "video" | "unified"
+        ) {
+            return Err("Неизвестный режим маскировки qWDTT для VK Teams.".into());
         }
         if !matches!(self.qwdtt_mode.as_str(), "auto" | "wg" | "raw") {
             return Err("Допустимые режимы qWDTT — автоматически, WG и Raw.".into());

@@ -24,6 +24,17 @@ func TestLunarisWorkerUsesAdvertisedDirectPortAfterDTLSTimeout(t *testing.T) {
 	testLunarisWorkerRetry(t, true, "account")
 }
 
+func lunarisFakeTeamsRelay(t *testing.T, creds Credentials) {
+	t.Helper()
+	reply, err := json.Marshal(map[string]any{"turn_server": map[string]any{
+		"username": creds.User, "credential": creds.Pass, "urls": []string{"turn:" + creds.TurnURLs[0]},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withFakeSource(t, fakeTeams(t, time.Now(), string(reply)))
+}
+
 func testLunarisWorkerRetry(t *testing.T, useDirectFallback bool, auth string) {
 	t.Helper()
 	const device, password = "test-device", "test-password"
@@ -31,13 +42,7 @@ func testLunarisWorkerRetry(t *testing.T, useDirectFallback bool, auth string) {
 	creds := lunarisTestRelay(t)
 	if auth == vkAuthModeTeams {
 		room = teamsLinkPlaceholder
-		reply, err := json.Marshal(map[string]any{"turn_server": map[string]any{
-			"username": creds.User, "credential": creds.Pass, "urls": []string{"turn:" + creds.TurnURLs[0]},
-		}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		withFakeSource(t, fakeTeams(t, time.Now(), string(reply)))
+		lunarisFakeTeamsRelay(t, creds)
 	}
 
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -184,14 +189,30 @@ func lunarisTestRelay(t *testing.T) Credentials {
 }
 
 func TestLunarisDiscoversRawPortMissingFromExport(t *testing.T) {
-	const room, password = "lunaris-raw-discovery", "test-password"
+	testLunarisDiscovery(t, "account", diagStatusOK)
+}
+
+func TestLunarisTeamsDiscoveryDefersAuthToTunnel(t *testing.T) {
+	testLunarisDiscovery(t, vkAuthModeTeams, diagStatusDeviceLimit)
+}
+
+func testLunarisDiscovery(t *testing.T, auth, status string) {
+	t.Helper()
+	const password = "test-password"
+	room := "lunaris-raw-discovery"
 	creds := lunarisTestRelay(t)
-	injectTurnCreds(room, creds.User, creds.Pass, creds.TurnURLs)
 	oldAuth := getVkAuthMode()
-	setVkAuthMode("account")
+	setVkAuthMode(auth)
+	if auth == vkAuthModeTeams {
+		room = teamsLinkPlaceholder
+		lunarisFakeTeamsRelay(t, creds)
+	} else {
+		injectTurnCreds(room, creds.User, creds.Pass, creds.TurnURLs)
+		t.Cleanup(func() { invalidateInjectedTurnCreds(room) })
+	}
 	t.Cleanup(func() {
+		getStreamCache(100).invalidate(100)
 		setVkAuthMode(oldAuth)
-		invalidateInjectedTurnCreds(room)
 	})
 	wrapKey, err := deriveWrapKey(password)
 	if err != nil {
@@ -204,6 +225,7 @@ func TestLunarisDiscoversRawPortMissingFromExport(t *testing.T) {
 	primary := lunarisTestListener(t)
 	raw := lunarisTestListener(t)
 	rawPort := raw.LocalAddr().(*net.UDPAddr).Port
+	var probed atomic.Bool
 	for listener, socket := range map[string]*net.UDPConn{"dtls": primary, "raw": raw} {
 		state, err := NewObfsState()
 		if err != nil {
@@ -225,7 +247,8 @@ func TestLunarisDiscoversRawPortMissingFromExport(t *testing.T) {
 				if !ok || json.Unmarshal([]byte(body), &request) != nil {
 					continue
 				}
-				reply, _ := json.Marshal(diagReply{Nonce: request.Nonce, Status: diagStatusOK, Listener: listener,
+				probed.Store(true)
+				reply, _ := json.Marshal(diagReply{Nonce: request.Nonce, Status: status, Listener: listener,
 					Proto: 1, Ports: map[string]int{"raw": rawPort}})
 				packet, err := obfsWrapPacket(wrapKey, append([]byte(diagReplyMagic), reply...), obfs, state)
 				if err == nil {
@@ -238,10 +261,41 @@ func TestLunarisDiscoversRawPortMissingFromExport(t *testing.T) {
 	defer cancel()
 	cfg := &diagConfig{
 		TP:   &TurnParams{Hashes: []string{room}, WrapKey: wrapKey, ObfsMode: "audio", Transport: turnTransportUDP},
-		Peer: primary.LocalAddr().(*net.UDPAddr), Listener: "dtls", Password: password,
+		Peer: primary.LocalAddr().(*net.UDPAddr), Listener: "dtls", Password: password, DeviceID: "test-device",
 	}
 	if err := lunarisDiscoverBridgeRoute(ctx, cfg); err != nil {
 		t.Fatal(err)
+	}
+	if !probed.Load() {
+		t.Fatal("no diagnostic request")
+	}
+	if status != diagStatusOK {
+		if cfg.Listener != "dtls" || cfg.Peer.String() != primary.LocalAddr().String() ||
+			cfg.TP.RawMode || cfg.TP.NoDTLS || cfg.Password != password || cfg.DeviceID != "test-device" {
+			t.Fatal("diagnostics changed the configured tunnel or its credentials")
+		}
+		// The tunnel's own access decision must still be authoritative.
+		for _, reply := range []string{"[Interface]\nAddress = 10.20.30.40/32", "DENIED:device_mismatch"} {
+			client, server := net.Pipe()
+			defer client.Close()
+			go func() {
+				defer server.Close()
+				var request [128]byte
+				n, err := server.Read(request[:])
+				if err == nil && string(request[:n]) == "GETCONF:9000|test-device|test-password" {
+					_, _ = server.Write([]byte(reply))
+				}
+			}()
+			conf, err := lunarisRequestTunnelConfig(client, cfg.TP.RawMode, "9000", cfg.DeviceID, cfg.Password)
+			if strings.HasPrefix(reply, "DENIED:") {
+				if err == nil || !strings.Contains(err.Error(), "FATAL_AUTH") || conf != "" {
+					t.Fatal("server denial was not terminal")
+				}
+			} else if err != nil || conf != reply {
+				t.Fatalf("valid profile failed after diagnostic denial: %v", err)
+			}
+		}
+		return
 	}
 	if cfg.Listener != "raw" || cfg.Peer.Port != rawPort || !cfg.TP.RawMode || cfg.TP.NoDTLS {
 		t.Fatalf("route = %s on port %d, want RAW on port %d", cfg.Listener, cfg.Peer.Port, rawPort)

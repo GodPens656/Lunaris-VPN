@@ -25,6 +25,7 @@ pub(crate) fn startup_stage(line: &str) -> Option<&'static str> {
             "config_retry" => Some("qWDTT: сервер ещё не вернул конфигурацию. Повторяем запрос через новое соединение."),
             "direct_retry" => Some("qWDTT: пробуем подключиться через порт Direct из профиля."),
             "route_check" => Some("qWDTT: проверяем, какие режимы подключения доступны на сервере."),
+            "route_profile" => Some("qWDTT: подключаемся по параметрам профиля VK Teams."),
             "route_direct" => Some("qWDTT: сервер подтвердил режим Direct."),
             "route_raw" => Some("qWDTT: сервер подтвердил режим RAW."),
             "route_dtls" => Some("qWDTT: найден доступный маршрут к порту DTLS."),
@@ -70,15 +71,20 @@ pub(crate) fn startup_error(line: &str) -> Option<&'static str> {
         };
     }
     if let Some((_, reason)) = line.split_once("FATAL_AUTH: ") {
-        return Some(match reason.trim() {
+        // Rawline appends a generic worker hint after the server's reason.
+        return Some(match reason.split(" | ").next()?.trim() {
             "неверный пароль подключения" => {
                 "Сервер qWDTT отклонил пароль подключения."
             }
             "срок действия пароля истёк" => {
                 "Срок действия пароля qWDTT истёк."
             }
-            "пароль привязан к другому устройству" => {
-                "Пароль qWDTT привязан к другому устройству."
+            "пароль привязан к другому устройству" | "достигнут лимит устройств"
+            | "доступ запрещён (device_limit)" => {
+                "Достигнут лимит устройств qWDTT. Освободите место в профиле или обратитесь к администратору сервера."
+            }
+            "пароль отключён" | "доступ запрещён (deactivated)" => {
+                "Пароль qWDTT отключён на сервере."
             }
             _ => "Сервер qWDTT отказал в доступе.",
         });
@@ -415,7 +421,10 @@ pub(crate) fn profile(link: &str, source_id: String, device_id: String) -> Resul
         diag_key,
         turn_transport: transport.into(),
         device_id,
-        obfs: choice(get("obfs"), &["audio", "video"], "obfs")?,
+        obfs: match get("obfs") {
+            Some("mix") => Some("unified".into()),
+            value => choice(value, &["audio", "video", "unified"], "obfs")?,
+        },
         vk_anon_path: choice(get("vk_anon_path"), &["vkcalls", "legacy"], "vk_anon_path")?,
         captcha_mode: choice(get("captcha_mode"), &["auto", "wv", "rjs"], "captcha_mode")?,
         go_dns: get("go_dns")
@@ -504,8 +513,13 @@ pub(crate) fn bridge(profile: &Profile, settings: &Settings, password: &str) -> 
             config["diag_key"] = json!(diag_key);
         }
     }
+    let obfs = if auth == "teams" && settings.qwdtt_teams_obfs != "profile" {
+        Some(settings.qwdtt_teams_obfs.clone())
+    } else {
+        options.obfs
+    };
     for (key, value) in [
-        ("obfs", options.obfs),
+        ("obfs", obfs),
         ("vk_anon_path", options.vk_anon_path),
         ("captcha_mode", options.captcha_mode),
         ("custom_turn_ips", options.custom_turn_ips),
@@ -580,6 +594,39 @@ mod tests {
             assert_eq!(config["vk_auth_mode"], "teams");
             assert_eq!(config["hashes"], serde_json::json!([]));
             assert_eq!(config["workers"], 9);
+        }
+    }
+
+    #[test]
+    fn teams_obfs_overrides_only_teams_and_preserves_imported_mode() {
+        let link = "qwdtt://config?peer=qwdtt.example&pass=fixture&hashes=room&obfs=video";
+        let imported = profile(link, "source".into(), "device".into()).unwrap();
+        for (setting, expected) in [
+            ("profile", "video"),
+            ("audio", "audio"),
+            ("video", "video"),
+            ("unified", "unified"),
+        ] {
+            let mut settings = Settings {
+                qwdtt_teams_obfs: setting.into(),
+                qwdtt_vk_teams: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                bridge(&imported, &settings, "local").unwrap()["obfs"],
+                expected
+            );
+            settings.qwdtt_vk_teams = false;
+            assert_eq!(
+                bridge(&imported, &settings, "local").unwrap()["obfs"],
+                "video"
+            );
+        }
+        for mode in ["mix", "unified"] {
+            let link = format!("qwdtt://config?peer=qwdtt.example&pass=fixture&obfs={mode}");
+            let teams = profile(&link, "source".into(), "device".into()).unwrap();
+            let config = bridge(&teams, &Settings::default(), "local").unwrap();
+            assert_eq!(config["obfs"], "unified");
         }
     }
 
@@ -706,6 +753,17 @@ mod tests {
         assert_eq!(
             startup_error("[КЛИЕНТ] Ошибка разбора пира: lookup private.example: host not found"),
             Some("Не удалось разрешить адрес сервера qWDTT.")
+        );
+        assert_eq!(
+            startup_error("FATAL_AUTH: пароль привязан к другому устройству | неверный пароль подключения или истёк срок действия"),
+            startup_error("FATAL_AUTH: достигнут лимит устройств")
+        );
+        assert!(startup_error("FATAL_AUTH: достигнут лимит устройств")
+            .unwrap()
+            .contains("лимит устройств"));
+        assert_eq!(
+            startup_error("FATAL_AUTH: доступ запрещён (deactivated) | private details"),
+            Some("Пароль qWDTT отключён на сервере.")
         );
         assert_eq!(
             startup_error("FATAL_AUTH: доступ запрещён (private provider reason)"),

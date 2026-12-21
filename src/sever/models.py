@@ -99,7 +99,7 @@ class Settings:
     update_on_start: bool = True
     update_minutes: int = 360
     probe_url: str = "https://www.gstatic.com/generate_204"
-    verify_connection: bool = True
+    verify_connection: bool = False
     latency_method: str = "proxy"
     auto_sort_ping: bool = True
     minimize_to_tray: bool = True

@@ -543,6 +543,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         line == "LUNARIS_QWDTT_STAGE config_retry" -> "qWDTT: сервер ещё не вернул конфигурацию. Повторяем запрос через новое соединение."
                         line == "LUNARIS_QWDTT_STAGE direct_retry" -> "qWDTT: пробуем подключиться через порт Direct из профиля."
                         line == "LUNARIS_QWDTT_STAGE route_check" -> "qWDTT: проверяем, какие режимы подключения доступны на сервере."
+                        line == "LUNARIS_QWDTT_STAGE route_profile" -> "qWDTT: подключаемся по параметрам профиля VK Teams."
                         line == "LUNARIS_QWDTT_STAGE route_direct" -> "qWDTT: сервер подтвердил режим Direct."
                         line == "LUNARIS_QWDTT_STAGE route_raw" -> "qWDTT: сервер подтвердил режим RAW."
                         line == "LUNARIS_QWDTT_STAGE route_dtls" -> "qWDTT: найден доступный маршрут к порту DTLS."
@@ -640,10 +641,12 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             "credentials_unavailable" -> "VK не вернул данные TURN для комнаты звонка."
             else -> null
         }
-        "FATAL_AUTH: " in line -> when (line.substringAfter("FATAL_AUTH: ").trim()) {
+        "FATAL_AUTH: " in line -> when (line.substringAfter("FATAL_AUTH: ").substringBefore(" | ").trim()) {
             "неверный пароль подключения" -> "Сервер qWDTT отклонил пароль подключения."
             "срок действия пароля истёк" -> "Срок действия пароля qWDTT истёк."
-            "пароль привязан к другому устройству" -> "Пароль qWDTT привязан к другому устройству."
+            "пароль привязан к другому устройству", "достигнут лимит устройств", "доступ запрещён (device_limit)" ->
+                "Достигнут лимит устройств qWDTT. Освободите место в профиле или обратитесь к администратору сервера."
+            "пароль отключён", "доступ запрещён (deactivated)" -> "Пароль qWDTT отключён на сервере."
             else -> "Сервер qWDTT отказал в доступе."
         }
         "[КЛИЕНТ] Ошибка разбора пира:" in line -> "Не удалось разрешить адрес сервера qWDTT."

@@ -17,7 +17,9 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,6 +43,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -66,7 +69,7 @@ private enum class Page(val title: String, val icon: Glyph) {
 
 internal val probeMethods = listOf("tcp" to "TCP/UDP", "icmp" to "ICMP", "proxy" to "PROXY GET")
 internal val connectionModes = listOf("proxy" to "Системный прокси", "tun" to "TUN · весь трафик")
-private val statusLabels = mapOf(
+internal val statusLabels = mapOf(
     "disconnected" to "Отключено", "connected" to "Подключено", "connecting" to "Подключается…",
     "disconnecting" to "Отключается…", "error" to "Ошибка подключения"
 )
@@ -86,6 +89,7 @@ internal data class Appearance(
     val glass: GlassEffect = GlassEffect.Full,
     val animateTransitions: Boolean = true,
     val showFlag: Boolean = false,
+    val showHall: Boolean = true,
     val showQuickConnect: Boolean = true,
     val liteMode: Boolean = false,
     val navigation: String = "auto",
@@ -98,6 +102,7 @@ internal data class Appearance(
         "accent" to JsonPrimitive(accent), "wallpaper" to JsonPrimitive(wallpaper.id),
         "intensity" to JsonPrimitive(intensity / 100f), "glass" to JsonPrimitive(glass.id),
         "animate_transitions" to JsonPrimitive(animateTransitions), "show_flag" to JsonPrimitive(showFlag),
+        "show_hall" to JsonPrimitive(showHall),
         "show_quick_connect" to JsonPrimitive(showQuickConnect), "navigation" to JsonPrimitive(navigation),
         "lite_mode" to JsonPrimitive(liteMode),
         "font" to JsonPrimitive(font), "font_scale" to JsonPrimitive(fontScale), "icons" to JsonPrimitive(icons),
@@ -121,6 +126,7 @@ internal data class Appearance(
                 glass = GlassEffect.entries.firstOrNull { it.id == data.text("glass") } ?: defaults.glass,
                 animateTransitions = flag("animate_transitions", defaults.animateTransitions),
                 showFlag = flag("show_flag", defaults.showFlag),
+                showHall = flag("show_hall", defaults.showHall),
                 showQuickConnect = flag("show_quick_connect", defaults.showQuickConnect),
                 liteMode = flag("lite_mode", defaults.liteMode),
                 navigation = option("navigation", navigationOptions, defaults.navigation),
@@ -171,7 +177,7 @@ fun LunarisApp(
     }
     val violet = appearance.theme == "glass"
     val accent = accentColor(appearance.accent) ?: if (dark) {
-        if (violet) Color(0xFFAA9AFF) else Color(0xFF399D83)
+        if (violet) Color(0xFFAA9AFF) else Color(0xFF56D4AF)
     } else {
         if (violet) Color(0xFF5941B2) else Color(0xFF167663)
     }
@@ -185,8 +191,9 @@ fun LunarisApp(
     val profiles = snapshot?.objects("profiles").orEmpty()
     val selected = snapshot?.text("selected")
     val profile = profiles.find { it.text("key") == selected }
-    val selectedName = profile?.text("name")?.takeIf { appearance.showFlag && !appearance.liteMode }
-    val flag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
+    val selectedName = profile?.text("name")?.takeIf { (appearance.showFlag || appearance.showHall) && !appearance.liteMode }
+    val serverFlag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
+    val flag = serverFlag.takeIf { appearance.showFlag }
     val wallpaperTime = rememberWallpaperTime(animateWallpaper && appearance.wallpaper != WallpaperMode.Off)
     val status = snapshot?.text("status")
     val choosing = snapshot?.flag("auto_selecting") == true
@@ -216,7 +223,7 @@ fun LunarisApp(
             GlassScene(appearance.wallpaper, appearance.intensity / 100f, wallpaperTime, flag, platform.desktop) {
                 val wide = maxWidth >= 680.dp
                 val narrowSidebar = maxWidth <= 900.dp
-                val sidePadding = if (wide) 32.dp else 14.dp
+                val sidePadding = if (!wide) 14.dp else if (narrowSidebar) 18.dp else 32.dp
                 val navigation = if (appearance.navigation == "auto") {
                     if (wide) "left" else "bottom"
                 } else appearance.navigation
@@ -246,9 +253,11 @@ fun LunarisApp(
                 Row(Modifier.fillMaxSize().windowInsetsPadding(screenInsets)) {
                     if (navigation == "left") Sidebar(page, snapshot?.text("version"), narrowSidebar, !wide) { page = it }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
-                        Header(page, snapshot, canToggle, appearance.showQuickConnect, model::toggleConnection, sidePadding, wide,
-                            if (platform.desktop && model.settings.flag("minimize_to_tray")) platform::minimize else null,
-                            openAppearance)
+                        Box(Modifier.widthIn(max = 1100.dp).fillMaxWidth().align(Alignment.CenterHorizontally)) {
+                            Header(page, snapshot, canToggle, appearance.showQuickConnect, model::toggleConnection, sidePadding, wide,
+                                if (platform.desktop && model.settings.flag("minimize_to_tray")) platform::minimize else null,
+                                openAppearance)
+                        }
                         if (navigation == "top") HorizontalNavigation(page) { page = it }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             if (snapshot == null) {
@@ -273,8 +282,12 @@ fun LunarisApp(
                                     ) {
                                         when (destination) {
                                             Page.Home -> {
-                                                home(model, snapshot, profile, platform, now, canToggle, { page = Page.Servers })
-                                                servers(model, snapshot, null, {}, { importMode = "manual" }, { confirmation = it })
+                                                home(model, snapshot, profile, platform, now, canToggle,
+                                                    hall = if (appearance.showHall) HallScene(serverFlag, animateWallpaper) else null,
+                                                    onServers = { search = ""; page = Page.Servers },
+                                                    onImport = { importMode = "subscription" })
+                                                servers(model, snapshot, null, {}, { importMode = "manual" },
+                                                    { confirmation = it }, showMode = platform.desktop && profile?.text("protocol") != "zapret2")
                                             }
                                             Page.Servers -> servers(model, snapshot, search, { search = it },
                                                 { importMode = "manual" }, { confirmation = it })
@@ -390,9 +403,9 @@ private fun Header(page: Page, snapshot: JsonObject?, canToggle: Boolean, showQu
     val status = snapshot?.text("status")
     Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = if (wide) 23.dp else 15.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(page.title, Modifier.weight(1f), color = look.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            fontSize = if (wide) 32.sp else 24.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.75).sp)
-        val buttonSize = if (wide) 40.dp else 36.dp
+        Text(page.title, Modifier.weight(1f).semantics { heading() }, color = look.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontSize = if (wide) 29.sp else 23.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.75).sp)
+        val buttonSize = 42.dp
         if (showQuickConnect && snapshot != null) {
             val caption = if (snapshot.flag("auto_selecting")) "Автоподбор…" else
                 statusLabels[status] ?: "Отключено"
@@ -434,7 +447,7 @@ private fun LiteConnectionScreen(
 
 private fun sidebarWidth(narrow: Boolean, compact: Boolean) = when {
     compact -> 56.dp
-    narrow -> 184.dp
+    narrow -> 204.dp
     else -> 234.dp
 }
 
@@ -460,7 +473,8 @@ private fun Sidebar(page: Page, version: String?, narrow: Boolean, compact: Bool
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 Image(painterResource(Res.drawable.lunaris_brand), null, Modifier.size(40.dp))
                 Column {
-                    Text("Lunaris", fontSize = 23.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp)
+                    BasicText("Lunaris", maxLines = 1, autoSize = TextAutoSize.StepBased(14.sp, 23.sp),
+                        style = LocalTextStyle.current.copy(color = look.ink, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp))
                     Text("client", fontSize = 10.sp, letterSpacing = 3.sp, color = look.muted, lineHeight = 13.sp)
                 }
             }
@@ -539,25 +553,27 @@ private fun NavigationItems(
 private fun NavigationItem(page: Page, selected: Boolean, small: Boolean, modifier: Modifier, action: () -> Unit) {
     val look = LocalChrome.current
     val duration = if (LocalScreenTransitions.current) 170 else 0
-    val ink by animateColorAsState(if (selected) look.accentInk else look.muted, tween(duration))
-    val outline = if (!selected) look.muted else if (look.dark) Color.White else Color.Black
-    val fill = if (selected) look.accent else Color.Unspecified
+    val ink by animateColorAsState(if (selected) look.ink else look.muted, tween(duration))
+    val fill = if (selected && page.icon != Glyph.Link) look.accent.copy(alpha = 0.35f) else Color.Unspecified
     val shape = RoundedCornerShape(16.dp)
     Box(modifier.clip(shape)
         .chromeSelect(selected, role = Role.Tab, onClick = action)) {
         if (small) {
             Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 1.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                LineIcon(page.icon, 20.dp, outline, fill)
+                LineIcon(page.icon, 20.dp, ink, fill)
                 Spacer(Modifier.height(3.dp))
-                Text(page.title, fontSize = 9.sp, lineHeight = 11.sp, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, color = ink)
+                BasicText(if (page == Page.Home) "Главная" else page.title,
+                    style = LocalTextStyle.current.copy(color = ink, lineHeight = 14.sp, letterSpacing = 0.sp),
+                    autoSize = TextAutoSize.StepBased(8.sp / LocalDensity.current.fontScale.coerceAtLeast(0.8f), 11.sp), maxLines = 1)
             }
         } else {
             Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 15.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                LineIcon(page.icon, 20.dp, outline, fill)
-                Text(page.title, color = ink, fontSize = 13.sp, maxLines = 1, fontWeight = FontWeight.SemiBold)
+                LineIcon(page.icon, 20.dp, ink, fill)
+                BasicText(page.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = LocalTextStyle.current.copy(color = ink, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
+                    autoSize = TextAutoSize.StepBased(9.sp, 14.sp))
             }
         }
     }
@@ -572,7 +588,7 @@ internal fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnSco
 
 @Composable
 internal fun Caption(value: String, modifier: Modifier = Modifier) {
-    Text(value, modifier, fontSize = 11.sp, lineHeight = 16.sp, color = LocalChrome.current.muted)
+    Text(value, modifier, fontSize = 12.sp, lineHeight = 17.sp, color = LocalChrome.current.muted)
 }
 
 @Composable
@@ -592,7 +608,7 @@ private fun ConnectionLog(lines: List<String>) {
 
 @Composable
 internal fun Heading(value: String) {
-    Text(value, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    Text(value, Modifier.semantics { heading() }, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
@@ -613,7 +629,7 @@ internal fun Picker(
                 }.heightIn(min = 40.dp).padding(horizontal = 11.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(options.firstOrNull { it.first == value }?.second ?: "Выбрать",
-                        color = if (enabled) look.ink else look.muted, fontSize = 12.sp, maxLines = 1,
+                        color = if (enabled) look.ink else look.muted, fontSize = 13.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Box(Modifier.graphicsLayer { rotationZ = angle }) {
                         LineIcon(Glyph.Chevron, 15.dp, look.muted)
@@ -657,6 +673,8 @@ private fun AppearanceDialog(
         Slider(appearance.intensity.toFloat(), { value -> change { it.copy(intensity = value.roundToInt()) } },
             valueRange = 10f..100f, enabled = appearance.wallpaper != WallpaperMode.Off)
         AppearanceSwitch("Показывать флаг на фоне", appearance.showFlag) { checked -> change { it.copy(showFlag = checked) } }
+        AppearanceSwitch("Фон с флагом", appearance.showHall) { checked -> change { it.copy(showHall = checked) } }
+        Caption("Ратуша в карточке подключения. Флаг на крыше определяется по эмодзи в названии сервера.")
         AppearanceSwitch("Мини-кнопка подключения", appearance.showQuickConnect) { checked ->
             change { it.copy(showQuickConnect = checked) }
         }
@@ -700,12 +718,11 @@ private fun AppearanceSwitch(label: String, checked: Boolean, change: (Boolean) 
 
 private fun LazyListScope.home(
     model: LunarisModel, state: JsonObject, profile: JsonObject?, platform: AppPlatform, now: () -> Long,
-    canToggle: Boolean, onServers: () -> Unit,
+    canToggle: Boolean, hall: HallScene?, onServers: () -> Unit, onImport: () -> Unit,
 ) {
     val status = state.text("status")
-    val zapret = profile?.text("protocol") == "zapret2"
-    item {
-        ConnectionCard(model, state, profile, platform.desktop, canToggle, onServers)
+    item("connection") {
+        ConnectionCard(model, state, profile, platform.desktop, canToggle, hall, onServers, onImport)
     }
     state.text("error")?.let { error ->
         item { Panel { Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error) } }
@@ -715,59 +732,13 @@ private fun LazyListScope.home(
             QwdttVkAuthCard(model, status, profile.flag("qwdtt_teams_only"))
         }
     }
-    item {
-        val stats = state.obj("stats")
-        val seconds = stats.number("duration")?.toInt() ?: 0
-        val sessionTime = listOf(seconds / 3600, seconds % 3600 / 60, seconds % 60)
-            .joinToString(":") { it.toString().padStart(2, '0') }
-        BoxWithConstraints {
-            val mobile = maxWidth < 520.dp
-            if (zapret) {
-                Metric("Время сессии", sessionTime, Glyph.Clock, Modifier.fillMaxWidth(), mobile)
-            } else if (mobile && !LocalChrome.current.glass) {
-                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                        Metric("Отправлено", formatBytes(stats.number("upload")), Glyph.Up, Modifier.weight(1f), true)
-                        Metric("Получено", formatBytes(stats.number("download")), Glyph.Down, Modifier.weight(1f), true)
-                    }
-                    Metric("Время сессии", sessionTime, Glyph.Clock, Modifier.fillMaxWidth(), true)
-                }
-            } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (mobile) 6.dp else 12.dp)) {
-                    Metric("Отправлено", formatBytes(stats.number("upload")), Glyph.Up, Modifier.weight(1f), mobile)
-                    Metric("Получено", formatBytes(stats.number("download")), Glyph.Down, Modifier.weight(1f), mobile)
-                    Metric("Время сессии", sessionTime, Glyph.Clock, Modifier.weight(1f), mobile)
-                }
-            }
-        }
-    }
-    item {
-        Panel {
-            if (zapret) {
-                Caption("Локальная стратегия zapret 2 · HTTPS GET")
-            } else if (platform.desktop) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Picker("Способ подключения", model.settings.text("mode").orEmpty(), connectionModes, Modifier.weight(1f)) {
-                        model.save("mode", JsonPrimitive(it))
-                    }
-                    Picker("Способ проверки задержки", model.settings.text("latency_method").orEmpty(), probeMethods,
-                        Modifier.weight(1f), status !in listOf("connecting", "disconnecting")) {
-                        model.save("latency_method", JsonPrimitive(it))
-                    }
-                }
-                Caption("Режим изменится при следующем подключении. Для TUN и zapret 2 достаточно один раз разрешить установку службы Lunaris.")
-            } else Picker("Способ проверки задержки", model.settings.text("latency_method").orEmpty(), probeMethods,
-                enabled = status !in listOf("connecting", "disconnecting")) {
-                model.save("latency_method", JsonPrimitive(it))
-            }
-        }
-    }
     val current = state.objects("subscriptions").find { it.text("id") == profile?.text("source_id") }
-    if (current != null && current.text("kind") != "qwdtt") {
+    val description = current?.text("description")?.takeIf { it.isNotBlank() }
+    if (description != null && current.text("kind") != "qwdtt") {
         item {
             Panel {
                 Caption("Описание подписки · " + current.text("name").orEmpty())
-                Text(current.text("description") ?: "Создатель подписки не добавил описание.", fontSize = 13.sp)
+                Text(description, fontSize = 13.sp)
             }
         }
     }
@@ -862,132 +833,7 @@ private fun connectionOrbSize(width: Dp, desktop: Boolean) =
     if (desktop && width >= 440.dp) (width / 4).coerceIn(112.dp, 144.dp)
     else (width / 2 - 23.dp).coerceIn(72.dp, 120.dp)
 
-@Composable
-private fun ConnectionCard(
-    model: LunarisModel, state: JsonObject, profile: JsonObject?, desktop: Boolean, canToggle: Boolean,
-    onServers: () -> Unit,
-) {
-    val look = LocalChrome.current
-    val status = state.text("status")
-    val choosing = state.flag("auto_selecting")
-    val measureEnabled = profile != null && !model.busy && status !in listOf("connecting", "disconnecting")
-    val latency = state.obj("latency").obj(profile?.text("key").orEmpty())
-    ChromeSurface(Modifier.fillMaxWidth(), brush = if (look.glass) Brush.linearGradient(
-        listOf(look.lens.copy(alpha = if (look.dark) 0.28f else 0.48f), Color.Transparent, look.accent.copy(alpha = 0.12f))
-    ) else null) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(connectionCardPadding(desktop))) {
-            val sideBySideSites = desktop && maxWidth >= 440.dp
-            val orbSize = connectionOrbSize(maxWidth, desktop)
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(11.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ChromeIconButton(Glyph.Speed, "Проверить задержку выбранного сервера",
-                            { model.command("measure", json("selected" to JsonPrimitive(true))) },
-                            size = 60.dp, iconSize = 29.dp, circular = true, enabled = measureEnabled, accent = true)
-                        Text(latency.text("label") ?: if (state.flag("measuring")) "…" else "—", fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold, color = when {
-                                latency.number("milliseconds") != null -> look.accentInk
-                                latency.text("error") != null -> MaterialTheme.colorScheme.error
-                                else -> look.muted
-                            })
-                        if (sideBySideSites) HttpSiteCheck(model, custom = false)
-                    }
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        PowerOrb(status, canToggle, model::toggleConnection, size = orbSize)
-                    }
-                }
-                if (desktop && !sideBySideSites) HttpSiteCheck(model, custom = false)
-
-                val selectedServer: @Composable () -> Unit = {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = if (look.glass) 12.dp else 0.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.spacedBy(11.dp), verticalAlignment = Alignment.CenterVertically) {
-                        ChromeSurface(Modifier.size(38.dp), radius = 11.dp, color = look.field) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                LineIcon(Glyph.Servers, 19.dp, look.accentInk)
-                            }
-                        }
-                        Column(Modifier.weight(1f)) {
-                            ServerName(if (choosing) "Подбираем сервер…" else profile?.text("name") ?: "Сервер не выбран")
-                            Caption(if (choosing) "Автовыбор" else profile?.text("protocol")?.uppercase()
-                                ?: "Начните с добавления подписки")
-                        }
-                        Row(Modifier.clip(RoundedCornerShape(6.dp)).chromeClick(role = Role.Button, onClick = onServers)
-                            .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Изменить", color = look.accentInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            LineIcon(Glyph.Arrow, 15.dp, look.accentInk)
-                        }
-                    }
-                }
-                if (look.glass) ChromeSurface(Modifier.fillMaxWidth(), radius = 17.dp, color = look.field) { selectedServer() }
-                else {
-                    HorizontalDivider()
-                    selectedServer()
-                }
-                if (!desktop) {
-                    HorizontalDivider()
-                    HttpSiteCheck(model, custom = true)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HttpSiteCheck(model: LunarisModel, custom: Boolean) {
-    var address by rememberSaveable { mutableStateOf("") }
-    val results = model.siteResults.orEmpty().filterIsInstance<JsonObject>()
-    Column(
-        if (custom) Modifier.fillMaxWidth() else Modifier.widthIn(max = 278.dp).fillMaxWidth(),
-        horizontalAlignment = if (custom) Alignment.Start else Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        ChromeButton(if (model.siteChecking) "Проверяем…" else "Проверить сайты", { model.checkSite() },
-            enabled = !model.siteChecking)
-        results.chunked(2).forEach { pair ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                pair.forEach { result ->
-                    ChromeSurface(Modifier.weight(1f), radius = 8.dp, color = LocalChrome.current.field) {
-                        Column(Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
-                            Text(result.text("domain").orEmpty(), fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val label = result.number("milliseconds")?.let { (kotlin.math.round(it * 10) / 10).toString() + " мс" }
-                                ?: result.number("status")?.let { "HTTP " + it.toInt() }
-                                ?: if (result.text("error") == "timeout") "Тайм-аут" else "Сайт недоступен"
-                            Caption(label)
-                        }
-                    }
-                }
-            }
-        }
-        if (custom) {
-            Caption("Задержка до другого сайта")
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                ChromeField(address, { address = it.take(2048) }, "example.com", Modifier.weight(1f))
-                ChromeButton("Проверить", { model.checkSite(address) }, enabled = !model.siteChecking && address.isNotBlank())
-            }
-        }
-    }
-}
-
-@Composable
-private fun Metric(label: String, value: String, glyph: Glyph, modifier: Modifier, compact: Boolean) {
-    val look = LocalChrome.current
-    ChromeSurface(modifier, radius = if (look.glass) 19.dp else look.radius) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 8.dp else 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                LineIcon(glyph, if (compact) 11.dp else 14.dp, look.accentInk)
-                Text(label, color = look.muted, fontSize = if (compact) 10.sp else 11.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            Text(value, fontWeight = FontWeight.SemiBold, fontSize = if (compact) 16.sp else 21.sp,
-                lineHeight = 23.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-private fun formatBytes(raw: Double?): String {
+internal fun formatBytes(raw: Double?): String {
     var count = raw ?: 0.0
     val units = listOf("Б", "КБ", "МБ", "ГБ", "ТБ")
     var unit = 0
@@ -998,50 +844,106 @@ private fun formatBytes(raw: Double?): String {
 
 private fun LazyListScope.servers(
     model: LunarisModel, state: JsonObject, search: String?, changeSearch: (String) -> Unit, onImport: () -> Unit,
-    confirm: (Pair<String, () -> Unit>) -> Unit
+    confirm: (Pair<String, () -> Unit>) -> Unit, showMode: Boolean = false,
 ) {
     val source = state.text("server_source") ?: "manual"
     val sources = (state.objects("subscriptions") + state.objects("builtin_sources"))
         .associate { it.text("id").orEmpty() to it.text("name").orEmpty() }
     val latency = state.obj("latency")
     val scoped = state.objects("profiles").filter { source == "all" || (it.text("source_id") ?: "manual") == source }
-    val profiles = scoped.filter { visibleProfile(it, search.orEmpty()) }
+    val query = search.orEmpty().trim()
+    val profiles = if (query.isEmpty()) scoped else scoped.filter { visibleProfile(it, query) }
     val visible = if (model.settings.flag("auto_sort_ping")) profiles.sortedBy {
         latency.obj(it.text("key").orEmpty()).number("milliseconds") ?: Double.POSITIVE_INFINITY
     } else profiles
-    item {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            val switching = state.text("status") in listOf("connecting", "disconnecting")
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (search == null) "Серверы" else "Все серверы", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    if (search == null && state.array("profiles").isEmpty()) {
+        if (showMode) item {
+            Panel {
+                ModePicker(model, Modifier.fillMaxWidth())
+                Caption("При первом подключении через TUN Windows запросит разрешение на установку службы Lunaris.")
+            }
+        }
+        return
+    }
+    item("server-filters") {
+        val switching = state.text("status") in listOf("connecting", "disconnecting")
+        ChromeSurface(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (search == null) {
+                        Heading("Серверы")
                         ChromeBadge(visible.size.toString())
+                        Spacer(Modifier.weight(1f))
+                    } else {
+                        BoxWithConstraints(Modifier.weight(1f)) {
+                            val hint = if (maxWidth < 212.dp * LocalDensity.current.fontScale) "Поиск" else "Название или протокол"
+                            ChromeField(search, changeSearch, hint, search = true)
+                        }
                     }
-                    if (search == null && profiles.isNotEmpty()) {
-                        Caption(sources[source] ?: if (source == "all") "Все источники" else "Добавлены вручную")
+                    ChromeButton(if (search == null) "Добавить" else "Импорт", onImport, glyph = Glyph.Plus, primary = true)
+                }
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val scale = LocalDensity.current.fontScale
+                    val inlineMode = showMode && maxWidth >= 520.dp * scale
+                    val stackFilters = maxWidth < 280.dp * scale
+                    val sourceFilter: @Composable (Modifier) -> Unit = { modifier ->
+                        Picker("Источник", source, listOf("all" to "Все источники", "manual" to "Вручную") +
+                            sources.toList(), modifier, !switching && !model.busy) {
+                            model.command("set_server_source", arg("source", it))
+                        }
+                    }
+                    val probe: @Composable (Modifier) -> Unit = { modifier ->
+                        if (source == "zapret2") {
+                            Caption("Проверка HTTPS GET", modifier)
+                        } else {
+                            Picker("Метод проверки", model.settings.text("latency_method").orEmpty(), probeMethods,
+                                modifier, !switching) { model.save("latency_method", JsonPrimitive(it)) }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (showMode && !inlineMode) ModePicker(model, Modifier.fillMaxWidth())
+                        if (stackFilters) {
+                            sourceFilter(Modifier.fillMaxWidth())
+                            probe(Modifier.fillMaxWidth())
+                        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            sourceFilter(Modifier.weight(1f))
+                            if (inlineMode) ModePicker(model, Modifier.weight(1f))
+                            probe(Modifier.weight(1f))
+                        }
                     }
                 }
-                ChromeButton(if (search == null) "Добавить" else "Импорт", onImport, glyph = Glyph.Plus, primary = search != null)
-            }
-            if (search != null) ChromeField(search, changeSearch, "Поиск по названию и протоколу")
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Picker("Источник", source, listOf("all" to "Все источники", "manual" to "Вручную") +
-                    sources.toList(), Modifier.weight(1f), !switching && !model.busy) {
-                    model.command("set_server_source", arg("source", it))
+                if (showMode && state.text("status") == "connected") {
+                    Caption("Смена режима вступит в силу при следующем подключении.")
                 }
-                if (source == "zapret2") {
-                    Box(Modifier.weight(1f).align(Alignment.CenterVertically)) { Caption("Проверка HTTPS GET") }
-                } else {
-                    Picker("Метод проверки", model.settings.text("latency_method").orEmpty(), probeMethods,
-                        Modifier.weight(1f), !switching) { model.save("latency_method", JsonPrimitive(it)) }
+                if (visible.isNotEmpty() || state.flag("measuring")) {
+                    ServerControls(model, state, visible)
                 }
             }
-            ServerControls(model, state, visible, search != null, scoped.isNotEmpty())
         }
     }
+    if (visible.isEmpty()) {
+        item("empty-servers") {
+            Panel {
+                when {
+                    scoped.isNotEmpty() -> {
+                        Heading("Ничего не найдено")
+                        Caption("Попробуйте другое название или протокол.")
+                        ChromeButton("Сбросить поиск", { changeSearch("") }, glyph = Glyph.Close)
+                    }
+                    state.array("profiles").isNotEmpty() -> {
+                        Heading("В этом источнике нет серверов")
+                        ChromeButton("Все источники", { model.command("set_server_source", arg("source", "all")) },
+                            enabled = !model.busy && state.text("status") !in listOf("connecting", "disconnecting"))
+                    }
+                    else -> Caption("После импорта здесь появятся ваши серверы.")
+                }
+            }
+        }
+        return
+    }
+    if (search.isNullOrBlank()) item("auto-server") { AutoServerRow(model, state) }
     items(visible, key = { it.text("key").orEmpty() }) { profile ->
         val key = profile.text("key").orEmpty()
         val profileSource = profile.text("source_id")
@@ -1052,18 +954,29 @@ private fun LazyListScope.servers(
             delete = if (search != null && profileSource == null) {
                 { confirm("Удалить сервер?" to { model.command("remove_profile", arg("key", key)) }) }
             } else null) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val compact = maxWidth < 360.dp * LocalDensity.current.fontScale
+                val protocol = if (profileSource == "zapret2") "DPI" else profile.text("protocol").orEmpty().uppercase()
+                val origin = sources[profileSource] ?: "Добавлен вручную"
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                        ServerName(profile.text("name").orEmpty())
-                        Caption(sources[profileSource] ?: "Добавлен вручную")
+                        ServerName(profile.text("name").orEmpty(), fontSize = 14.sp)
+                        Text(if (compact) "$protocol · $origin" else origin, fontSize = 12.sp, lineHeight = 17.sp,
+                            color = look.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    ChromeBadge(if (profileSource == "zapret2") "DPI" else profile.text("protocol").orEmpty().uppercase())
+                    if (!compact) ChromeBadge(protocol)
+                    val latencyColor = when {
+                        result.number("milliseconds") != null -> look.accentInk
+                        result.text("error") != null -> MaterialTheme.colorScheme.error
+                        else -> look.muted
+                    }
                     Text(result.text("label") ?: if (state.flag("measuring")) "…" else "—",
-                        Modifier.widthIn(max = 104.dp), fontSize = 10.sp, lineHeight = 12.sp,
-                        color = if (result.number("milliseconds") != null) look.accentInk else look.muted,
-                        maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        Modifier.widthIn(max = if (compact) 74.dp else 104.dp),
+                        fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium,
+                        color = latencyColor, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
+            }
         }
     }
 }
@@ -1089,29 +1002,33 @@ private fun ServerRow(
                 ChromeRadio(selected)
                 Box(Modifier.weight(1f), content = content)
             }
-            if (delete != null) ChromeIconButton(Glyph.Trash, "Удалить сервер", delete, size = 31.dp, iconSize = 15.dp)
+            if (delete != null) ChromeIconButton(Glyph.Trash, "Удалить сервер", delete, size = 40.dp, iconSize = 17.dp)
         }
     }
 }
 
 @Composable
-private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: List<JsonObject>,
-    all: Boolean, sourceHasServers: Boolean) {
+private fun ModePicker(model: LunarisModel, modifier: Modifier) {
+    Picker("Режим подключения", model.settings.text("mode").orEmpty(), connectionModes, modifier) {
+        model.save("mode", JsonPrimitive(it))
+    }
+}
+
+@Composable
+private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: List<JsonObject>) {
     val latency = state.obj("latency")
     val switching = state.text("status") in listOf("connecting", "disconnecting")
-    val auto = model.settings.flag("auto_server")
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
         val sort = model.settings.flag("auto_sort_ping")
-        Box(Modifier.weight(1f).padding(end = 8.dp)) {
-            Row(Modifier.clip(RoundedCornerShape(8.dp)).chromeToggle(sort) { model.save("auto_sort_ping", JsonPrimitive(it)) }
-                .heightIn(min = 40.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Checkbox(sort, onCheckedChange = null)
-                Caption("Автосортировка по пингу")
-            }
+        Row(Modifier.clip(RoundedCornerShape(8.dp)).chromeToggle(sort) { model.save("auto_sort_ping", JsonPrimitive(it)) }
+            .heightIn(min = 42.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Checkbox(sort, onCheckedChange = null)
+            Caption("Сортировать по пингу")
         }
         ChromeButton(
-            if (state.flag("measuring")) "Остановить" else if (all) "Проверить все" else "Проверить", {
+            if (state.flag("measuring")) "Остановить" else "Проверить (${profiles.size})", {
                 if (state.flag("measuring")) model.command("cancel_measure") else
                     model.command("measure", json("keys" to strings(profiles.mapNotNull { it.text("key") })))
             }, glyph = Glyph.Speed, enabled = !model.busy && !switching && (profiles.isNotEmpty() || state.flag("measuring"))
@@ -1121,8 +1038,14 @@ private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: Lis
         val total = state.number("measure_total")?.coerceAtLeast(1.0) ?: 1.0
         LinearProgressIndicator(progress = { (latency.size / total).toFloat().coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
     }
+}
+
+@Composable
+private fun AutoServerRow(model: LunarisModel, state: JsonObject) {
+    val switching = state.text("status") in listOf("connecting", "disconnecting")
+    val auto = model.settings.flag("auto_server")
     val winner = state.objects("profiles").find { it.text("key") == state.text("auto_server_result") }
-    ServerRow(auto, !model.busy && !switching && !state.flag("auto_selecting") && sourceHasServers,
+    ServerRow(auto, !model.busy && !switching && !state.flag("auto_selecting"),
         { model.command("select_auto_server") }) {
         Column(Modifier.padding(vertical = 8.dp)) {
             Text("Автовыбор", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
@@ -1133,11 +1056,10 @@ private fun ServerControls(model: LunarisModel, state: JsonObject, profiles: Lis
                     winner.text("name").orEmpty(), color = LocalChrome.current.muted,
                     fontSize = 11.sp, fontWeight = FontWeight.Normal,
                 )
-                else -> Caption("По выбранному источнику и методу")
+                else -> Caption("Самый быстрый сервер из выбранного источника")
             }
         }
     }
-    if (profiles.isEmpty()) Caption("В этом списке пока нет серверов.")
 }
 
 private fun LazyListScope.subscriptions(
@@ -1145,10 +1067,10 @@ private fun LazyListScope.subscriptions(
     confirm: (Pair<String, () -> Unit>) -> Unit
 ) {
     val subscriptions = state.objects("subscriptions")
-    item {
+    if (subscriptions.isNotEmpty()) item {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Ваши подписки", Modifier.weight(1f), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            if (subscriptions.any { it.text("kind") != "qwdtt" }) {
+            Text("Всего ${subscriptions.size}", Modifier.weight(1f), color = LocalChrome.current.muted, fontSize = 14.sp)
+            if (subscriptions.count { it.text("kind") != "qwdtt" } > 1) {
                 ChromeIconButton(Glyph.Refresh, "Обновить все подписки", { model.updateSubscription("all") },
                     enabled = model.subscriptionUpdates.isEmpty())
             }
@@ -1167,31 +1089,56 @@ private fun LazyListScope.subscriptions(
         val qwdtt = subscription.text("kind") == "qwdtt"
         val info = subscription.obj("userinfo")
         Panel {
-            Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.Top) {
-                Column(Modifier.weight(1f)) {
-                    Heading(subscription.text("name").orEmpty())
-                    Caption(if (qwdtt) "qWDTT · Локальный профиль" else
-                        (subscription.number("count")?.toInt() ?: 0).toString() + " серверов · " +
-                            (subscription.number("last_success")?.let { "Обновлено " + platform.dateTime(it) } ?: "Ещё не обновлялась"))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val narrow = maxWidth < 430.dp * LocalDensity.current.fontScale
+                val updating = !qwdtt && (id in model.subscriptionUpdates || "all" in model.subscriptionUpdates)
+                val details: @Composable (Modifier) -> Unit = { modifier ->
+                    Column(modifier) {
+                        Heading(subscription.text("name").orEmpty())
+                        Caption(when {
+                            qwdtt -> "qWDTT · Локальный профиль"
+                            updating -> "Обновляем подписку…"
+                            else -> "Серверов " + (subscription.number("count")?.toInt() ?: 0) + " · " +
+                                (subscription.number("last_success")?.let { "Обновлено " + platform.dateTime(it) }
+                                    ?: "Ещё не обновлялась")
+                        })
+                    }
                 }
-                if (!qwdtt) ChromeIconButton(Glyph.Refresh, "Обновить подписку", { model.updateSubscription(id) },
-                    enabled = id !in model.subscriptionUpdates && "all" !in model.subscriptionUpdates)
-                ChromeIconButton(Glyph.Copy, "Скопировать ссылку подписки", {
-                    model.copySubscriptionLink(id, platform::copySubscriptionLink)
-                })
-                ChromeIconButton(Glyph.Trash, "Удалить подписку", { confirm("Удалить подписку?" to {
-                    model.command("remove_subscription", arg("id", id))
-                }) })
+                val actions: @Composable () -> Unit = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!qwdtt) ChromeButton("Обновить", { model.updateSubscription(id) },
+                            glyph = Glyph.Refresh, enabled = !updating)
+                        ChromeIconButton(Glyph.Copy, "Скопировать ссылку подписки", {
+                            model.copySubscriptionLink(id, platform::copySubscriptionLink)
+                        }, size = 42.dp)
+                        ChromeIconButton(Glyph.Trash, "Удалить подписку", { confirm("Удалить подписку?" to {
+                            model.command("remove_subscription", arg("id", id))
+                        }) }, size = 42.dp)
+                    }
+                }
+                if (narrow) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    details(Modifier.fillMaxWidth())
+                    actions()
+                } else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    details(Modifier.weight(1f))
+                    actions()
+                }
             }
-            subscription.text("description")?.let { Text(it) }
+            subscription.text("description")?.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 14.sp) }
             if (!qwdtt) {
                 val expiry = info.number("expire")?.takeIf { it > 0 }
                 Caption(if (expiry == null) "Срок действия не указан" else
                     (if (expiry <= now() / 1000.0) "Срок действия истёк " else "Действует до ") + platform.dateTime(expiry))
             }
             if (info.number("upload") != null || info.number("download") != null || info.number("total") != null) {
-                Caption("Использовано " + formatBytes((info.number("upload") ?: 0.0) + (info.number("download") ?: 0.0)) +
-                    (info.number("total")?.takeIf { it > 0 }?.let { " из " + formatBytes(it) } ?: ""))
+                val used = (info.number("upload") ?: 0.0) + (info.number("download") ?: 0.0)
+                val total = info.number("total")?.takeIf { it > 0 }
+                Caption("Использовано " + formatBytes(used) + (total?.let { " из " + formatBytes(it) } ?: ""))
+                if (total != null) {
+                    LinearProgressIndicator(progress = { (used / total).toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = if (used >= total) MaterialTheme.colorScheme.error else LocalChrome.current.accentInk)
+                }
             }
             subscription.number("rejected")?.takeIf { it > 0 }?.let { Caption("Отклонено профилей " + it.toInt()) }
             subscription.text("error")?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -1229,10 +1176,9 @@ private fun ImportDialog(initialMode: String, link: String?, model: LunarisModel
             }, after = dismiss)
         }
     }, cancel = "Отмена", enabled = input.isNotBlank() && !model.busy && !adding) {
-        Row {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(mode == "subscription", { mode = "subscription" }, label = { Text("Подписка") })
-            Spacer(Modifier.width(8.dp))
-            FilterChip(mode == "manual", { mode = "manual" }, label = { Text("Вставить серверы") })
+            FilterChip(mode == "manual", { mode = "manual" }, label = { Text("Вручную") })
         }
         if (mode == "subscription") Picker("Тип подписки", kind, listOf("http" to "HTTP(S)", "qwdtt" to "qWDTT")) {
             kind = it

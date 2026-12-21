@@ -218,8 +218,29 @@ def prepare_teams_source(package):
     archive = checked_archive(ROOT / f"build/qwdtt/qwdtt-v{TEAMS_VERSION}.zip", TEAMS_SOURCE, TEAMS_SHA256)
     with zipfile.ZipFile(archive) as source:
         prefix = f"proxy-turn-vk-android-{TEAMS_VERSION}/go_client/"
-        for name in ("creds_teams.go", "creds_teams_store.go", "creds_teams_test.go"):
+        for name in ("creds_teams.go", "creds_teams_store.go", "creds_teams_test.go",
+                     "obfs.go", "rtp_streams.go", "obfs_test.go"):
             (package / name).write_bytes(source.read(prefix + name))
+        upstream = source.read(prefix + "session.go").decode("utf-8")
+    # Keep Rawline's session cancellation and tunnel startup, but use qWDTT's
+    # negotiated RTP streams for both RAW/Direct and DTLS.
+    session = (package / "session.go").read_text(encoding="utf-8")
+
+    def use_upstream_section(start, end):
+        def section(code):
+            pos = code.index(start)
+            return code[pos:code.index(end, pos)]
+
+        patch_source(package, "session.go", section(session), section(upstream))
+
+    use_upstream_section("func (c *obfsDirectConn) Read(", "func (c *obfsDirectConn) Write(")
+    use_upstream_section("\tif useWrap && (tp.NoDTLS || tp.RawMode) {", "\t\t\t\t\tpayload = plain[:m]")
+    patch_source(package, "session.go", "if !replay.accept(payload) {", "if !replay.accept(tp.WrapKey, payload) {")
+    patch_source(package, "session.go", "make([]byte, readBufSize+80)", "make([]byte, readBufSize+128)")
+    patch_source(
+        package, "bridge_config.go", 'if c.Obfs != "audio" && c.Obfs != "video" {',
+        'if c.Obfs != "audio" && c.Obfs != "video" && c.Obfs != "unified" {',
+    )
     # Windows exposes ACLs instead of POSIX permission bits.
     patch_source(package, "creds_teams_test.go", 'import (\n', 'import (\n\t"runtime"\n')
     patch_source(package, "creds_teams_test.go", 'info.Mode().Perm() != 0o600',

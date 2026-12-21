@@ -33,7 +33,17 @@ func lunarisDiscoverBridgeRoute(ctx context.Context, cfg *diagConfig) error {
 		probeCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
 		result, err := lunarisProbeRoute(probeCtx, cfg, creds, transport, keys)
 		cancel()
-		if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			// A diagnostic reply (possibly from another listener) is not
+			// the result of GETCONF. Let the configured Teams tunnel
+			// authenticate normally with the original device and password.
+			if getVkAuthMode() == vkAuthModeTeams {
+				lunarisTunnelStage("route_profile")
+				return nil
+			}
 			return err
 		}
 		if !result.ok {

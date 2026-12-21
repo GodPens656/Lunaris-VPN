@@ -16,7 +16,7 @@ func TestLunarisTeamsBridge(t *testing.T) {
 	input := bridgeConfig{
 		Peer: "192.0.2.1:56000", Password: "fixture", DeviceID: "device",
 		Listen: "127.0.0.1:9000", SOCKS: "127.0.0.1:9001", SOCKSUser: "local", SOCKSPass: "fixture",
-		VKAuthMode: "teams", Workers: 54,
+		VKAuthMode: "teams", Workers: 54, Obfs: "unified",
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -31,6 +31,9 @@ func TestLunarisTeamsBridge(t *testing.T) {
 	}
 	if config.Workers != 54 || len(config.Hashes) != 1 || config.Hashes[0] != teamsLinkPlaceholder {
 		t.Fatal("expected six groups without a VK call link")
+	}
+	if normalizeObfsMode(config.Obfs) != "unified" {
+		t.Fatal("Teams bridge lost mixed audio/video mode")
 	}
 
 	previous := getVkAuthMode()
