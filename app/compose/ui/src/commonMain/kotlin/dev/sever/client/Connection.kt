@@ -115,11 +115,12 @@ private fun ConnectionBanner(look: Chrome, compact: Boolean, hall: HallScene?, c
         Box(if (look.theme == "simple") Modifier else Modifier.horizon(look, compact)) { content() }
         return
     }
-    // The illustration is always a night scene, including in the light app theme.
-    val night = remember(look) { look.copy(dark = true) }
+    val banner = remember(look, hall.dark) {
+        look.copy(dark = hall.dark, theme = if (!hall.dark && look.theme == "amoled") "material" else look.theme)
+    }
     Box {
         HallBackground(hall, compact, Modifier.matchParentSize())
-        CompositionLocalProvider(LocalChrome provides night, LocalContentColor provides night.ink) { content() }
+        CompositionLocalProvider(LocalChrome provides banner, LocalContentColor provides banner.ink) { content() }
     }
 }
 

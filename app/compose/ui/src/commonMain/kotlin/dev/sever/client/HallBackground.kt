@@ -8,11 +8,15 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.IntOffset
@@ -28,7 +32,14 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-internal data class HallScene(val flag: CountryFlag?, val animate: Boolean)
+internal data class HallScene(val flag: CountryFlag?, val animate: Boolean, val dark: Boolean)
+
+private val daylight = ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
+    1.24f, 0.26f, 0f, 0f, 18f,
+    0.28f, 1.15f, 0f, 0f, 42f,
+    0.46f, 0.10f, 1.05f, 0f, 58f,
+    0f, 0f, 0f, 1f, 0f,
+)))
 
 // Attachment point on the pole and space for the cloth, in source pixels.
 private class HallArt(val width: Int, val height: Int, val pole: IntOffset, val flagBox: IntSize)
@@ -41,13 +52,15 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
     val art = if (compact) phoneArt else desktopArt
     val landscape = imageResource(if (compact) Res.drawable.hall_phone else Res.drawable.hall_desktop)
     val time = rememberWallpaperTime(scene.animate)
+    val lighting = if (scene.dark) null else daylight
     val cuts = if (compact) intArrayOf(0, 660, 1260, art.width) else intArrayOf(0, 790, 1380, art.width)
     fun DrawScope.drawLandscape(dst: IntArray, height: Int, y: Int = 0, bottom: Int = height) {
         val sourceY = y * art.height / height
         val sourceBottom = (bottom * art.height + height - 1) / height
         for (i in 0..2) {
             drawImage(landscape, IntOffset(cuts[i], sourceY), IntSize(cuts[i + 1] - cuts[i], sourceBottom - sourceY),
-                IntOffset(dst[i], y), IntSize(dst[i + 1] - dst[i], bottom - y), filterQuality = FilterQuality.Low)
+                IntOffset(dst[i], y), IntSize(dst[i + 1] - dst[i], bottom - y),
+                colorFilter = lighting, filterQuality = FilterQuality.Low)
         }
     }
     fun destination(width: Int, scale: Float): IntArray {
@@ -64,7 +77,9 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
         val dst = destination(width, scale)
         onDrawBehind {
             if (height > 0) drawLandscape(dst, height)
-            if (compact) {
+            if (!scene.dark) {
+                drawDaySky(art, compact, scale)
+            } else if (compact) {
                 // The phone artwork's original attachment point is at y=158. Move the
                 // finial and the sky above it down with the flag, leaving the roof fixed.
                 val poleX = art.pole.x * scale
@@ -101,7 +116,7 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
                     }
                 }
                 clipRect(0f, top.toFloat(), end.toFloat(), size.height) {
-                    drawWaterWaves(top.toFloat(), end.toFloat(), reflection, scale, t)
+                    drawWaterWaves(top.toFloat(), end.toFloat(), reflection, scale, t, scene.dark)
                 }
             }
         })
@@ -142,7 +157,58 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
     }
 }
 
-private fun DrawScope.drawWaterWaves(top: Float, width: Float, reflection: Float, scale: Float, t: Float) {
+private fun DrawScope.drawDaySky(art: HallArt, compact: Boolean, scale: Float) {
+    val w = size.width
+    val h = size.height
+    val pole = if (compact) art.pole.x * scale else w / 2
+    val roof = h * 0.5f
+    // Trace the roof in artwork coordinates so the sky follows the banner's horizontal stretch.
+    val roofline = listOf(
+        Offset(0f, 0.50f), Offset(62f, 0.532f), Offset(119f, 0.532f),
+        Offset(165f, 0.575f), Offset(166f, 0.60f), Offset(198f, 0.60f),
+        Offset(249f, 0.64f), Offset(255f, 0.69f), Offset(255f, 0.80f),
+    )
+    val sky = Path().apply {
+        moveTo(0f, h)
+        lineTo(0f, 0f)
+        lineTo(w, 0f)
+        lineTo(w, h)
+        for (point in roofline.asReversed()) lineTo(pole + point.x * scale, point.y * h)
+        for (point in roofline) lineTo(pole - point.x * scale, point.y * h)
+        close()
+    }
+    clipPath(sky) {
+        drawRect(Brush.verticalGradient(
+            0f to Color(0xFF75C8F8), 0.42f to Color(0xFFBDEBFF),
+            0.56f to Color(0xFFFFF5D9), 0.78f to Color(0x00FFF5D9),
+        ))
+        val sun = Offset(w * (if (compact) 0.90f else 0.94f), h * 0.23f)
+        val radius = minOf(w * 0.047f, h * 0.083f)
+        drawCircle(Brush.radialGradient(listOf(Color(0xFFFFF4B8), Color(0x00FFF4B8)), sun, radius * 3.6f),
+            radius * 3.6f, sun)
+        drawCircle(Color(0xFFFFFCE1), radius, sun)
+        fun cloud(x: Float, y: Float, unit: Float) {
+            fun bank(left: Int, up: Int, width: Int, height: Int) {
+                drawRect(Color(0xBFFFFFFF), Offset(w * x + left * unit, h * y - up * unit),
+                    Size(width * unit, height * unit))
+            }
+            bank(-11, 0, 24, 1)
+            bank(-8, 1, 17, 1)
+            bank(-5, 2, 9, 1)
+            bank(-3, 3, 5, 1)
+            bank(15, 0, 4, 1)
+        }
+        if (compact) cloud(0.06f, 0.32f, h * 0.015f)
+        else cloud(0.35f, 0.15f, h * 0.009f)
+        cloud(0.78f, 0.37f, h * 0.013f)
+        cloud(0.97f, 0.30f, h * 0.008f)
+    }
+    val cap = art.pole.y * h / art.height - 12f * scale
+    drawLine(Color(0xFF41627A), Offset(pole, cap), Offset(pole, roof), maxOf(1f, 5f * scale))
+    drawCircle(Color(0xFFDC9030), maxOf(1.5f, 7f * scale), Offset(pole, cap))
+}
+
+private fun DrawScope.drawWaterWaves(top: Float, width: Float, reflection: Float, scale: Float, t: Float, dark: Boolean) {
     val water = size.height - top
     // Stagger the swells and break each crest into steps to match the pixel art.
     for (i in 0 until 18) {
@@ -158,9 +224,14 @@ private fun DrawScope.drawWaterWaves(top: Float, width: Float, reflection: Float
             val profile = sin((j + 8) * PI.toFloat() / 16f)
             val lift = amplitude * profile * (0.78f + 0.22f * sin(j * 0.65f - t * 3f + i))
             val y = (baseline - lift).roundToInt().toFloat()
-            val light = if (abs(x - reflection) < 190 * scale) Color(0xFFFFCE68) else Color(0xFF52DECE)
+            val light = when {
+                !dark -> Color(0xFFDDFFFF)
+                abs(x - reflection) < 190 * scale -> Color(0xFFFFCE68)
+                else -> Color(0xFF52DECE)
+            }
             val alpha = fade * profile
-            drawRect(Color(0xFF00181E), Offset(x, y), Size(step + 0.5f, lift + stroke), alpha * 0.68f)
+            drawRect(if (dark) Color(0xFF00181E) else Color(0xFF146185),
+                Offset(x, y), Size(step + 0.5f, lift + stroke), alpha * 0.68f)
             drawRect(light, Offset(x, y), Size(step + 0.5f, stroke), alpha * 0.78f)
         }
     }

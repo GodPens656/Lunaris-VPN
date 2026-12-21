@@ -145,6 +145,7 @@ fun LunarisApp(
     now: () -> Long,
     openSettings: Int = 0,
     animateWallpaper: Boolean = true,
+    systemDark: Boolean = isSystemInDarkTheme(),
     windowAppearance: @Composable (Boolean, Color, Color) -> Unit = { _, _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
@@ -173,7 +174,7 @@ fun LunarisApp(
     val dark = appearance.theme == "amoled" || when (appearance.scheme) {
         "dark" -> true
         "light" -> false
-        else -> isSystemInDarkTheme()
+        else -> systemDark
     }
     val violet = appearance.theme == "glass"
     val accent = accentColor(appearance.accent) ?: if (dark) {
@@ -283,7 +284,7 @@ fun LunarisApp(
                                         when (destination) {
                                             Page.Home -> {
                                                 home(model, snapshot, profile, platform, now, canToggle,
-                                                    hall = if (appearance.showHall) HallScene(serverFlag, animateWallpaper) else null,
+                                                    hall = if (appearance.showHall) HallScene(serverFlag, animateWallpaper, systemDark) else null,
                                                     onServers = { search = ""; page = Page.Servers },
                                                     onImport = { importMode = "subscription" })
                                                 servers(model, snapshot, null, {}, { importMode = "manual" },
