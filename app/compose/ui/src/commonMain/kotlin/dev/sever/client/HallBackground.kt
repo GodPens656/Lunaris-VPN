@@ -44,8 +44,8 @@ private val daylight = ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
 // Attachment point on the pole and space for the cloth, in source pixels.
 private class HallArt(val width: Int, val height: Int, val pole: IntOffset, val flagBox: IntSize)
 
-private val phoneArt = HallArt(1774, 887, IntOffset(281, 214), IntSize(237, 162))
-private val desktopArt = HallArt(2172, 724, IntOffset(1085, 120), IntSize(299, 202))
+private val phoneArt = HallArt(1774, 887, IntOffset(282, 346), IntSize(90, 60))
+private val desktopArt = HallArt(2172, 724, IntOffset(1086, 254), IntSize(90, 60))
 
 @Composable
 internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifier) {
@@ -79,16 +79,15 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
             if (height > 0) drawLandscape(dst, height)
             if (!scene.dark) {
                 drawDaySky(art, compact, scale)
-            } else if (compact) {
-                // The phone artwork's original attachment point is at y=158. Move the
-                // finial and the sky above it down with the flag, leaving the roof fixed.
-                val poleX = art.pole.x * scale
-                val scaleY = size.height / art.height
-                val drop = ((art.pole.y - 158) * scaleY).roundToInt()
-                clipRect(poleX - 12 * scale, 110 * scaleY, poleX + 12 * scale, art.pole.y * scaleY) {
-                    drawImage(landscape, IntOffset.Zero, IntSize(cuts[1], art.height),
-                        IntOffset(0, drop), IntSize(dst[1], height), filterQuality = FilterQuality.Low)
+            } else if (height > 0) {
+                // Cover the baked-in upper mast with sky sampled at the same elevation.
+                val poleX = if (compact) art.pole.x * scale else size.width / 2
+                val cap = art.pole.y * size.height / art.height - 12f * scale
+                val margin = 12f * scale + 1f
+                clipRect(poleX - margin, 0f, poleX + margin, cap) {
+                    translate(left = 2.5f * margin) { drawLandscape(dst, height) }
                 }
+                drawCircle(Color(0xFFFFCB55), maxOf(1f, 5f * scale), Offset(poleX, cap))
             }
         }
     }) {
@@ -204,8 +203,8 @@ private fun DrawScope.drawDaySky(art: HallArt, compact: Boolean, scale: Float) {
         cloud(0.97f, 0.30f, h * 0.008f)
     }
     val cap = art.pole.y * h / art.height - 12f * scale
-    drawLine(Color(0xFF41627A), Offset(pole, cap), Offset(pole, roof), maxOf(1f, 5f * scale))
-    drawCircle(Color(0xFFDC9030), maxOf(1.5f, 7f * scale), Offset(pole, cap))
+    drawLine(Color(0xFF41627A), Offset(pole, cap), Offset(pole, roof), maxOf(1f, 3f * scale))
+    drawCircle(Color(0xFFDC9030), maxOf(1f, 5f * scale), Offset(pole, cap))
 }
 
 private fun DrawScope.drawWaterWaves(top: Float, width: Float, reflection: Float, scale: Float, t: Float, dark: Boolean) {

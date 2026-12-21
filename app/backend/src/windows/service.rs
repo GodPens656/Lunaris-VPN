@@ -187,6 +187,19 @@ impl Drop for Descriptor {
     }
 }
 
+// Apply the ACL before writing any session secrets, without launching shell utilities.
+pub(super) fn protect_directory(directory: &Path) -> io::Result<()> {
+    let sid = setup::user_sid()?;
+    let acl = Descriptor::new(&format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})"))?;
+    unsafe {
+        check(SetFileSecurityW(
+            wide(directory).as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            acl.0,
+        ))
+    }
+}
+
 fn ensure(assets: &Path, install: bool) -> Result<u32> {
     let error = |e: io::Error| format!("Служба Lunaris недоступна. {e}");
     let manager = Sc::manager(SC_MANAGER_CONNECT).map_err(error)?;

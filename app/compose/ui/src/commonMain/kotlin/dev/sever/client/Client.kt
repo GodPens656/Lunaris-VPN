@@ -7,10 +7,12 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
 interface Client {
@@ -72,6 +74,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
     var retry by mutableIntStateOf(0)
         private set
     private val commandGate = Mutex()
+    private val pollWakeup = Channel<Unit>(Channel.CONFLATED)
     private var revision = 0
     private var lastUpdateCheck = 0L
     private val settingJobs = mutableMapOf<String, Job>()
@@ -101,6 +104,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
             startupError = fail(error)
             return
         }
+        var fastPolls = 0
         while (true) {
             val captured = revision
             try {
@@ -115,7 +119,11 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
             if (lastUpdateCheck == 0L || now() - lastUpdateCheck >= 3_600_000) {
                 checkUpdates(false, now())
             }
-            delay(900)
+            // Wake even if the click landed just after a regular poll.
+            val connecting = snapshot?.text("status") == "connecting"
+            if (!connecting) fastPolls = 0
+            val interval = if (connecting && fastPolls++ < 25) 80L else 900L
+            if (withTimeoutOrNull(interval) { pollWakeup.receive() } != null) fastPolls = 0
         }
     }
 
@@ -159,7 +167,12 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
         val result = client.request(method, args)
         if (result is JsonObject) {
             val next = result["snapshot"] as? JsonObject ?: result
-            if ("settings" in next) snapshot = next
+            if ("settings" in next) {
+                snapshot = next
+                if (next.text("status") == "connecting") {
+                    pollWakeup.trySend(Unit)
+                }
+            }
         }
         revision++
         return result

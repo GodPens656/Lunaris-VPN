@@ -379,36 +379,10 @@ async fn checked(exe: impl AsRef<std::ffi::OsStr>, args: &[&str], log: &Log) -> 
     }
     Ok(text)
 }
-async fn restrict(directory: &Path) -> Result<()> {
+fn restrict(directory: &Path) -> Result<()> {
     fs::create_dir_all(directory).map_err(|_| "Не удалось создать каталог конфигурации.")?;
-    let o = command("whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .await
-        .map_err(|_| "Не удалось определить пользователя Windows.")?;
-    let text = String::from_utf8_lossy(&o.stdout);
-    let re = regex::Regex::new(r"S-1-5-21-(?:\d+-){2}\d+-\d+").unwrap();
-    let sid = re
-        .find(&text)
-        .ok_or("Не удалось определить SID пользователя.")?
-        .as_str();
-    let status = command("icacls.exe")
-        .arg(directory)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            &format!("*{sid}:(OI)(CI)F"),
-            "*S-1-5-18:(OI)(CI)F",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .map_err(|_| "Не удалось защитить каталог конфигурации.")?;
-    if !status.success() {
-        return Err("Не удалось защитить каталог конфигурации.".into());
-    }
-    Ok(())
+    service::protect_directory(directory)
+        .map_err(|_| "Не удалось защитить каталог конфигурации.".into())
 }
 pub fn free_port(excluded: &[u16]) -> Result<u16> {
     for _ in 0..128 {
@@ -801,7 +775,6 @@ impl WindowsHost {
             .then(|| free_port(&[settings.mixed_port, settings.api_port]))
             .transpose()?;
         let config = config::xray_desktop(profile, settings, hosts, verify_port)?;
-        check_xray(exe, &self.log).await?;
         let path = session.config(&self.directory, "xray", &config, &self.log)?;
         let path = path.to_string_lossy();
         checked(exe, &["run", "-test", "-c", &path], &self.log).await?;
@@ -812,9 +785,7 @@ impl WindowsHost {
             if !session.alive() {
                 return Err("Xray завершился во время запуска. Проверьте журнал.".into());
             }
-            if tokio::net::TcpStream::connect(("127.0.0.1", settings.mixed_port))
-                .await
-                .is_ok()
+            if local_port_ready(settings.mixed_port).await
                 && xray_traffic(exe, &api).await.is_ok()
             {
                 break;
@@ -822,7 +793,7 @@ impl WindowsHost {
             if Instant::now() > deadline {
                 return Err("Xray не открыл локальный прокси и API статистики.".into());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         if let Some(port) = verify_port {
             let mut verification = settings.clone();
@@ -850,7 +821,9 @@ impl WindowsHost {
         } else {
             self.directory.join("flclash")
         };
-        fs::create_dir_all(&home).map_err(|_| "Не удалось создать каталог FlClashCore.")?;
+        if !self.probe {
+            restrict(&home)?;
+        }
         let mut config = config::mihomo(profile, settings, "", hosts)?;
         if let Some(map) = config.as_object_mut() {
             map.remove("external-controller");
@@ -949,10 +922,7 @@ impl WindowsHost {
                     "Ядро qWDTT завершилось при подключении. Проверьте профиль и хеши VK-звонков.",
                 ).into());
             }
-            if tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
-                .await
-                .is_ok()
-            {
+            if local_port_ready(socks_port).await {
                 let _ = fs::remove_file(&path);
                 if !self.probe {
                     self.log_qwdtt("qWDTT: получена конфигурация туннеля, локальный прокси готов.");
@@ -965,7 +935,7 @@ impl WindowsHost {
                     startup_timeout.as_secs()
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
         }
     }
 
@@ -1054,16 +1024,23 @@ impl WindowsHost {
                 .map_err(|_| "Локальный порт управления занят.")?;
         }
         drop(a);
-        let hosts = if s.mode == "tun" && !qwdtt {
-            Some(resolve(p, s, &self.log).await?)
-        } else {
-            None
+        let bootstrap = async {
+            if s.mode == "tun" && !qwdtt {
+                resolve(p, s, &self.log).await.map(Some)
+            } else {
+                Ok(None)
+            }
         };
+        // Version checks need no profile data. Finish both before writing the config.
+        let (_, hosts) = tokio::try_join!(
+            check_core_version(&exe, &s.core, flclash, &self.log),
+            bootstrap
+        )?;
         // The adapter runs separately. Keep the original mode for WinINET and
         // bootstrap resolution, but never start a second TUN in a user core.
         settings.mode = "proxy".into();
         let s = &settings;
-        restrict(&self.directory).await?;
+        restrict(&self.directory)?;
         session.job = Some(Job::new()?);
         if s.core == "xray" {
             self.start_xray(session, &exe, p, s, hosts.as_ref()).await?;
@@ -1073,16 +1050,6 @@ impl WindowsHost {
             self.start_flclash(session, &exe, p, s, hosts.as_ref())
                 .await?;
             return self.connected(session, connection_settings);
-        }
-        let version = checked(&exe, &[if mihomo { "-v" } else { "version" }], &self.log).await?;
-        if if mihomo {
-            !version.starts_with(&format!("Mihomo Meta v{} ", crate::MIHOMO))
-        } else {
-            !version
-                .replace("\r\n", "\n")
-                .contains(&format!("sing-box version {}\n", crate::SING_BOX))
-        } {
-            return Err("Версия ядра не совпадает с проверенным комплектом приложения.".into());
         }
         let secret = secret();
         let config = if mihomo {
@@ -1119,16 +1086,13 @@ impl WindowsHost {
                     if !session.alive() {
                         return Err("Xray завершился во время запуска.".into());
                     }
-                    if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        .await
-                        .is_ok()
-                    {
+                    if local_port_ready(port).await {
                         break;
                     }
                     if Instant::now() > deadline {
                         return Err("Xray не открыл локальный порт.".into());
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 Some(config::sidecar(port, &password))
             } else {
@@ -1157,6 +1121,7 @@ impl WindowsHost {
             .map_err(|_| "Не удалось открыть API ядра.")?;
         let api = format!("http://127.0.0.1:{}", s.api_port);
         let deadline = Instant::now() + Duration::from_secs(12);
+        let mut attempt = Duration::from_millis(50);
         loop {
             if !session.alive() {
                 return Err("Ядро завершилось во время запуска. Проверьте журнал.".into());
@@ -1164,15 +1129,11 @@ impl WindowsHost {
             let ready = client
                 .get(format!("{api}/version"))
                 .bearer_auth(&secret)
-                .timeout(Duration::from_secs(1))
+                .timeout(attempt)
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
-            if ready
-                && tokio::net::TcpStream::connect(("127.0.0.1", s.mixed_port))
-                    .await
-                    .is_ok()
-            {
+            if ready && local_port_ready(s.mixed_port).await {
                 break;
             }
             if Instant::now() > deadline {
@@ -1180,7 +1141,8 @@ impl WindowsHost {
                     "Ядро не подтвердило запуск API управления и локального прокси.".into(),
                 );
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            attempt = (attempt * 2).min(Duration::from_secs(1));
         }
         if !self.probe && s.verify_connection {
             if qwdtt {
@@ -1218,6 +1180,37 @@ impl WindowsHost {
         }
         Ok(state)
     }
+}
+
+// A loopback connect started before bind can linger on Windows even after
+// the listener is ready. Retry with a fresh socket under the caller's deadline.
+async fn local_port_ready(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(60),
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn check_core_version(exe: &Path, core: &str, flclash: bool, log: &Log) -> Result<()> {
+    let valid = match core {
+        "mihomo" if flclash => return Ok(()),
+        "xray" => return check_xray(exe, log).await,
+        "mihomo" => checked(exe, &["-v"], log)
+            .await?
+            .starts_with(&format!("Mihomo Meta v{} ", crate::MIHOMO)),
+        _ => checked(exe, &["version"], log)
+            .await?
+            .replace("\r\n", "\n")
+            .contains(&format!("sing-box version {}\n", crate::SING_BOX)),
+    };
+    if !valid {
+        return Err("Версия ядра не совпадает с проверенным комплектом приложения.".into());
+    }
+    Ok(())
 }
 
 async fn check_xray(exe: &Path, log: &Log) -> Result<()> {

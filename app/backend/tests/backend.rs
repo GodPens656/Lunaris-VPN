@@ -403,10 +403,12 @@ async fn bundled_cores_start_report_traffic_and_release_ports() {
             verify_connection: false,
             ..Default::default()
         };
+        let started = std::time::Instant::now();
         let state = host
             .connect(&profile, &settings)
             .await
             .unwrap_or_else(|e| panic!("{core}: {e}\n{:?}", log.lock().unwrap().lines));
+        eprintln!("{core} local proxy ready in {:?}", started.elapsed());
         assert_eq!(state.status, "connected");
         let state = host.snapshot().await.unwrap();
         assert_eq!(state.status, "connected", "{core}: {:?}", state.error);

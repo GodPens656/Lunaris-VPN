@@ -170,14 +170,21 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         startupStep = "Не удалось создать VPN-туннель FlClashCore."
                         startMihomo(mihomoConfig)
                     } else {
-                        if (doc.has("sever_xray")) {
-                            startupStep = "Не удалось запустить Xray на Android."
-                            startXrayBridge(doc)
-                        }
-                        if (qwdtt) {
-                            startupStep = "Не удалось запустить qWDTT. Проверьте профиль и хеши VK-звонков."
-                            startQwdttBridge(doc)
-                            reportQwdttStage("qWDTT: получена конфигурация туннеля, локальный прокси готов.")
+                        if (doc.has("sever_xray") || qwdtt) {
+                            coroutineScope {
+                                // Only process setup is independent of the sidecar's assigned port.
+                                val setup = async { prepareLibbox() }
+                                if (doc.has("sever_xray")) {
+                                    startupStep = "Не удалось запустить Xray на Android."
+                                    startXrayBridge(doc)
+                                }
+                                if (qwdtt) {
+                                    startupStep = "Не удалось запустить qWDTT. Проверьте профиль и хеши VK-звонков."
+                                    startQwdttBridge(doc)
+                                    reportQwdttStage("qWDTT: получена конфигурация туннеля, локальный прокси готов.")
+                                }
+                                setup.await()
+                            }
                         }
                         startupStep = "Не удалось создать Android VPN-туннель sing-box. Проверьте разрешение VPN."
                         startSingBox(doc)
@@ -428,19 +435,25 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         // Keep it in a separate process: libbox and Xray each embed a Go runtime.
         val executable = File(applicationInfo.nativeLibraryDir, "libxray.so")
         if (!executable.canExecute()) throw IllegalStateException("Xray is missing for this ABI")
-        val version = ProcessBuilder(executable.absolutePath, "version").redirectErrorStream(true).start()
-        try {
-            check(runInterruptible { version.waitFor(10, TimeUnit.SECONDS) })
-            check(version.exitValue() == 0 && version.inputStream.bufferedReader().use { it.readText() }.startsWith("Xray 26.11.9 "))
-        } finally {
-            if (version.isAlive) version.destroyForcibly()
+        // Android replaces the packaged binary only when the app process is restarted.
+        xrayVersionLock.withLock {
+            if (!xrayVerified) {
+                val version = ProcessBuilder(executable.absolutePath, "version").redirectErrorStream(true).start()
+                try {
+                    check(runInterruptible { version.waitFor(10, TimeUnit.SECONDS) })
+                    check(version.exitValue() == 0 && version.inputStream.bufferedReader().use { it.readText() }.startsWith("Xray 26.11.9 "))
+                    xrayVerified = true
+                } finally {
+                    if (version.isAlive) version.destroyForcibly()
+                }
+            }
         }
         val process = start("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"), null)
         process.outputStream.use { it.write(config.toByteArray(Charsets.UTF_8)) }
-        repeat(80) {
+        repeat(86) { attempt ->
             if (!process.isAlive) throw IllegalStateException()
             if (runCatching { Socket().use { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 100) }; true }.getOrDefault(false)) return
-            delay(50)
+            delay(if (attempt < 10) 20L else 50L)
         }
         throw IllegalStateException()
     }
@@ -498,7 +511,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                         Socket().use { it.connect(java.net.InetSocketAddress(loopback, port), 100) }
                     }.isSuccess
                     if (open) return@withTimeoutOrNull true
-                    delay(150)
+                    delay(75)
                 }
                 false
             }
@@ -657,13 +670,12 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
 
     private fun hasCore() = command != null || mihomoActive
 
-    private fun startSingBox(doc: JSONObject) {
-        val nativeConfig = doc.toString()
-        val api = doc.getJSONObject("experimental").getJSONObject("clash_api")
-        apiPort = api.getString("external_controller").substringAfterLast(':').toInt()
-        apiSecret = api.getString("secret")
+    private fun prepareLibbox() = synchronized(libboxLock) {
+        val base = File(filesDir, if (proxyOnly) "probe-sb" else "native-core")
+        if (libboxBase == base && base.isDirectory) return@synchronized
+        libboxBase = null
         Seq.setContext(applicationContext)
-        val base = File(filesDir, if (proxyOnly) "probe-sb" else "native-core").apply { mkdirs() }
+        base.mkdirs()
         Libbox.setup(SetupOptions().apply {
             basePath = base.absolutePath
             workingPath = base.absolutePath
@@ -673,6 +685,15 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             debug = false
         })
         check(Libbox.version() == "1.14.4")
+        libboxBase = base
+    }
+
+    private fun startSingBox(doc: JSONObject) {
+        val nativeConfig = doc.toString()
+        val api = doc.getJSONObject("experimental").getJSONObject("clash_api")
+        apiPort = api.getString("external_controller").substringAfterLast(':').toInt()
+        apiSecret = api.getString("secret")
+        prepareLibbox()
         Libbox.checkConfig(nativeConfig)
         if (!proxyOnly) registerNetwork()
         val server = CommandServer(this, this)
@@ -799,6 +820,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         const val QWDTT_ACCOUNT_STARTUP_TIMEOUT = 310_000L
         const val QWDTT_RECOVERY_TIMEOUT = 45_000L
         val proxyCore = Mutex()
+        private val libboxLock = Any()
+        private var libboxBase: File? = null
+        private val xrayVersionLock = Mutex()
+        private var xrayVerified = false
     }
     override fun onRevoke() {
         if (proxyOnly) { main.post { startup?.cancel() }; return }
