@@ -5,7 +5,7 @@ import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.unit.Density
 import kotlinx.serialization.json.*
 import kotlinx.coroutines.runBlocking
-import dev.sever.client.resources.Res
+import org.jetbrains.compose.resources.decodeToImageBitmap
 import org.jetbrains.skia.EncodedImageFormat
 import java.io.File
 import java.awt.image.BufferedImage
@@ -14,6 +14,16 @@ import javax.imageio.ImageIO
 import kotlin.math.roundToInt
 import kotlin.test.Test
 import kotlin.test.assertTrue
+
+// ImageIO does not ship a WebP reader. Decode a source reference without installing plugins.
+internal fun ByteArray.decodeReferencePanorama(): BufferedImage {
+    val bitmap = decodeToImageBitmap()
+    val argb = IntArray(bitmap.width * bitmap.height)
+    bitmap.readPixels(argb)
+    return BufferedImage(bitmap.width, bitmap.height, BufferedImage.TYPE_INT_ARGB).apply {
+        setRGB(0, 0, width, height, argb, 0, width)
+    }
+}
 
 // Use an independent resampler that matches the photographic layer's bilinear filtering.
 internal fun BufferedImage.scaledPhoto(w: Int, h: Int): BufferedImage {
@@ -92,14 +102,14 @@ class LandmarkPreviewTest {
             }
             val scene = ImageComposeScene(if (wide) 1120 else 412, if (wide) 780 else 860,
                 density = Density(1f)) {
-                LunarisApp(client, platform, { 1_800_000_000_000L }, animateWallpaper = homeMotion != null, systemDark = !light)
+                WithTestAtlas { LunarisApp(client, platform, { 1_800_000_000_000L }, animateWallpaper = homeMotion != null, systemDark = !light) }
             }
             try {
                 for (p in selection) {
                     client.selected = p
                     val expected = if (p.code in atlasLandmarks) runBlocking {
-                        val bytes = Res.readBytes(landmarkPath(p.code, Appearance().pixelMode))
-                        ImageIO.read(bytes.inputStream())
+                        val bytes = referenceAtlasBytes(p.code, Appearance().pixelMode)
+                        bytes.decodeReferencePanorama()
                     } else null
                     val begin = System.nanoTime()
                     val deadline = begin + 12_000_000_000L

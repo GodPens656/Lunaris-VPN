@@ -10,6 +10,7 @@ mod flclash;
 pub mod latency;
 pub mod models;
 pub mod parser;
+mod proxy_ping;
 mod qwdtt;
 pub mod redaction;
 pub mod storage;

@@ -41,10 +41,10 @@ def package(windows: Path = DIST / "windows"):
             if path.is_file():
                 archive.write(path, Path("LunarisClient/docs") / path.name)
     with zipfile.ZipFile(DIST / f"LunarisClient-{VERSION}-source.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for folder in ["app", "src", "extensions", "scripts", "tests", "docs", ".github", "assets/licenses"]:
+        for folder in ["app", "src", "extensions", "scripts", "tests", "docs", ".github", "assets/licenses", "assets/panorama-packs/src"]:
             for path in source_files(folder):
                 archive.write(path, Path("LunarisClient-source") / path.relative_to(ROOT))
-        for name in ["README.md", "LICENSE", "THIRD_PARTY.md", "pyproject.toml", ".gitignore"]:
+        for name in ["README.md", "LICENSE", "THIRD_PARTY.md", "pyproject.toml", ".gitignore", ".gitattributes"]:
             archive.write(ROOT / name, f"LunarisClient-source/{name}")
     sums = []
     for path in sorted(DIST.iterdir()):

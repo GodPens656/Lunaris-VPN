@@ -49,6 +49,7 @@ impl Repository {
                         .or_insert(serde_json::json!("mihomo"));
                 }
             }
+            crate::proxy_ping::normalize_saved_method(&mut value);
             let mut state: State = serde_json::from_value(value)
                 .map_err(|_| "Хранилище повреждено. Исходный файл сохранён.")?;
             crate::qwdtt::restore_share_options(&mut state);

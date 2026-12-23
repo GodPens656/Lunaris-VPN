@@ -24,11 +24,17 @@ internal fun AtlasPreviewSection(appearance: Appearance, desktop: Boolean) {
     val place = atlasLandmarks[selected] ?: atlasLandmarks.getValue("nl")
     Picker("Страна или регион", place.region, options) { selected = it }
     val look = LocalChrome.current
+    val atlas = rememberAtlasScene(place, appearance.pixelMode)
     Caption(place.title)
     Box(Modifier.fillMaxWidth().aspectRatio(LANDMARK_ASPECT_RATIO)
         .clip(RoundedCornerShape(13.dp))) {
         LandmarkOrHallBackground(HallScene(null, appearance.animateLandmarks && !appearance.liteMode,
-            look.dark, place, pixelMode = appearance.pixelMode), !desktop, Modifier.matchParentSize())
+            look.dark, place, pixelMode = appearance.pixelMode), !desktop, Modifier.matchParentSize(), atlas.art)
     }
-    Caption("Предпросмотр не меняет выбранный сервер.")
+    AtlasDownloadStrip(atlas)
+    Caption(when {
+        atlas.art != null && atlas.remote -> "Скачано · доступно без интернета"
+        atlas.art != null -> "Встроено · доступно без интернета"
+        else -> "Предпросмотр не меняет выбранный сервер."
+    })
 }

@@ -5,14 +5,13 @@ import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.unit.*
-import dev.sever.client.resources.Res
 import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.decodeToImageBitmap
 import kotlin.test.*
 
 class LandmarkMotionTest {
     private suspend fun original(code: String, marks: SceneMarks) = loadLandmark(atlasLandmarks.getValue(code),
-        Res.readBytes("files/landmarks/${code}.png").decodeToImageBitmap(), marks)
+        referenceAtlasBytes(code, pixelMode = true).decodeToImageBitmap(), marks)
 
     private fun canvas(w: Int, h: Int, paint: DrawScope.() -> Unit): IntArray {
         val output = ImageBitmap(w, h)
@@ -94,7 +93,7 @@ class LandmarkMotionTest {
         val all=LandmarkMotionMetadata.all()
         for (code in listOf("dk","is","fi","lv")) for (pixelMode in listOf(false, true)) {
             val m=all.getValue(code)
-            val image=Res.readBytes(landmarkPath(code, pixelMode)).decodeToImageBitmap()
+            val image=referenceAtlasBytes(code, pixelMode).decodeToImageBitmap()
             val art=loadLandmark(atlasLandmarks.getValue(code),image,m)
             val wet=mask(m)
             for ((w,h) in listOf(381 to 205,824 to 244)) {

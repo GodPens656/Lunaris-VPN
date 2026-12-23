@@ -32,6 +32,7 @@ fun main() {
     val activation = if (windows) WindowsWindow.claimInstance() else -1
     if (activation == 0) return
     val directory = File(NativeEngine.desktopDataDirectory())
+    val tutorial = desktopTutorial(directory)
     val assets = File(bundled.orEmpty(), "assets")
     val client = NativeEngine.client(directory.absolutePath, assets.absolutePath)
 
@@ -126,11 +127,14 @@ fun main() {
                     bringToFront = false
                 }
             }
-            LunarisApp(
-                client, platform, System::currentTimeMillis, openSettings, visible && !windowState.isMinimized,
-            ) { dark, background, foreground ->
-                LaunchedEffect(frame, dark, background, foreground) {
-                    if (frame != 0L) WindowsWindow.style(frame, dark, background.toArgb(), foreground.toArgb())
+            WithAtlasPacks(File(directory, "panoramas")) {
+                LunarisApp(
+                    client, platform, System::currentTimeMillis, openSettings, visible && !windowState.isMinimized,
+                    tutorial = tutorial.takeIf { visible && !windowState.isMinimized },
+                ) { dark, background, foreground ->
+                    LaunchedEffect(frame, dark, background, foreground) {
+                        if (frame != 0L) WindowsWindow.style(frame, dark, background.toArgb(), foreground.toArgb())
+                    }
                 }
             }
         }

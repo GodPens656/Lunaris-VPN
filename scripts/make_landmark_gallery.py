@@ -1,10 +1,15 @@
-"""Rebuild the offline index of existing app images. Does not modify any PNG."""
+"""Rebuild the offline index of existing app images. Does not modify image assets."""
 import html
 import re
 from pathlib import Path
+import os
+
+from build_atlas_packs import image_path
 
 ROOT = Path(__file__).resolve().parents[1]
-ASSET = "../app/compose/ui/src/commonMain/composeResources/files/"
+def gallery_image(code, style):
+    return Path(os.path.relpath(image_path(code, style), ROOT / "docs")).as_posix()
+
 catalog = ROOT / "app/compose/ui/src/commonMain/kotlin/dev/sever/client/EuropeanLandmarks.kt"
 rows = re.findall(r'AtlasLandmark\("([a-z]{2})", "([^"]+)", "([^"]+)", "([^"]+)"\)', catalog.read_text("utf-8"))
 names = {k: v for k, v, _, _ in rows}
@@ -47,8 +52,8 @@ figcaption{padding:10px 14px 14px}.country{display:flex;align-items:center;justi
 items = []
 for i, code in enumerate(order):
     country, place, setting = html.escape(names[code]), html.escape(places[code]), html.escape(contexts[code])
-    path = ASSET + "realistic/" + code + ".jpg"
-    pixel = ASSET + "landmarks/" + code + ".png"
+    path = gallery_image(code, "realistic")
+    pixel = gallery_image(code, "pixel")
     items.append(f'<figure><a href="{path}" aria-label="{country}: {place}"><img width="1672" height="941" src="{path}" data-photo="{path}" data-pixel="{pixel}" alt="{place}, {country}" loading="{"eager" if i < 3 else "lazy"}" decoding="async"><figcaption><span class="country"><span>{country} · {setting}</span><span class="iso">{code.upper()}</span></span><strong>{place}</strong></figcaption></a></figure>')
 footer = """</section><p id="missing" class="missing" hidden>Ничего не найдено. Попробуйте другое название или двухбуквенный код.</p>
 <footer>Реалистичные иллюстрации 1672 × 941 · Пиксельные рисунки 640 × 360

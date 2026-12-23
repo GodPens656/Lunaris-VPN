@@ -19,12 +19,12 @@ const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] 
 paths.tray='<path d="M12 3v11m-4-4 4 4 4-4M4 15v5h16v-5"/>';
 const nav = [['home','Подключение','shield'],['servers','Серверы','servers'],['subscriptions','Подписки','link'],['settings','Настройки','settings'],['logs','Журнал','log']];
 const connectionModes = [['proxy','Системный прокси'],['tun','TUN · весь трафик устройства']];
-const latencyMethods = [['proxy','PROXY GET · через подключённый VPN'],['tcp','TCP/UDP · до сервера'],['icmp','ICMP']];
+const latencyMethods = [['incy','Incy Ping · оценка (GET через сервер ÷ 3,3)'],['proxy','PROXY GET · через подключённый VPN'],['tcp','TCP/UDP · до сервера'],['icmp','ICMP']];
 const httpSites = ['yandex.ru','youtube.com','google.com','github.com'];
 const dnsKeys = ['dns_server','bootstrap_dns','dns_tls_name'];
 let customDns = false;
 const statusNames = {disconnected:'Отключено',connecting:'Подключается…',connected:'Подключено',disconnecting:'Отключается…',error:'Ошибка подключения'};
-let state = null, tab = 'home', busy = false, search = '', source = 'all', bulkMethod = 'tcp', lastSignature = '', toastTimer, dialogSubmit, startupSeen = false;
+let state = null, tab = 'home', busy = false, search = '', source = 'all', bulkMethod = 'incy', lastSignature = '', toastTimer, dialogSubmit, startupSeen = false;
 let subscriptionsBusy = false;
 let httpCheck = null;
 let httpSiteAddress = '';
@@ -109,7 +109,7 @@ function homeProfiles(){
  const selected=state.profiles.find(p=>p.key===state.selected);
  return selected?state.profiles.filter(p=>(p.source_id??null)===(selected.source_id??null)):state.profiles;
 }
-function bulkLatencySelect(){return `<select id="bulk-method" aria-label="Способ проверки задержки серверов"><option value="tcp" ${bulkMethod==='tcp'?'selected':''}>TCP/UDP</option><option value="icmp" ${bulkMethod==='icmp'?'selected':''}>ICMP</option><option value="proxy" ${bulkMethod==='proxy'?'selected':''}>PROXY GET</option></select>`;}
+function bulkLatencySelect(){return `<select id="bulk-method" aria-label="Способ проверки задержки серверов"><option value="tcp" ${bulkMethod==='tcp'?'selected':''}>TCP/UDP</option><option value="icmp" ${bulkMethod==='icmp'?'selected':''}>ICMP</option><option value="proxy" ${bulkMethod==='proxy'?'selected':''}>PROXY GET</option><option value="incy" ${bulkMethod==='incy'?'selected':''}>Incy Ping (оценка)</option></select>`;}
 function sortedProfiles(profiles){
  if(settingValue('auto_sort_ping')===false)return profiles;
  const ping=p=>{const r=state.latency[p.key];return !r?.error&&typeof r?.milliseconds==='number'&&Number.isFinite(r.milliseconds)&&r.milliseconds>=0?r.milliseconds:Infinity;};
@@ -368,6 +368,8 @@ function updateStatus(){
  if(tab==='logs'&&$('#log-lines'))$('#log-lines').textContent=state.logs.join('\n')||'Записей пока нет.';
 }
 function accept(value){if(value?.snapshot)value=value.snapshot;if(!value?.profiles)return;const old=lastSignature, previous=state;
+ const savedMethod=value.settings?.latency_method;
+ if(!previous || savedMethod!==previous.settings?.latency_method)bulkMethod=latencyMethods.some(([key])=>key===savedMethod)?savedMethod:'incy';
  if(state?.status!==value.status||state?.active!==value.active)httpCheck=null;
  state=value;
  if(!$('#view').dataset.ready){$('#view').dataset.ready='1';render();}

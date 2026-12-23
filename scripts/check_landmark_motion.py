@@ -12,7 +12,7 @@ def distinct(pairs):
     return out
 
 scenes = json.loads((folder / "landmark-motion.json").read_text(encoding="utf-8"), object_pairs_hook=distinct)
-assert set(scenes) == {p.stem for p in (folder / "landmarks").glob("*.png")}
+assert set(scenes) == {p.stem for p in (root / "assets/panorama-packs/src/pixel").glob("*.webp")}
 assert len(scenes) == 54
 
 def point(p, w=640, h=360):

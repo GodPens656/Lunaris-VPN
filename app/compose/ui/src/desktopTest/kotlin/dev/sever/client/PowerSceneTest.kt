@@ -1,6 +1,8 @@
 package dev.sever.client
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.CompositionLocalProvider
+import kotlinx.coroutines.flow.MutableStateFlow
 
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.InternalComposeUiApi
@@ -13,7 +15,6 @@ import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.IntSize
-import dev.sever.client.resources.Res
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -52,6 +53,7 @@ class PowerSceneTest {
         val landmarks: Boolean = true, val nature: NatureLandscape = NatureLandscape.Default,
         val typeface: String = "system",
         val pixelMode: Boolean = false,
+        val atlas: AtlasSource = TestAtlasSource,
     ) : AutoCloseable {
         val client = Fixture(region, label)
         var saved: Appearance? = null
@@ -82,7 +84,7 @@ class PowerSceneTest {
                 override fun copySubscriptionLink(link: String) {}
                 override fun dateTime(epochSeconds: Double) = ""
             }
-            scene.setContent { LunarisApp(client,platform,{1_800_000_000_000L},animateWallpaper=false,systemDark=!light) }
+            scene.setContent { CompositionLocalProvider(LocalAtlasSource provides atlas) { LunarisApp(client,platform,{1_800_000_000_000L},animateWallpaper=false,systemDark=!light) } }
         }
         fun render(ms: Int=16) {
             stamp += ms * 1_000_000L
@@ -93,7 +95,7 @@ class PowerSceneTest {
         fun hasArt() = nodes().any { n -> n.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it.startsWith("Пейзаж:") } == true }
         private val expected: BufferedImage? by lazy {
             if (region !in atlasLandmarks) null else runBlocking {
-                ImageIO.read(Res.readBytes(landmarkPath(region, pixelMode)).inputStream())
+                referenceAtlasBytes(region, pixelMode).decodeReferencePanorama()
             }
         }
         // A decoded texture can appear in the semantics tree one frame before the
@@ -345,7 +347,7 @@ class PowerSceneTest {
         val width = if (desktop) 832 else 412
         Home(width,860,"nl","🇳🇱 Амстердам",desktop,animate=false,pixelMode=pixel).use { home ->
             home.scene.setContent {
-                Column { AtlasPreviewSection(Appearance(animateLandmarks=false, pixelMode=pixel),desktop) }
+                WithTestAtlas { Column { AtlasPreviewSection(Appearance(animateLandmarks=false, pixelMode=pixel),desktop) } }
             }
             fun label(s: String) = home.nodes().firstOrNull { node ->
                 node.config.getOrNull(SemanticsProperties.Text)?.any { it.text==s }==true
@@ -365,6 +367,66 @@ class PowerSceneTest {
             assertEquals(0,home.client.toggles)
             home.click(requireNotNull(label("Скрыть предпросмотр")))
             home.waitFor { label(open)!=null && !home.hasArt() }
+        }
+    }
+
+    @Test fun panoramaTransferIsVisibleWithoutBlockingVpnOnPhoneAndDesktop() {
+        for ((w,h,desktop) in listOf(Triple(320,800,false), Triple(1120,830,true))) {
+            val realPackBytes=runBlocking { parseAtlasManifest(dev.sever.client.resources.Res.readBytes("files/atlas-packs-v1.json")).getValue(false).bytes }
+            val state = MutableStateFlow(AtlasTransfer(AtlasPhase.Downloading, realPackBytes/5+1, realPackBytes))
+            var cancels = 0; var retries = 0
+            val fake = object : AtlasSource by TestAtlasSource {
+                override fun progress(pixel: Boolean) = if (pixel) TestAtlasSource.progress(true) else state
+                override fun cancel(pixel: Boolean) { cancels++; state.value = state.value.copy(phase = AtlasPhase.Cancelled) }
+                override fun ensure(pixel: Boolean, manual: Boolean) {
+                    if (manual) { retries++; state.value = state.value.copy(phase = AtlasPhase.Downloading) }
+                }
+            }
+            Home(w,h,"fr","🇫🇷 Париж",desktop,animate=false,atlas=fake).use { home ->
+                fun node(tag:String) = home.nodes().firstOrNull { it.config.getOrNull(SemanticsProperties.TestTag)==tag }
+                fun text(label:String) = home.nodes().any { n -> n.config.getOrNull(SemanticsProperties.Text)?.any { label in it.text }==true }
+                home.waitFor { home.power().size==2 && text("Скачиваем панорамы") && text("20%") && node("atlas-action")!=null }
+                val panel = requireNotNull(node("atlas-transfer")).boundsInRoot
+                val action = requireNotNull(node("atlas-action")).boundsInRoot
+                assertTrue(action.width>=48 && action.height>=48)
+                assertTrue(panel.contains(action.center) && !home.currentButton().boundsInRoot.overlaps(panel))
+                assertTrue(home.title("Отключено")); assertFalse(home.hasArt())
+                System.getenv("LUNARIS_ATLAS_PREVIEW_DIR")?.let { dir ->
+                    val folder=File(dir).apply { mkdirs() }
+                    check(ImageIO.write(home.screen(),"png",File(folder,"panorama-download-" + w + ".png")))
+                }
+                home.click(home.currentButton()); home.waitFor { home.client.toggles==1 }
+                home.click(requireNotNull(node("atlas-action"))); home.waitFor { text("Скачивание отменено") }
+                assertEquals(1,cancels)
+                home.click(requireNotNull(node("atlas-action"))); home.waitFor { retries==1 && text("Скачиваем панорамы") }
+                state.value=state.value.copy(phase=AtlasPhase.Failed, problem=AtlasProblem.Network)
+                home.waitFor { text("Не удалось скачать панорамы") && text("Повторить") }
+                home.click(requireNotNull(node("atlas-action"))); home.waitFor { retries==2 }
+                state.value=state.value.copy(phase=AtlasPhase.Verifying)
+                home.waitFor { text("Проверяем скачанные файлы") }
+                state.value=state.value.copy(phase=AtlasPhase.Ready)
+                home.waitFor { home.hasVisibleArt() && node("atlas-transfer")==null }
+            }
+        }
+    }
+
+    @Test fun galleryOpensDownloadedPackOrOffersRetryWithoutSelectingAServer() {
+        val state = MutableStateFlow(AtlasTransfer(AtlasPhase.Failed, total=100_000, problem=AtlasProblem.Network))
+        var retries=0
+        val fake=object : AtlasSource by TestAtlasSource {
+            override fun progress(pixel:Boolean) = if(pixel) state else TestAtlasSource.progress(false)
+            override fun ensure(pixel:Boolean, manual:Boolean) { if(manual) { retries++; state.value=AtlasTransfer(AtlasPhase.Ready) } }
+        }
+        Home(360,820,"nl","🇳🇱 Амстердам",false,animate=false).use { home ->
+            home.scene.setContent { CompositionLocalProvider(LocalAtlasSource provides fake) {
+                Column { AtlasPreviewSection(Appearance(animateLandmarks=false,pixelMode=true),false) }
+            } }
+            fun label(s:String) = home.nodes().firstOrNull { node -> node.config.getOrNull(SemanticsProperties.Text)?.any { it.text==s }==true }
+            home.waitFor { label("Предпросмотр 54 панорам")!=null }; home.click(requireNotNull(label("Предпросмотр 54 панорам")))
+            home.waitFor { label("Повторить")!=null && !home.hasArt() }
+            home.click(requireNotNull(label("Повторить")))
+            home.waitFor { home.hasArt() && label("Скачано · доступно без интернета")!=null }
+            assertEquals(1,retries); assertEquals(0,home.client.toggles)
         }
     }
 

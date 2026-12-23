@@ -24,6 +24,8 @@ import dev.sever.client.resources.Res
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import org.jetbrains.compose.resources.decodeToImageBitmap
 import kotlin.math.roundToInt
 
@@ -31,54 +33,59 @@ internal const val LANDMARK_ASPECT_RATIO = 16f / 9f
 internal val LocalLandmarkMotion = staticCompositionLocalOf { true }
 
 internal fun landmarkPath(code: String, pixelMode: Boolean) =
-    if (pixelMode) "files/landmarks/$code.png" else "files/realistic/$code.jpg"
+    if (pixelMode) "files/landmarks/$code.webp" else "files/realistic/$code.webp"
 
 internal data class LoadedLandmark(val place: AtlasLandmark, val image: ImageBitmap, val motion: PreparedLandmarkMotion)
 internal fun loadLandmark(place: AtlasLandmark, image: ImageBitmap, marks: SceneMarks): LoadedLandmark =
     LoadedLandmark(place, image, prepareLandmarkMotion(place.region, marks))
 
-private sealed interface AtlasLayer {
-    data object Hall : AtlasLayer
-    data object Loading : AtlasLayer
-    data class Picture(val art: LoadedLandmark) : AtlasLayer
-    data class Failed(val place: AtlasLandmark) : AtlasLayer
+internal data class AtlasScene(
+    val place: AtlasLandmark?, val pixel: Boolean, val remote: Boolean,
+    val source: AtlasSource?, val art: LoadedLandmark?, val unreadable: Boolean, val retryDecode: () -> Unit,
+)
+
+/** Only readiness invalidates the artwork. Byte progress is observed in the strip, never the VPN controls. */
+@Composable
+internal fun rememberAtlasScene(place: AtlasLandmark?, pixel: Boolean): AtlasScene {
+    val source = LocalAtlasSource.current
+    val remote = place != null && !atlasBundled(place.region, pixel)
+    val ready = if (remote && source != null) {
+        val flow = remember(source, pixel) { source.progress(pixel).map { it.phase == AtlasPhase.Ready }.distinctUntilChanged() }
+        val state by flow.collectAsState(source.progress(pixel).value.phase == AtlasPhase.Ready)
+        state
+    } else !remote
+    LaunchedEffect(remote, source, pixel) { if (remote) source?.ensure(pixel) }
+    return key(place, pixel, source, ready) {
+        var art by remember { mutableStateOf<LoadedLandmark?>(null) }
+        var unreadable by remember { mutableStateOf(false) }
+        var attempt by remember { mutableIntStateOf(0) }
+        LaunchedEffect(attempt) {
+            unreadable = false
+            if (place != null && ready) try {
+                art = withContext(Dispatchers.Default) {
+                    val bytes = if (remote) source?.read(place.region, pixel) else Res.readBytes(landmarkPath(place.region, pixel))
+                    bytes?.let { loadLandmark(place, it.decodeToImageBitmap(), LandmarkMotionMetadata.all().getValue(place.region)) }
+                }
+                unreadable = art == null
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { unreadable = true }
+        }
+        AtlasScene(place, pixel, remote, source, art, unreadable) { attempt++ }
+    }
 }
 
 @Composable
-internal fun LandmarkOrHallBackground(scene: HallScene, compact: Boolean, modifier: Modifier) {
-    val place = scene.landmark
-    val loaded by produceState<AtlasLayer>(AtlasLayer.Loading, place, scene.pixelMode) {
-        if (place == null) { value = AtlasLayer.Hall; return@produceState }
-        // Keep the preceding picture while the new texture decodes. Do not flash
-        // the fallback hall (and its flag) underneath a supported, loading city.
-        value = try {
-            withContext(Dispatchers.Default) {
-                val bitmap = Res.readBytes(landmarkPath(place.region, scene.pixelMode)).decodeToImageBitmap()
-                AtlasLayer.Picture(loadLandmark(place, bitmap, LandmarkMotionMetadata.all().getValue(place.region)))
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) { AtlasLayer.Failed(place) }
-    }
-    val current = loaded
-    val display = when {
-        place == null -> AtlasLayer.Hall
-        current is AtlasLayer.Picture -> current
-        current is AtlasLayer.Failed && current.place == place -> AtlasLayer.Hall
-        else -> AtlasLayer.Loading
-    }
-    Crossfade(display, modifier.clipToBounds(),
+internal fun LandmarkOrHallBackground(scene: HallScene, compact: Boolean, modifier: Modifier, art: LoadedLandmark?) {
+    Crossfade(art, modifier.clipToBounds(),
         animationSpec = tween(if (scene.animate && LocalScreenTransitions.current) 220 else 0),
-        label = "connection-landmark") { layer ->
-        when (layer) {
-            is AtlasLayer.Picture -> {
-                val image = layer.art.image
-                val bounds = Modifier.fillMaxSize().wrapContentSize()
-                    .aspectRatio(image.width.toFloat() / image.height)
-                LandmarkBackdrop(layer.art, scene.animate, bounds)
-            }
-            AtlasLayer.Hall -> HallBackground(scene, compact, Modifier.fillMaxSize())
-            else -> Box(Modifier.fillMaxSize())
+        label = "connection-landmark") { picture ->
+        if (picture == null) {
+            // Bundled art is always available, also while offline. No flag overlays on country previews.
+            HallBackground(if (scene.landmark != null) scene.copy(flag = null) else scene, compact, Modifier.fillMaxSize())
+        } else {
+            val image = picture.image
+            val bounds = Modifier.fillMaxSize().wrapContentSize().aspectRatio(image.width.toFloat() / image.height)
+            LandmarkBackdrop(picture, scene.animate, bounds)
         }
     }
 }

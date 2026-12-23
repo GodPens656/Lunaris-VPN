@@ -113,7 +113,7 @@ impl Default for Settings {
             update_minutes: 360,
             probe_url: "https://www.gstatic.com/generate_204".into(),
             verify_connection: false,
-            latency_method: "proxy".into(),
+            latency_method: crate::proxy_ping::DEFAULT_METHOD.into(),
             auto_sort_ping: true,
             auto_server: false,
             keep_working_auto_server: false,
@@ -189,7 +189,7 @@ impl Settings {
         if !matches!(self.qwdtt_mode.as_str(), "auto" | "wg" | "raw") {
             return Err("Допустимые режимы qWDTT — автоматически, WG и Raw.".into());
         }
-        if !matches!(self.latency_method.as_str(), "tcp" | "icmp" | "proxy") {
+        if !crate::proxy_ping::valid_method(&self.latency_method) {
             return Err("Неизвестный метод измерения.".into());
         }
         if self.mixed_port < 1024 || self.api_port < 1024 || self.mixed_port == self.api_port {

@@ -46,7 +46,10 @@ internal fun ConnectionCard(
     val choosing = state.flag("auto_selecting")
     val empty = state.array("profiles").isEmpty()
     val caption = statusLabels[status] ?: "Отключено"
-    val docked = hall?.nature != null || dockPower(hall?.landmark?.region)
+    val atlas = rememberAtlasScene(hall?.landmark, hall?.pixelMode == true)
+    // Show normal connection status/controls on the bundled hall until verified art is visible.
+    val visibleHall = if (hall?.landmark != null && atlas.art == null) hall.copy(landmark = null, flag = null) else hall
+    val docked = visibleHall?.nature != null || dockPower(visibleHall?.landmark?.region)
     val desktopScene = desktop && docked
     val backdrop = if (desktopScene) rememberGlassBackdrop(12.dp) else null
     val showStats = !empty || status == "connected"
@@ -69,7 +72,7 @@ internal fun ConnectionCard(
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val bannerWidth = maxWidth
             val compact = maxWidth < (if (hall == null || desktopScene) 480.dp else 700.dp) * LocalDensity.current.fontScale
-            val landmark = hall?.landmark != null
+            val landmark = visibleHall?.landmark != null
             // Stacked controls need their own space below a narrow 16:9 picture.
             val overlayStats = desktopScene && !(landmark && compact)
             val statusWidth = if (compact && hall != null) maxWidth * 0.65f else maxWidth
@@ -94,7 +97,7 @@ internal fun ConnectionCard(
                     size = if (compact) 102.dp else (maxWidth / 5).coerceIn(108.dp, 136.dp), caption = caption)
             }
             Column(Modifier.fillMaxWidth()) {
-                ConnectionBanner(look, compact, hall, backdrop) {
+                ConnectionBanner(look, compact, visibleHall, backdrop, atlas.art) {
                     if (docked) {
                         // Statistics share the 16:9 frame on desktop. Reserve their
                         // measured height first and dock the power button just above them.
@@ -152,6 +155,7 @@ internal fun ConnectionCard(
                         }
                     }
                 }
+                AtlasDownloadStrip(atlas)
                 if (compact && !overlayStats) compactControls(null)
                 if (sitesOpen) {
                     HorizontalDivider()
@@ -168,7 +172,7 @@ internal fun ConnectionCard(
 
 @Composable
 private fun ConnectionBanner(
-    look: Chrome, compact: Boolean, hall: HallScene?, backdrop: GlassBackdrop?, content: @Composable ColumnScope.() -> Unit,
+    look: Chrome, compact: Boolean, hall: HallScene?, backdrop: GlassBackdrop?, art: LoadedLandmark?, content: @Composable ColumnScope.() -> Unit,
 ) {
     if (hall == null) {
         Column((if (look.theme == "simple") Modifier else Modifier.horizon(look, compact)).testTag("connection-banner"), content = content)
@@ -183,7 +187,7 @@ private fun ConnectionBanner(
     Box(Modifier.testTag("connection-banner")) {
         val background = Modifier.matchParentSize().captureBackdrop(backdrop)
         if (hall.nature != null) NatureBackground(hall.nature, hall.pixelMode, background)
-        else LandmarkOrHallBackground(hall, compact, background)
+        else LandmarkOrHallBackground(hall, compact, background, art)
         CompositionLocalProvider(LocalChrome provides banner, LocalContentColor provides banner.ink) {
             if (panorama) {
                 val px = LocalDensity.current.density

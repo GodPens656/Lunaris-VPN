@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+app/compose/ui/src/commonMain/composeResources/files/atlas-packs-*.json text eol=lf
+assets/panorama-packs/src/**/*.webp binary

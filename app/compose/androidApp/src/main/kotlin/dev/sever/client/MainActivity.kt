@@ -11,6 +11,7 @@ import android.os.PersistableBundle
 import android.text.format.DateFormat
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -53,8 +54,14 @@ class MainActivity : ComponentActivity() {
                     DateFormat.getTimeFormat(this@MainActivity).format(date)
             }
         }
+        val tutorial = ViewModelProvider(this)[TutorialViewModel::class.java].session
         setContentView(ComposeView(this).apply {
-            setContent { LunarisApp(client, platform, System::currentTimeMillis, animateWallpaper = wallpaperVisible) }
+            setContent {
+                WithAtlasPacks(File(noBackupFilesDir, "panoramas")) {
+                    LunarisApp(client, platform, System::currentTimeMillis, animateWallpaper = wallpaperVisible,
+                        tutorial = tutorial.takeIf { wallpaperVisible })
+                }
+            }
         })
     }
 

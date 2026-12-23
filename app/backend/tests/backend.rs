@@ -73,7 +73,7 @@ impl Host for Fake {
     async fn snapshot(&self) -> Result<CoreState> {
         Ok(self.state.lock().unwrap().clone())
     }
-    async fn probe_active(&self, _: &Settings) -> latency::Latency {
+    async fn probe_active(&self, _: &Settings, _: bool) -> latency::Latency {
         if self.no_reply.load(Ordering::SeqCst) || self.active_no_reply.load(Ordering::SeqCst) {
             return latency::Latency::error("Нет ответа");
         }

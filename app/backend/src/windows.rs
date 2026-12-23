@@ -1568,7 +1568,7 @@ impl Host for WindowsHost {
         }
         Ok(json!({"logged_in": false}))
     }
-    async fn probe_active(&self, settings: &Settings) -> Latency {
+    async fn probe_active(&self, settings: &Settings, proxy_only: bool) -> Latency {
         let (mut connection, zapret_active) = {
             let session = self.session.lock().await;
             (
@@ -1576,6 +1576,9 @@ impl Host for WindowsHost {
                 matches!(session.api, Some(CoreApi::Zapret)),
             )
         };
+        if zapret_active && proxy_only {
+            return Latency::error("Нет активного маршрута через прокси");
+        }
         if zapret_active {
             return tokio::select! {
                 biased;

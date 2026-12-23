@@ -25,6 +25,11 @@ kotlin {
         commonTest.dependencies { implementation(kotlin("test")) }
         val jvmMain by creating { dependsOn(commonMain.get()) }
         androidMain.get().dependsOn(jvmMain)
+        // Authoring sources are available only on the test classpath, never in the app.
+        val desktopTest by getting {
+            resources.srcDir(providers.environmentVariable("LUNARIS_ATLAS_FIXTURES").orNull
+                ?: rootProject.projectDir.resolve("../../assets/panorama-packs/src").absolutePath)
+        }
         val desktopMain by getting {
             dependsOn(jvmMain)
             dependencies {

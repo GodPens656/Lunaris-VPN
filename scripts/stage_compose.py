@@ -7,6 +7,8 @@ import shutil
 
 from PIL import Image
 
+from stage_atlas_resources import retire_stale_panorama_inputs
+
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = "app/plugins/lunaris-native/android"
 
@@ -38,6 +40,8 @@ def stage(output: Path, target: str):
     output = output.resolve()
     if not str(output).isascii() or output == ROOT or ROOT in output.parents:
         raise SystemExit("Choose a separate ASCII build directory.")
+    # copytree(dirs_exist_ok=True) does not remove paintings from older staged builds.
+    retire_stale_panorama_inputs(ROOT, output)
     for relative in ("app/backend", "app/compose"):
         shutil.copytree(ROOT / relative, output / relative, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("build", "target", ".gradle", ".kotlin", "local.properties"))

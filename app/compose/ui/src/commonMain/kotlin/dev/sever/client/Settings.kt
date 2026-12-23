@@ -31,9 +31,13 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal fun LazyListScope.settings(
     model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, openAppearance: () -> Unit,
+    openTutorial: (() -> Unit)?,
 ) {
     item("appearance") {
         SettingsPanel("Кастомизация", Glyph.Moon, "Тема, обои, шрифт и навигация", openAppearance, Glyph.Arrow)
+    }
+    if (openTutorial != null) item("tutorial") {
+        SettingsPanel("Обучение", Glyph.Globe, "Как добавить сервер и подключиться к VPN", openTutorial, Glyph.Arrow)
     }
     item("connection") {
         SettingsSection("Подключение", Glyph.Shield, "Ядро, IPv6 и проверка соединения") {
@@ -51,8 +55,8 @@ internal fun LazyListScope.settings(
             }
             Toggle(model, "Поддержка IPv6", "ipv6")
             Toggle(model, "Проверять HTTPS при подключении", "verify_connection")
-            SettingPicker(model, "Метод проверки серверов", "latency_method", probeMethods,
-                !state.flag("auto_selecting") || state.text("status") != "connecting")
+            ProbeMethodPicker(model, "Метод проверки серверов",
+                enabled = !state.flag("auto_selecting") || state.text("status") != "connecting", showHelp = true)
             TextSetting(model, "Адрес проверки HTTPS", "probe_url")
             if (platform.desktop) {
                 TextSetting(model, "Путь к sing-box (необязательно)", "core_path")

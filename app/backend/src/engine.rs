@@ -2,6 +2,7 @@ use crate::{
     config, dns,
     latency::{self, Latency},
     models::*,
+    proxy_ping::{self, ProxyTiming},
     parser, qwdtt,
     redaction::SafeLog,
     storage::Repository,
@@ -59,7 +60,7 @@ pub trait Host: Send + Sync {
             .buffer_unordered(concurrency)
             .boxed()
     }
-    async fn probe_active(&self, settings: &Settings) -> Latency {
+    async fn probe_active(&self, settings: &Settings, _proxy_only: bool) -> Latency {
         latency::proxy(settings).await
     }
     async fn check_http_sites(&self, _site: Option<&str>) -> Result<Value> {
@@ -96,6 +97,10 @@ fn server_candidates(state: &State) -> Result<Vec<(String, &Profile)>> {
         .iter()
         .filter(move |p| source == "all" || p.source_id.as_deref().unwrap_or("manual") == source)
         .filter(move |p| {
+            ProxyTiming::from_method(&state.settings.latency_method)
+                .map_or(true, |timing| timing.allows(p.protocol()))
+        })
+        .filter(move |p| {
             source == zapret::SOURCE
                 || state.settings.latency_method == "proxy"
                 || !matches!(p.protocol(), "qwdtt" | zapret::SOURCE)
@@ -125,13 +130,8 @@ fn server_measurements<'a>(
     method: &'a str,
     active: Option<&str>,
 ) -> BoxStream<'a, (String, Latency)> {
-    if method == "proxy" {
-        let (mut connected, candidates): (Vec<_>, Vec<_>) = profiles
-            .into_iter()
-            .partition(|(key, _)| Some(key.as_str()) == active);
-        let current = stream::iter(connected.pop())
-            .then(move |(key, _)| async move { (key, host.probe_active(settings).await) });
-        stream::select(current, host.probe_many(candidates, settings)).boxed()
+    if let Some(timing) = ProxyTiming::from_method(method) {
+        proxy_ping::measurements(timing, host, profiles, settings, active)
     } else {
         stream::iter(profiles)
             .map(move |(key, profile)| async move {
@@ -156,9 +156,9 @@ async fn ranked_servers(
         .enumerate()
         .map(|(index, (key, _))| (key.clone(), index))
         .collect();
-    let measurements = if method == "proxy"
-        || candidates.iter().all(|(_, p)| p.protocol() == zapret::SOURCE)
-    {
+    let measurements = if let Some(timing) = ProxyTiming::from_method(method) {
+        proxy_ping::measurements(timing, host, candidates, settings, None)
+    } else if candidates.iter().all(|(_, p)| p.protocol() == zapret::SOURCE) {
         host.probe_many(candidates, settings)
     } else {
         stream::iter(candidates)
@@ -1386,7 +1386,8 @@ impl Engine {
                 let method = args["method"]
                     .as_str()
                     .unwrap_or_else(|| {
-                        if !profiles.is_empty()
+                        if settings.latency_method != "incy"
+                            && !profiles.is_empty()
                             && profiles.iter().all(|p| p.protocol() == zapret::SOURCE)
                         {
                             "proxy"
@@ -1395,7 +1396,7 @@ impl Engine {
                         }
                     })
                     .to_string();
-                if !["tcp", "icmp", "proxy"].contains(&method.as_str()) {
+                if !proxy_ping::valid_method(&method) {
                     return Err("Неизвестный метод измерения.".into());
                 }
                 let profiles = profiles.into_iter().map(|p| (p.key(), p)).collect();
@@ -1488,7 +1489,7 @@ impl Host for AndroidHost {
     async fn qwdtt_vk_logout(&self) -> Result<Value> {
         self.invoke("qwdtt_vk_logout", json!({})).await
     }
-    async fn probe_active(&self, settings: &Settings) -> Latency {
+    async fn probe_active(&self, settings: &Settings, _proxy_only: bool) -> Latency {
         match self.site_check_route().await {
             Ok(Some(route @ (port, _))) => {
                 let result = latency::proxy_get(

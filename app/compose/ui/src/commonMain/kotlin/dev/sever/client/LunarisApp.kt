@@ -70,7 +70,6 @@ private enum class Page(val title: String, val icon: Glyph) {
     Subscriptions("Подписки", Glyph.Link), Settings("Настройки", Glyph.Settings), Logs("Журнал", Glyph.Log)
 }
 
-internal val probeMethods = listOf("tcp" to "TCP/UDP", "icmp" to "ICMP", "proxy" to "PROXY GET")
 internal val connectionModes = listOf("proxy" to "Системный прокси", "tun" to "TUN · весь трафик")
 internal val statusLabels = mapOf(
     "disconnected" to "Отключено", "connected" to "Подключено", "connecting" to "Подключается…",
@@ -161,6 +160,7 @@ fun LunarisApp(
     openSettings: Int = 0,
     animateWallpaper: Boolean = true,
     systemDark: Boolean = isSystemInDarkTheme(),
+    tutorial: TutorialSession? = null,
     windowAppearance: @Composable (Boolean, Color, Color) -> Unit = { _, _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
@@ -323,7 +323,7 @@ fun LunarisApp(
                                                 { importMode = "manual" }, { confirmation = it })
                                             Page.Subscriptions -> subscriptions(model, snapshot, platform, now,
                                                 { importMode = "subscription" }, { confirmation = it })
-                                            Page.Settings -> settings(model, snapshot, platform, now, openAppearance)
+                                            Page.Settings -> settings(model, snapshot, platform, now, openAppearance, tutorial?.let { it::start })
                                             Page.Logs -> item("log") {
                                                 ConnectionLog(snapshot.strings("logs"), if (appearance.pixelMode) family else FontFamily.Monospace)
                                             }
@@ -368,8 +368,11 @@ fun LunarisApp(
                         appearance = next
                         platform.saveAppearance(next.encode())
                     }
-                }, dismissAppearance)
+                }, dismissAppearance, tutorial?.let { session -> { dismissAppearance(); session.start() } })
             }
+            if (tutorial != null) TutorialHost(tutorial,
+                available = importRequest == null && confirmation == null && !appearanceOpen && model.update == null,
+            )
             ChromeDialogHost(model.update, { model.update = null }) { update ->
                 ChromeDialog("Доступно обновление", Glyph.Down, { model.update = null }, "Скачать", {
                     model.command("download_app_update", arg("version", update.text("version").orEmpty())) { model.update = null }
@@ -687,11 +690,12 @@ private fun accentColor(value: String) =
 @Composable
 private fun AppearanceDialog(
     appearance: Appearance, desktop: Boolean, time: FloatState, flag: CountryFlag?,
-    change: ((Appearance) -> Appearance) -> Unit, dismiss: () -> Unit,
+    change: ((Appearance) -> Appearance) -> Unit, dismiss: () -> Unit, openTutorial: (() -> Unit)?,
 ) {
     val look = LocalChrome.current
     ChromeDialog("Кастомизация", Glyph.Moon, dismiss, "Готово", dismiss) {
         AppearanceSwitch("Lite режим", appearance.liteMode) { checked -> change { it.copy(liteMode = checked) } }
+        if (appearance.liteMode && openTutorial != null) ChromeButton("Обучение", openTutorial, glyph = Glyph.Globe)
         Picker("Анимированные обои", appearance.wallpaper.id, WallpaperMode.entries.map { it.id to it.title }) { id ->
             change { it.copy(wallpaper = WallpaperMode.entries.first { mode -> mode.id == id }) }
         }
@@ -961,10 +965,10 @@ private fun LazyListScope.servers(
                     }
                     val probe: @Composable (Modifier) -> Unit = { modifier ->
                         if (source == "zapret2") {
-                            Caption("Проверка HTTPS GET", modifier)
+                            Caption(if (model.settings.text("latency_method") == "incy")
+                                "Incy Ping недоступен для этого источника" else "Проверка HTTPS GET", modifier)
                         } else {
-                            Picker("Метод проверки", model.settings.text("latency_method").orEmpty(), probeMethods,
-                                modifier, !switching) { model.save("latency_method", JsonPrimitive(it)) }
+                            ProbeMethodPicker(model, "Метод проверки", modifier, enabled = !switching)
                         }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
