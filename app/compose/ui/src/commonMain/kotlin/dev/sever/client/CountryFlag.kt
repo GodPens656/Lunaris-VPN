@@ -73,11 +73,7 @@ wf:116x77 ws:116x58 xk:116x83 ye:116x77 yt:116x77 za:116x77 zm:116x77 zw:116x58
     )
 }.toMap()
 
-private fun String.regionLetter(index: Int): Char? {
-    if (getOrNull(index) != '\uD83C') return null
-    val letter = getOrNull(index + 1)?.code ?: return null
-    return if (letter in 0xDDE6..0xDDFF) 'a' + (letter - 0xDDE6) else null
-}
+internal fun flagForRegion(region: String): CountryFlag? = flagsByRegion[region]
 
 internal fun String.flagAt(index: Int): CountryFlag? {
     val first = regionLetter(index) ?: return null

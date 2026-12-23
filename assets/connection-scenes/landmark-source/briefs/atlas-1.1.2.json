@@ -1,0 +1,19 @@
+{
+  "style": "Opaque, edge-to-edge 640 × 360 atmospheric detailed pixel art. No flags, text, interface, signs or watermarks. Existing water animation masks are authored for the finished compositions.",
+  "locations": {
+    "NL": "Amsterdam, Prinsengracht. Leaning historical canal houses, Westerkerk tower and bridge along the water.",
+    "GB": "London, Thames. The Palace of Westminster, Elizabeth Tower (Big Ben), city river frontage.",
+    "BE": "Brussels, Heysel. Atomium spheres and truss legs, trees, paths and exhibition grounds.",
+    "FI": "Helsinki seen from its South Harbour. White Lutheran cathedral’s green domes above the waterfront.",
+    "SE": "Stockholm City Hall. Brick waterfront building with its Three Crowns tower, city reflecting in Lake Mälaren.",
+    "MC": "Monte Carlo, Monaco. Belle Époque casino and palms in Place du Casino, inland looking at the façade.",
+    "SK": "Bratislava, Slovakia. Four corner towers above the Danube, layered streets under the castle bluff.",
+    "AL": "Gjirokastra, Albania. Stone ridge fortress, Ottoman-era stone roofs, Drino Valley and mountains.",
+    "AM": "Armenia. Khor Virap monastery sits below distant Mount Ararat, with a rural mountain plain.",
+    "GE": "Georgia. Gergeti Trinity Church on its hill, Mount Kazbek and Greater Caucasus behind.",
+    "KZ": "Astana, Kazakhstan. Distinctive Baiterek golden sphere and trunk and contemporary boulevard.",
+    "US": "New York Harbor, USA. Statue of Liberty on Liberty Island with distant Lower Manhattan and One World Trade Center.",
+    "HK": "Hong Kong. Victoria Harbour, Hong Kong Island waterfront skyline seen from Kowloon, IFC and Victoria Peak.",
+    "SG": "Singapore. Marina Bay Sands with its three towers and SkyPark, modern Marina Bay skyline and water."
+  }
+}

@@ -57,7 +57,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.sever.client.resources.Res
 import dev.sever.client.resources.lunaris_brand
+import dev.sever.client.resources.monocraft
+import dev.sever.client.resources.monocraft_semibold
 import kotlinx.serialization.json.*
+import org.jetbrains.compose.resources.Font
 import org.jetbrains.compose.resources.painterResource
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -76,7 +79,7 @@ internal val statusLabels = mapOf(
 private val navigationOptions = listOf("auto" to "Автоматически", "top" to "Сверху", "bottom" to "Снизу",
     "left" to "Слева", "right" to "Справа")
 private val fontOptions = listOf("system" to "Системный", "sans" to "Без засечек",
-    "serif" to "С засечками", "mono" to "Моноширинный")
+    "serif" to "С засечками", "mono" to "Моноширинный", "monocraft" to "Minecraft · Monocraft")
 private val fontSizes = listOf("90", "100", "110", "120").map { it to "$it%" }
 private val iconOptions = listOf("normal" to "Обычные", "thin" to "Тонкие", "bold" to "Утолщённые")
 
@@ -90,6 +93,10 @@ internal data class Appearance(
     val animateTransitions: Boolean = true,
     val showFlag: Boolean = false,
     val showHall: Boolean = true,
+    val showLandmarks: Boolean = true,
+    val pixelMode: Boolean = false,
+    val nature: NatureLandscape = NatureLandscape.Default,
+    val animateLandmarks: Boolean = true,
     val showQuickConnect: Boolean = true,
     val liteMode: Boolean = false,
     val navigation: String = "auto",
@@ -97,12 +104,16 @@ internal data class Appearance(
     val fontScale: String = "100",
     val icons: String = "normal",
 ) {
+    val effectiveFont: String get() = if (pixelMode) "monocraft" else font
+
     fun encode() = json(
         "theme" to JsonPrimitive(theme), "scheme" to JsonPrimitive(scheme),
         "accent" to JsonPrimitive(accent), "wallpaper" to JsonPrimitive(wallpaper.id),
         "intensity" to JsonPrimitive(intensity / 100f), "glass" to JsonPrimitive(glass.id),
         "animate_transitions" to JsonPrimitive(animateTransitions), "show_flag" to JsonPrimitive(showFlag),
-        "show_hall" to JsonPrimitive(showHall),
+        "show_hall" to JsonPrimitive(showHall), "show_landmarks" to JsonPrimitive(showLandmarks),
+        "pixel_mode" to JsonPrimitive(pixelMode),
+        "nature" to JsonPrimitive(nature.id), "animate_landmarks" to JsonPrimitive(animateLandmarks),
         "show_quick_connect" to JsonPrimitive(showQuickConnect), "navigation" to JsonPrimitive(navigation),
         "lite_mode" to JsonPrimitive(liteMode),
         "font" to JsonPrimitive(font), "font_scale" to JsonPrimitive(fontScale), "icons" to JsonPrimitive(icons),
@@ -127,6 +138,10 @@ internal data class Appearance(
                 animateTransitions = flag("animate_transitions", defaults.animateTransitions),
                 showFlag = flag("show_flag", defaults.showFlag),
                 showHall = flag("show_hall", defaults.showHall),
+                showLandmarks = flag("show_landmarks", defaults.showLandmarks),
+                pixelMode = flag("pixel_mode", defaults.pixelMode),
+                nature = NatureLandscape.entries.firstOrNull { it.id == data.text("nature") } ?: defaults.nature,
+                animateLandmarks = flag("animate_landmarks", defaults.animateLandmarks),
                 showQuickConnect = flag("show_quick_connect", defaults.showQuickConnect),
                 liteMode = flag("lite_mode", defaults.liteMode),
                 navigation = option("navigation", navigationOptions, defaults.navigation),
@@ -194,6 +209,9 @@ fun LunarisApp(
     val profile = profiles.find { it.text("key") == selected }
     val selectedName = profile?.text("name")?.takeIf { (appearance.showFlag || appearance.showHall) && !appearance.liteMode }
     val serverFlag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
+    val hallLandmark = remember(selectedName, appearance.showHall, appearance.showLandmarks) {
+        if (appearance.showHall && appearance.showLandmarks) firstAtlasLandmark(selectedName) else null
+    }
     val flag = serverFlag.takeIf { appearance.showFlag }
     val wallpaperTime = rememberWallpaperTime(animateWallpaper && appearance.wallpaper != WallpaperMode.Off)
     val status = snapshot?.text("status")
@@ -202,10 +220,14 @@ fun LunarisApp(
     val canToggle = snapshot != null && !model.togglePending && !model.busy && status != "disconnecting" &&
         (status == "connected" || status == "connecting" || (hasTarget && !choosing))
     val openAppearance = { appearanceOpen = true }
-    val family = when (appearance.font) {
+    val family = when (appearance.effectiveFont) {
         "sans" -> FontFamily.SansSerif
         "serif" -> FontFamily.Serif
         "mono" -> FontFamily.Monospace
+        "monocraft" -> FontFamily(
+            Font(Res.font.monocraft),
+            Font(Res.font.monocraft_semibold, FontWeight.SemiBold),
+        )
         else -> FontFamily.Default
     }
     val density = LocalDensity.current
@@ -220,6 +242,7 @@ fun LunarisApp(
         CompositionLocalProvider(
             LocalChrome provides look, LocalContentColor provides look.ink, LocalDensity provides fontDensity,
             LocalScreenTransitions provides appearance.animateTransitions,
+            LocalLandmarkMotion provides (appearance.animateLandmarks && animateWallpaper && !appearance.liteMode),
         ) {
             GlassScene(appearance.wallpaper, appearance.intensity / 100f, wallpaperTime, flag, platform.desktop) {
                 val wide = maxWidth >= 680.dp
@@ -284,7 +307,13 @@ fun LunarisApp(
                                         when (destination) {
                                             Page.Home -> {
                                                 home(model, snapshot, profile, platform, now, canToggle,
-                                                    hall = if (appearance.showHall) HallScene(serverFlag, animateWallpaper, systemDark) else null,
+                                                    hall = when {
+                                                        appearance.showHall -> HallScene(serverFlag, animateWallpaper, systemDark,
+                                                            landmark = hallLandmark, pixelMode = appearance.pixelMode)
+                                                        appearance.nature != NatureLandscape.Default -> HallScene(null, false, systemDark,
+                                                            nature = appearance.nature, pixelMode = appearance.pixelMode)
+                                                        else -> null
+                                                    },
                                                     onServers = { search = ""; page = Page.Servers },
                                                     onImport = { importMode = "subscription" })
                                                 servers(model, snapshot, null, {}, { importMode = "manual" },
@@ -295,7 +324,9 @@ fun LunarisApp(
                                             Page.Subscriptions -> subscriptions(model, snapshot, platform, now,
                                                 { importMode = "subscription" }, { confirmation = it })
                                             Page.Settings -> settings(model, snapshot, platform, now, openAppearance)
-                                            Page.Logs -> item("log") { ConnectionLog(snapshot.strings("logs")) }
+                                            Page.Logs -> item("log") {
+                                                ConnectionLog(snapshot.strings("logs"), if (appearance.pixelMode) family else FontFamily.Monospace)
+                                            }
                                         }
                                     }
                                 }
@@ -402,7 +433,9 @@ private fun Header(page: Page, snapshot: JsonObject?, canToggle: Boolean, showQu
     minimize: (() -> Unit)?, appearance: () -> Unit) {
     val look = LocalChrome.current
     val status = snapshot?.text("status")
-    Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = if (wide) 23.dp else 15.dp),
+    // The quick action has a 48dp touch target around a 42dp face. Keep the header height unchanged.
+    val headerInset = (if (wide) 23.dp else 15.dp) - if (showQuickConnect && snapshot != null) 3.dp else 0.dp
+    Row(Modifier.fillMaxWidth().padding(horizontal = horizontal, vertical = headerInset),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(page.title, Modifier.weight(1f).semantics { heading() }, color = look.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
             fontSize = if (wide) 29.sp else 23.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.75).sp)
@@ -593,7 +626,7 @@ internal fun Caption(value: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ConnectionLog(lines: List<String>) {
+private fun ConnectionLog(lines: List<String>, family: FontFamily) {
     val look = LocalChrome.current
     val text = remember(lines) { lines.joinToString("\n").ifEmpty { "Записей пока нет." } }
     Panel {
@@ -602,7 +635,7 @@ private fun ConnectionLog(lines: List<String>) {
             onValueChange = {},
             modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Журнал подключения" },
             readOnly = true,
-            textStyle = TextStyle(color = look.ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp),
+            textStyle = TextStyle(color = look.ink, fontFamily = family, fontSize = 12.sp, lineHeight = 18.sp),
         )
     }
 }
@@ -674,8 +707,36 @@ private fun AppearanceDialog(
         Slider(appearance.intensity.toFloat(), { value -> change { it.copy(intensity = value.roundToInt()) } },
             valueRange = 10f..100f, enabled = appearance.wallpaper != WallpaperMode.Off)
         AppearanceSwitch("Показывать флаг на фоне", appearance.showFlag) { checked -> change { it.copy(showFlag = checked) } }
+        AppearanceSwitch("Пиксельный режим", appearance.pixelMode) { checked -> change { it.copy(pixelMode = checked) } }
+        Caption("Пиксельные пейзажи и шрифт Minecraft · Monocraft")
         AppearanceSwitch("Фон с флагом", appearance.showHall) { checked -> change { it.copy(showHall = checked) } }
-        Caption("Ратуша в карточке подключения. Флаг на крыше определяется по эмодзи в названии сервера.")
+        if (appearance.showHall) {
+            AppearanceSwitch("Отдельные картинки для Европы и 3 стран", appearance.showLandmarks) { checked ->
+                change { it.copy(showLandmarks = checked) }
+            }
+            if (appearance.showLandmarks) {
+                Caption("Для Европы, США, Гонконга и Сингапура пейзаж выбирается по флагу в названии сервера. Для остальных стран остаётся ратуша.")
+                AppearanceSwitch("Анимация воды", appearance.animateLandmarks) { checked ->
+                    change { it.copy(animateLandmarks = checked) }
+                }
+                AtlasPreviewSection(appearance, desktop)
+            } else {
+                Caption("На карточке подключения будет ратуша с флагом выбранного сервера.")
+            }
+        } else {
+            Picker("Пейзаж на карточке подключения", appearance.nature.id, NatureLandscape.entries.map { it.id to it.title }) { id ->
+                change { it.copy(nature = NatureLandscape.entries.first { scene -> scene.id == id }) }
+            }
+            if (appearance.nature.supportsWaterMotion) {
+                AppearanceSwitch("Анимация воды", appearance.animateLandmarks) { checked ->
+                    change { it.copy(animateLandmarks = checked) }
+                }
+            }
+            if (appearance.nature != NatureLandscape.Default) {
+                NatureBackground(appearance.nature, appearance.pixelMode,
+                    Modifier.fillMaxWidth().aspectRatio(if (desktop) 3.2f else 1.9f).clip(previewShape))
+            }
+        }
         AppearanceSwitch("Мини-кнопка подключения", appearance.showQuickConnect) { checked ->
             change { it.copy(showQuickConnect = checked) }
         }
@@ -702,7 +763,11 @@ private fun AppearanceDialog(
             change { it.copy(navigation = position) }
         }
         Picker("Значки", appearance.icons, iconOptions) { style -> change { it.copy(icons = style) } }
-        Picker("Шрифт", appearance.font, fontOptions) { font -> change { it.copy(font = font) } }
+        if (appearance.pixelMode) {
+            Caption("Шрифт Minecraft · Monocraft выбран в пиксельном режиме")
+        } else {
+            Picker("Шрифт", appearance.font, fontOptions) { font -> change { it.copy(font = font) } }
+        }
         Picker("Размер текста", appearance.fontScale, fontSizes) { scale -> change { it.copy(fontScale = scale) } }
     }
 }

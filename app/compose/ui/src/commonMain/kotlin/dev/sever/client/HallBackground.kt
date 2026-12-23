@@ -26,13 +26,21 @@ import dev.sever.client.resources.Res
 import dev.sever.client.resources.hall_desktop
 import dev.sever.client.resources.hall_phone
 import dev.sever.client.resources.lunaris_flags
+import dev.sever.client.resources.realistic_hall_desktop
+import dev.sever.client.resources.realistic_hall_desktop_day
+import dev.sever.client.resources.realistic_hall_phone
+import dev.sever.client.resources.realistic_hall_phone_day
 import org.jetbrains.compose.resources.imageResource
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-internal data class HallScene(val flag: CountryFlag?, val animate: Boolean, val dark: Boolean)
+internal data class HallScene(
+    val flag: CountryFlag?, val animate: Boolean, val dark: Boolean, val landmark: AtlasLandmark? = null,
+    val nature: NatureLandscape? = null,
+    val pixelMode: Boolean = false,
+)
 
 private val daylight = ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
     1.24f, 0.26f, 0f, 0f, 18f,
@@ -50,9 +58,13 @@ private val desktopArt = HallArt(2172, 724, IntOffset(1086, 254), IntSize(90, 60
 @Composable
 internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifier) {
     val art = if (compact) phoneArt else desktopArt
-    val landscape = imageResource(if (compact) Res.drawable.hall_phone else Res.drawable.hall_desktop)
+    val landscape = imageResource(when {
+        scene.pixelMode -> if (compact) Res.drawable.hall_phone else Res.drawable.hall_desktop
+        compact -> if (scene.dark) Res.drawable.realistic_hall_phone else Res.drawable.realistic_hall_phone_day
+        else -> if (scene.dark) Res.drawable.realistic_hall_desktop else Res.drawable.realistic_hall_desktop_day
+    })
     val time = rememberWallpaperTime(scene.animate)
-    val lighting = if (scene.dark) null else daylight
+    val lighting = if (scene.pixelMode && !scene.dark) daylight else null
     val cuts = if (compact) intArrayOf(0, 660, 1260, art.width) else intArrayOf(0, 790, 1380, art.width)
     fun DrawScope.drawLandscape(dst: IntArray, height: Int, y: Int = 0, bottom: Int = height) {
         val sourceY = y * art.height / height
@@ -77,7 +89,16 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
         val dst = destination(width, scale)
         onDrawBehind {
             if (height > 0) drawLandscape(dst, height)
-            if (!scene.dark) {
+            if (!scene.pixelMode) {
+                // The photographic backdrops have an unobstructed roof in both lighting conditions.
+                if (scene.flag != null) {
+                    val x = if (compact) art.pole.x * scale else size.width / 2
+                    val cap = art.pole.y * size.height / art.height - 12f * scale
+                    val metal = if (scene.dark) Color(0xFFD9DDD4) else Color(0xFF485664)
+                    drawLine(metal, Offset(x, cap), Offset(x, size.height * .51f), maxOf(1f, 3f * scale))
+                    drawCircle(Color(0xFFE4B55F), maxOf(1f, 5f * scale), Offset(x, cap))
+                }
+            } else if (!scene.dark) {
                 drawDaySky(art, compact, scale)
             } else if (height > 0) {
                 // Cover the baked-in upper mast with sky sampled at the same elevation.
@@ -96,7 +117,7 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
             val scale = minOf(size.width / art.width, size.height / art.height)
             val height = size.height.roundToInt()
             val dst = destination(size.width.roundToInt(), scale)
-            val surface = if (compact) 738 else 640
+            val surface = if (compact) 738 else if (scene.pixelMode) 640 else 648
             val top = (size.height * surface / art.height).roundToInt()
             val rows = minOf(height - top, (art.height - surface) / 5)
             val bank = if (compact) 1330 else 1850
@@ -114,7 +135,7 @@ internal fun HallBackground(scene: HallScene, compact: Boolean, modifier: Modifi
                         translate(left = drift) { drawLandscape(dst, height, y, bottom) }
                     }
                 }
-                clipRect(0f, top.toFloat(), end.toFloat(), size.height) {
+                if (scene.pixelMode) clipRect(0f, top.toFloat(), end.toFloat(), size.height) {
                     drawWaterWaves(top.toFloat(), end.toFloat(), reflection, scale, t, scene.dark)
                 }
             }

@@ -292,6 +292,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_udp_discovery_through_both_local_cores() {
+        use crate::windows::{free_port, uplink};
+        use tokio::net::UdpSocket;
+
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/core/sing-box.exe");
+        if !exe.exists() {
+            return;
+        }
+        let start = |cfg| {
+            let mut cmd = command(&exe);
+            cmd.args(["run", "-c", "stdin"]);
+            timeout(Duration::from_secs(8), spawn_worker(cmd, Some(cfg)))
+        };
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socks = free_port(&[2081]).unwrap();
+        let input = free_port(&[socks]).unwrap();
+        let mut req = tunnel();
+        if let Request::Tunnel { port, .. } = &mut req {
+            *port = socks;
+        }
+        // Keep the production SOCKS hop and route rules. Substitute a loopback
+        // UDP listener for the adapter and run an isolated Hysteria2 endpoint.
+        let mut adapter = req.config().unwrap();
+        adapter["route"]["auto_detect_interface"] = json!(false);
+        adapter["inbounds"] = json!([{
+            "type":"direct", "listen":"127.0.0.1", "listen_port":input, "network":"udp",
+            "override_address":"127.0.0.1", "override_port":echo.local_addr().unwrap().port()
+        }]);
+        let pem = command(&exe)
+            .args(["generate", "tls-keypair", "localhost"])
+            .output()
+            .await
+            .unwrap();
+        assert!(pem.status.success());
+        let pem = String::from_utf8(pem.stdout).unwrap();
+        let (key, cert) = pem.split_at(pem.find("-----BEGIN CERTIFICATE-----").unwrap());
+        let password = uuid::Uuid::new_v4().to_string();
+        let server = free_port(&[socks, input]).unwrap();
+        let (_server, _server_job) = start(json!({
+            "inbounds":[{
+                "type":"hysteria2","listen":"127.0.0.1","listen_port":server,
+                "users":[{"password":password}],
+                "tls":{"enabled":true,"key":key,"certificate":cert}
+            }],
+            "outbounds":[{"type":"direct"}]
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+        let profile = Profile {
+            name: String::new(),
+            source_id: None,
+            options: json!({}),
+            outbound: json!({
+                "type":"hysteria2","server":"127.0.0.1","server_port":server,
+                "password":password,
+                "tls":{"enabled":true,"server_name":"localhost","certificate":cert}
+            }),
+        };
+        let settings = Settings {
+            mixed_port: socks,
+            ..Default::default()
+        };
+        let mut core = config::sing_box(&profile, &settings, "", false, None, None).unwrap();
+        let interface = uplink::interface_for(echo.local_addr().unwrap().ip()).unwrap();
+        uplink::bind_remote(&mut core, &interface);
+        assert_eq!(core["outbounds"][0]["bind_interface"], interface);
+        core.as_object_mut().unwrap().remove("experimental");
+        let (_core, _core_job) = start(core).await.unwrap().unwrap();
+        let (_adapter, _adapter_job) = start(adapter).await.unwrap().unwrap();
+        let mut buffer = [0u8; 1500];
+        for id in 1..=12 {
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.connect(("127.0.0.1", input)).await.unwrap();
+            let mut discovery = [0u8; 74];
+            discovery[..4].copy_from_slice(&[0, 1, 0, 70]);
+            discovery[7] = id;
+            let mut peer = None;
+            for packet in [&discovery[..], &[0x80; 160], &[0x80; 1200]] {
+                timeout(Duration::from_secs(2), async {
+                    client.send(packet).await.unwrap();
+                    let (len, remote) = echo.recv_from(&mut buffer).await.unwrap();
+                    assert_eq!(&buffer[..len], packet);
+                    assert_eq!(*peer.get_or_insert(remote), remote);
+                    echo.send_to(packet, remote).await.unwrap();
+                    let len = client.recv(&mut buffer).await.unwrap();
+                    assert_eq!(&buffer[..len], packet);
+                })
+                .await
+                .expect("lost UDP discovery or media packet");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn worker_stops_on_disconnect_and_client_exit_without_changing_system_routes() {
         let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/core/sing-box.exe");
         if !exe.exists() {

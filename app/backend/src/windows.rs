@@ -35,6 +35,7 @@ use winreg::{enums::*, RegKey};
 #[cfg(feature = "compose")]
 mod compose_window;
 pub mod service;
+mod uplink;
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -434,7 +435,7 @@ impl Drop for ProbeDirectory {
 
 enum CoreApi {
     Zapret,
-    FlClash(flclash::Core),
+    FlClash(flclash::Monitor),
     Xray {
         executable: PathBuf,
         address: String,
@@ -478,9 +479,8 @@ impl Session {
         if let Some(lease) = self.privileged.take() {
             lease.stop().await;
         }
-        if let Some(CoreApi::FlClash(mut core)) = self.api.take() {
+        if let Some(CoreApi::FlClash(core)) = self.api.take() {
             core.stop().await;
-            drop(core);
             if let Some(child) = self.children.last_mut() {
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             }
@@ -579,9 +579,10 @@ impl Session {
         let (upload, download) = match self.api.as_mut().ok_or("API ядра недоступен.")?
         {
             CoreApi::Zapret => (0, 0),
-            CoreApi::FlClash(core) => tokio::time::timeout(Duration::from_secs(2), core.traffic())
-                .await
-                .map_err(|_| "Потеряна связь с FlClashCore.")??,
+            CoreApi::FlClash(core) => core.poll().await?.unwrap_or((
+                self.state.stats.upload,
+                self.state.stats.download,
+            )),
             CoreApi::Xray {
                 executable,
                 address,
@@ -774,7 +775,8 @@ impl WindowsHost {
         let verify_port = (!self.probe && settings.verify_connection)
             .then(|| free_port(&[settings.mixed_port, settings.api_port]))
             .transpose()?;
-        let config = config::xray_desktop(profile, settings, hosts, verify_port)?;
+        let mut config = config::xray_desktop(profile, settings, hosts, verify_port)?;
+        uplink::bind(&mut config, profile, hosts);
         let path = session.config(&self.directory, "xray", &config, &self.log)?;
         let path = path.to_string_lossy();
         checked(exe, &["run", "-test", "-c", &path], &self.log).await?;
@@ -825,6 +827,7 @@ impl WindowsHost {
             restrict(&home)?;
         }
         let mut config = config::mihomo(profile, settings, "", hosts)?;
+        uplink::bind(&mut config, profile, hosts);
         if let Some(map) = config.as_object_mut() {
             map.remove("external-controller");
             map.remove("secret");
@@ -844,19 +847,14 @@ impl WindowsHost {
             .ok_or("FlClashCore завершился.")?;
         let mut core = flclash::Core::accept(pipe, pid, self.log.clone()).await?;
         core.start(&home, &settings.probe_url).await?;
-        if tokio::net::TcpStream::connect(("127.0.0.1", settings.mixed_port))
-            .await
-            .is_err()
-        {
-            return Err("FlClashCore не открыл локальный прокси.".into());
-        }
+        wait_for_flclash_port(session, settings.mixed_port).await?;
         if !self.probe && settings.verify_connection {
             if let Err(error) = core.check(&settings.probe_url).await {
                 core.stop().await;
                 return Err(error);
             }
         }
-        session.api = Some(CoreApi::FlClash(core));
+        session.api = Some(CoreApi::FlClash(flclash::Monitor::Ready(core)));
         Ok(())
     }
 
@@ -1052,7 +1050,7 @@ impl WindowsHost {
             return self.connected(session, connection_settings);
         }
         let secret = secret();
-        let config = if mihomo {
+        let mut config = if mihomo {
             config::mihomo(p, s, &secret, hosts.as_ref())?
         } else {
             let sidecar = if qwdtt {
@@ -1064,6 +1062,7 @@ impl WindowsHost {
             } else if let Some(mut config) =
                 config::xray_for_sing_box(p, &secret, s, hosts.as_ref())?
             {
+                uplink::bind(&mut config, p, hosts.as_ref());
                 let reserved = ProbePort::reserve(&[s.mixed_port, s.api_port])?;
                 let port = reserved.0;
                 config["inbounds"][0]["port"] = json!(port);
@@ -1100,6 +1099,7 @@ impl WindowsHost {
             };
             config::sing_box(p, s, &secret, false, sidecar, hosts.as_ref())?
         };
+        uplink::bind(&mut config, p, hosts.as_ref());
         let path = session.config(&self.directory, "main", &config, &self.log)?;
         let path = path.to_string_lossy().to_string();
         let directory = self.directory.to_string_lossy().to_string();
@@ -1182,6 +1182,20 @@ impl WindowsHost {
     }
 }
 
+async fn wait_for_flclash_port(session: &mut Session, port: u16) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while session.alive() {
+        if local_port_ready(port).await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("FlClashCore не открыл локальный прокси.".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Err("FlClashCore завершился во время запуска.".into())
+}
+
 // A loopback connect started before bind can linger on Windows even after
 // the listener is ready. Retry with a fresh socket under the caller's deadline.
 async fn local_port_ready(port: u16) -> bool {
@@ -1262,6 +1276,18 @@ async fn xray_traffic(exe: &Path, api: &str) -> Result<(u64, u64)> {
     }
     Ok((upload, download))
 }
+#[cfg(test)]
+#[tokio::test]
+async fn flclash_waits_for_a_delayed_listener() {
+    let mut session = Session::new(Path::new("."), true);
+    let port = free_port(&[]).unwrap();
+    let (ready, _listener) = tokio::join!(wait_for_flclash_port(&mut session, port), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        std::net::TcpListener::bind(("127.0.0.1", port)).unwrap()
+    });
+    ready.unwrap();
+}
+
 #[cfg(test)]
 mod http_check_tests {
     use super::*;

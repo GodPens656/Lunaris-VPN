@@ -369,12 +369,19 @@ internal fun ChromeButton(
     glyph: Glyph? = null,
     primary: Boolean = false,
     enabled: Boolean = true,
+    backdrop: GlassBackdrop? = null,
 ) {
     val look = LocalChrome.current
     val color = if (primary) look.onPrimary else look.ink
+    val radius = if (look.glass) 14.dp else 11.dp
     ChromeSurface(
-        modifier, radius = if (look.glass) 14.dp else 11.dp,
-        color = if (primary) look.primary.copy(alpha = if (enabled) 1f else 0.45f) else look.field,
+        if (backdrop == null) modifier else modifier.clip(RoundedCornerShape(radius)).frostedBackdrop(backdrop),
+        radius = radius,
+        color = when {
+            primary -> look.primary.copy(alpha = if (enabled) 1f else 0.45f)
+            backdrop != null -> look.base.copy(alpha = .64f)
+            else -> look.field
+        },
         highlights = !primary,
         border = if (primary) Color.Transparent else look.line,
     ) {
@@ -507,46 +514,10 @@ internal fun PowerOrb(
     status: String?, enabled: Boolean, action: () -> Unit, modifier: Modifier = Modifier, size: Dp = 134.dp,
     caption: String? = null,
 ) {
-    val look = LocalChrome.current
-    val connected = status == "connected"
-    val switching = status == "connecting" || status == "disconnecting"
-    val failed = status == "error"
-    val hue = connectionTone(status)
-    val glow = if (switching && LocalScreenTransitions.current) {
-        val pulse = rememberInfiniteTransition().animateFloat(0.24f, 0.68f,
-            infiniteRepeatable(tween(850, easing = FastOutSlowInEasing), RepeatMode.Reverse))
-        pulse.value
-    } else if (connected || switching) 0.85f else 0.12f
-    val shape = CircleShape
-    val fill = when {
-        connected -> if (look.dark) Color(0xFF54E5BD) else Color(0xFF08745C)
-        switching -> if (look.dark) Color(0xFFFFDA8C) else Color(0xFFFFE6B4)
-        else -> look.popup.copy(alpha = 1f)
-    }
-    val face = Brush.verticalGradient(listOf(lerp(fill, Color.White, if (look.dark) 0.08f else 0.13f), fill))
-    val halo = if (connected) fill else hue
+    // Keep the existing layout envelope on the standard card and in Lite mode.
     Box(modifier.size(size + 42.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.fillMaxSize().background(halo.copy(alpha = 0.12f * glow), shape)
-            .border(1.dp, Color.White.copy(alpha = 0.45f), shape))
-        Box(Modifier.size(size + 22.dp).background(Color.White.copy(alpha = 0.25f), shape)
-            .border(1.dp, Color.White.copy(alpha = 0.64f), shape))
-        val name = if (connected || switching) "Отключить VPN" else "Подключить VPN"
-        ChromeSurface(Modifier.size(size), radius = size / 2, brush = face, highlights = false,
-            border = if (look.glass) look.shine else look.line) {
-            Box(Modifier.fillMaxSize().semantics {
-                contentDescription = name
-                if (caption != null) stateDescription = caption
-            }
-                .chromeClick(enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
-                val ink = when {
-                    switching -> Color(0xFF754600)
-                    failed -> hue
-                    connected -> if (look.dark) Color(0xFF073929) else Color.White
-                    else -> look.ink
-                }
-                LineIcon(Glyph.Power, (size * 0.41f).coerceAtMost(62.dp), ink.copy(alpha = if (enabled || switching) 1f else 0.42f))
-            }
-        }
+        PowerControl(status, caption ?: statusLabels[status] ?: "Отключено", enabled, action,
+            diameter = size + 8.dp)
     }
 }
 
@@ -563,20 +534,5 @@ internal fun connectionTone(status: String?): Color {
 
 @Composable
 internal fun MiniPowerButton(status: String?, caption: String, enabled: Boolean, action: () -> Unit, size: Dp) {
-    val look = LocalChrome.current
-    val switching = status == "connecting" || status == "disconnecting"
-    val tone = connectionTone(status)
-    val active = status == "connected" || switching || status == "error"
-    val name = if (status == "connected" || switching) "Отключить VPN" else "Подключить VPN"
-    ChromeSurface(Modifier.size(size), radius = size / 2,
-        color = if (active) lerp(look.field, tone, 0.17f) else look.field,
-        border = if (active) tone.copy(alpha = 0.42f) else look.line) {
-        Box(Modifier.fillMaxSize().semantics {
-            contentDescription = name
-            stateDescription = caption
-        }.chromeClick(enabled, role = Role.Button, onClick = action), contentAlignment = Alignment.Center) {
-            if (switching) CircularProgressIndicator(Modifier.size(26.dp), color = tone, strokeWidth = 1.5.dp)
-            LineIcon(Glyph.Power, if (switching) 14.dp else 19.dp, tone.copy(alpha = if (enabled || active) 1f else 0.55f))
-        }
-    }
+    PowerControl(status, caption, enabled, action, diameter = size)
 }

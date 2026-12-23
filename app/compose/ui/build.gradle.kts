@@ -22,6 +22,7 @@ kotlin {
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
         }
+        commonTest.dependencies { implementation(kotlin("test")) }
         val jvmMain by creating { dependsOn(commonMain.get()) }
         androidMain.get().dependsOn(jvmMain)
         val desktopMain by getting {

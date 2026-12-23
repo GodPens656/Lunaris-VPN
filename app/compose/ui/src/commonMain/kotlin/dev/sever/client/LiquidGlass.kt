@@ -41,6 +41,30 @@ internal class GlassBackdrop(val source: GraphicsLayer, val blurred: GraphicsLay
 internal val LocalGlassBackdrop = staticCompositionLocalOf<GlassBackdrop?> { null }
 
 @Composable
+internal fun rememberGlassBackdrop(radius: Dp): GlassBackdrop? {
+    val px = with(LocalDensity.current) { radius.toPx() }
+    val effect = remember(px) { BlurEffect(px, px, TileMode.Clamp) }
+    if (!effect.isSupported()) return null
+    val source = rememberGraphicsLayer()
+    val blurred = rememberGraphicsLayer()
+    return remember(source, blurred, effect) {
+        blurred.renderEffect = effect
+        GlassBackdrop(source, blurred)
+    }
+}
+
+internal fun Modifier.captureBackdrop(backdrop: GlassBackdrop?): Modifier {
+    if (backdrop == null) return this
+    return onGloballyPositioned { backdrop.origin = it.positionInRoot() }
+        .drawWithContent {
+            // Only record the artwork, so panes never sample their own content.
+            backdrop.source.record { this@drawWithContent.drawContent() }
+            backdrop.blurred.record { drawLayer(backdrop.source) }
+            drawLayer(backdrop.source)
+        }
+}
+
+@Composable
 internal fun GlassScene(
     wallpaper: WallpaperMode,
     intensity: Float,
@@ -50,30 +74,11 @@ internal fun GlassScene(
     content: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
     val look = LocalChrome.current
-    val backdrop = if (look.effect == GlassEffect.Full) {
-        val radius = with(LocalDensity.current) { 22.dp.toPx() }
-        val effect = remember(radius) { BlurEffect(radius, radius, TileMode.Clamp) }
-        if (effect.isSupported()) {
-            val source = rememberGraphicsLayer()
-            val blurred = rememberGraphicsLayer()
-            remember(source, blurred, effect) {
-                blurred.renderEffect = effect
-                GlassBackdrop(source, blurred)
-            }
-        } else null
-    } else null
+    val backdrop = if (look.effect == GlassEffect.Full) rememberGlassBackdrop(22.dp) else null
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val portrait = !desktop && maxHeight > maxWidth
-        val capture = if (backdrop == null) Modifier else Modifier
-            .onGloballyPositioned { backdrop.origin = it.positionInRoot() }
-            .drawWithContent {
-                // Capture only the wallpaper so glass panes never sample their own content.
-                backdrop.source.record { this@drawWithContent.drawContent() }
-                backdrop.blurred.record { drawLayer(backdrop.source) }
-                drawLayer(backdrop.source)
-            }
-        Box(Modifier.matchParentSize().then(capture).background(look.base)) {
+        Box(Modifier.matchParentSize().captureBackdrop(backdrop).background(look.base)) {
             FlagBackdrop(flag, portrait, Modifier.matchParentSize())
             Wallpaper(wallpaper, intensity, time)
         }
