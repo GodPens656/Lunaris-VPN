@@ -1,4 +1,5 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask
 
 plugins {
     kotlin("multiplatform")
@@ -71,6 +72,20 @@ compose.desktop {
                 menu = true
                 shortcut = true
             }
+        }
+    }
+}
+
+// Do not let jpackage clean a previous run's directory (Windows may still hold its
+// MSI open). Only the installer task moves; shared runtime, app image and resources
+// retain their usual paths and up-to-date behavior. This is passed by build.ps1.
+providers.gradleProperty("lunaris.msiRunId").orNull?.let { id ->
+    require(Regex("[a-f0-9]{32}").matches(id)) { "Invalid MSI build run ID" }
+    // Compose creates/configures its concrete packaging tasks at the end of project
+    // evaluation. Attach to the named task AFTER that convention has been applied.
+    afterEvaluate {
+        tasks.named<AbstractJPackageTask>("packageMsi").configure {
+            destinationDir.set(layout.buildDirectory.dir("compose/isolated-msi/$id"))
         }
     }
 }

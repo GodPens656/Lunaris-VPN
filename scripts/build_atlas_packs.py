@@ -125,7 +125,7 @@ def atomic_write(path, data):
             temp.unlink(missing_ok=True)
 
 
-def check_bundle(path, wire):
+def check_bundle(path, wire, *, quiet=False):
     """Verify a :ui AAR/JAR or an APK. Do not execute code from the artifact."""
     expected = {f"realistic/{c}.webp": image_path(c, "realistic").read_bytes() for c in BUILTINS}
     expected[MANIFEST.name] = wire
@@ -147,7 +147,8 @@ def check_bundle(path, wire):
                     f"Unexpected, duplicate or wrong packaged atlas bytes: {name}")
             seen.add(short)
     require(seen == set(expected), f"Missing from {path}: {sorted(set(expected) - seen)}")
-    print(f"{path.name}: only 12 matching country images + the pinned manifest")
+    if not quiet:
+        print(f"{path.name}: only 12 matching country images + the pinned manifest")
 
 
 def main():

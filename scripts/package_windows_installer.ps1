@@ -47,7 +47,14 @@ function Write-MsiValue($Database, [string]$Query) {
 
 # jpackage uses a deterministic ProductCode and excludes equal versions from upgrades.
 # Prepare a distinct package and let the normal MSI upgrade transaction handle old installations.
-$copy = Join-Path (Split-Path -Parent $Payload) 'lunaris-payload.msi'
+# Never put a long-lived/readable audit payload in the directory owned and
+# cleaned by Gradle's packageMsi task. The caller supplies its private work dir.
+$payloadDir = (Get-Item -LiteralPath $Payload).Directory.FullName
+$outputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+if ([string]::Equals($payloadDir.TrimEnd('\'), $outputDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'The wrapper output directory must be separate from the Gradle MSI output directory.'
+}
+$copy = Join-Path $outputDir 'lunaris-payload.msi'
 Copy-Item -LiteralPath $Payload -Destination $copy -Force
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.OpenDatabase($copy, 1)
