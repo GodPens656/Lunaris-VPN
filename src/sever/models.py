@@ -95,7 +95,7 @@ class Settings:
     dns_tls_name: str = "cloudflare-dns.com"
     dns_kind: str = "https"
     bootstrap_dns: str = "1.1.1.1"
-    ipv6: bool = True
+    ipv6: bool = False
     update_on_start: bool = True
     update_minutes: int = 360
     probe_url: str = "https://www.gstatic.com/generate_204"

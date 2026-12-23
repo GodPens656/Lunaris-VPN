@@ -2165,10 +2165,11 @@ async fn subscription_downloads_do_not_block_vpn_selection_measurement_or_settin
         .unwrap();
         assert_eq!(snapshot["profiles"].as_array().unwrap().len(), 2);
         // Selection and settings changed during download must survive the merge.
+        assert_eq!(snapshot["settings"]["ipv6"], false);
         let key = snapshot["profiles"][1]["key"].clone();
         for (command, args) in [
             ("select", json!({"key":key})),
-            ("settings", json!({"ipv6":false})),
+            ("settings", json!({"ipv6":true})),
             ("toggle", json!({})),
         ] {
             timeout(Duration::from_secs(1), engine.dispatch(command, args))
@@ -2215,7 +2216,7 @@ async fn subscription_downloads_do_not_block_vpn_selection_measurement_or_settin
         .unwrap();
         let snapshot = engine.snapshot().await;
         assert_eq!(snapshot["selected"], key);
-        assert_eq!(snapshot["settings"]["ipv6"], false);
+        assert_eq!(snapshot["settings"]["ipv6"], true);
         engine.shutdown().await.unwrap();
     }
 }

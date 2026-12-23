@@ -108,7 +108,7 @@ impl Default for Settings {
             cloudflare_dns: true,
             auto_dns: false,
             dns_exclusions: Vec::new(),
-            ipv6: true,
+            ipv6: false,
             update_on_start: true,
             update_minutes: 360,
             probe_url: "https://www.gstatic.com/generate_204".into(),

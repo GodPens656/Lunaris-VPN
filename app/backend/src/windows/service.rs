@@ -103,19 +103,22 @@ impl Request {
         let mut cfg = config::sing_box(&profile, &settings, "", false, Some(local), None)?;
         // Process paths only match routing rules. No caller-supplied file is opened.
         cfg.as_object_mut().unwrap().remove("experimental");
-        cfg["inbounds"]
+        let mut tun = cfg["inbounds"]
             .as_array_mut()
-            .unwrap()
-            .retain(|v| v["type"] == "tun");
-        let bypass = cfg["route"]["rules"]
-            .as_array_mut()
-            .and_then(|rules| {
-                rules
-                    .iter_mut()
-                    .find(|rule| rule.get("process_name").is_some())
-            })
-            .ok_or("Не удалось настроить маршруты TUN.")?;
-        *bypass = json!({"process_path":processes,"action":"route","outbound":"direct"});
+            .and_then(|inbounds| inbounds.iter_mut().find(|i| i["type"] == "tun"))
+            .ok_or("Не удалось настроить адаптер TUN.")?
+            .take();
+        // A reused local port must not attach STUN or QUIC to a previous DNS
+        // session, or share a SOCKS association across unrelated destinations.
+        tun["udp_mapping"] = json!("address_and_port_dependent");
+        tun["stack"] = json!("gvisor");
+        cfg["inbounds"] = json!([tun]);
+        // The user core handles domain rules. Keep its sockets out of the
+        // tunnel and intercept application DNS on both TCP and UDP.
+        cfg["route"]["rules"] = json!([
+            {"process_path":processes,"action":"route","outbound":"direct"},
+            {"port":53,"action":"hijack-dns"}
+        ]);
         Ok(cfg)
     }
 }

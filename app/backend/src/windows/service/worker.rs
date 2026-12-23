@@ -235,6 +235,7 @@ fn drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
 
     fn tunnel() -> Request {
         Request::Tunnel {
@@ -269,6 +270,18 @@ mod tests {
         let cfg = tunnel().config().unwrap();
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 1);
         assert_eq!(cfg["inbounds"][0]["type"], "tun");
+        assert_eq!(cfg["inbounds"][0]["stack"], "gvisor");
+        assert_eq!(
+            cfg["inbounds"][0]["udp_mapping"],
+            "address_and_port_dependent"
+        );
+        assert_eq!(cfg["route"]["rules"][0]["outbound"], "direct");
+        assert_eq!(
+            cfg["route"]["rules"][1],
+            json!({"port":53,"action":"hijack-dns"})
+        );
+        assert_eq!(cfg["route"]["final"], "proxy");
+        assert_eq!(cfg["dns"]["servers"][1]["detour"], "proxy");
         assert_eq!(cfg["outbounds"][0]["server"], "127.0.0.1");
         assert_eq!(cfg["outbounds"][0]["server_port"], 2080);
         assert!(cfg.get("experimental").is_none());
@@ -291,77 +304,43 @@ mod tests {
         assert!(child.wait().await.unwrap().success());
     }
 
-    #[tokio::test]
-    async fn repeated_udp_discovery_through_both_local_cores() {
-        use crate::windows::{free_port, uplink};
-        use tokio::net::UdpSocket;
+    async fn start_test_core(exe: &Path, config: Value) -> (Child, Job) {
+        let mut cmd = command(exe);
+        cmd.args(["run", "-c", "stdin"]);
+        timeout(Duration::from_secs(8), spawn_worker(cmd, Some(config)))
+            .await
+            .unwrap()
+            .unwrap()
+    }
 
-        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/core/sing-box.exe");
-        if !exe.exists() {
-            return;
-        }
-        let start = |cfg| {
-            let mut cmd = command(&exe);
-            cmd.args(["run", "-c", "stdin"]);
-            timeout(Duration::from_secs(8), spawn_worker(cmd, Some(cfg)))
-        };
-        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let socks = free_port(&[2081]).unwrap();
-        let input = free_port(&[socks]).unwrap();
+    async fn generate(exe: &Path, args: &[&str]) -> String {
+        let output = command(exe)
+            .arg("generate")
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    // Exercise the service route rules and SOCKS hop on loopback without
+    // installing an adapter or changing system routes.
+    fn loopback_adapter(socks: u16, input: u16, destination: u16) -> Value {
         let mut req = tunnel();
         if let Request::Tunnel { port, .. } = &mut req {
             *port = socks;
         }
-        // Keep the production SOCKS hop and route rules. Substitute a loopback
-        // UDP listener for the adapter and run an isolated Hysteria2 endpoint.
         let mut adapter = req.config().unwrap();
         adapter["route"]["auto_detect_interface"] = json!(false);
         adapter["inbounds"] = json!([{
-            "type":"direct", "listen":"127.0.0.1", "listen_port":input, "network":"udp",
-            "override_address":"127.0.0.1", "override_port":echo.local_addr().unwrap().port()
+            "type":"direct", "listen":"127.0.0.1", "listen_port":input,
+            "override_address":"127.0.0.1", "override_port":destination
         }]);
-        let pem = command(&exe)
-            .args(["generate", "tls-keypair", "localhost"])
-            .output()
-            .await
-            .unwrap();
-        assert!(pem.status.success());
-        let pem = String::from_utf8(pem.stdout).unwrap();
-        let (key, cert) = pem.split_at(pem.find("-----BEGIN CERTIFICATE-----").unwrap());
-        let password = uuid::Uuid::new_v4().to_string();
-        let server = free_port(&[socks, input]).unwrap();
-        let (_server, _server_job) = start(json!({
-            "inbounds":[{
-                "type":"hysteria2","listen":"127.0.0.1","listen_port":server,
-                "users":[{"password":password}],
-                "tls":{"enabled":true,"key":key,"certificate":cert}
-            }],
-            "outbounds":[{"type":"direct"}]
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-        let profile = Profile {
-            name: String::new(),
-            source_id: None,
-            options: json!({}),
-            outbound: json!({
-                "type":"hysteria2","server":"127.0.0.1","server_port":server,
-                "password":password,
-                "tls":{"enabled":true,"server_name":"localhost","certificate":cert}
-            }),
-        };
-        let settings = Settings {
-            mixed_port: socks,
-            ..Default::default()
-        };
-        let mut core = config::sing_box(&profile, &settings, "", false, None, None).unwrap();
-        let interface = uplink::interface_for(echo.local_addr().unwrap().ip()).unwrap();
-        uplink::bind_remote(&mut core, &interface);
-        assert_eq!(core["outbounds"][0]["bind_interface"], interface);
-        core.as_object_mut().unwrap().remove("experimental");
-        let (_core, _core_job) = start(core).await.unwrap().unwrap();
-        let (_adapter, _adapter_job) = start(adapter).await.unwrap().unwrap();
+        adapter
+    }
+
+    async fn exchange_voice_packets(input: u16, echo: &UdpSocket) {
         let mut buffer = [0u8; 1500];
         for id in 1..=12 {
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -383,6 +362,132 @@ mod tests {
                 .await
                 .expect("lost UDP discovery or media packet");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_udp_discovery_through_both_local_cores() {
+        use crate::windows::{free_port, uplink};
+
+        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/core/sing-box.exe");
+        if !exe.exists() {
+            return;
+        }
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socks = free_port(&[2081]).unwrap();
+        let input = free_port(&[socks]).unwrap();
+        let adapter = loopback_adapter(socks, input, echo.local_addr().unwrap().port());
+        let pem = generate(&exe, &["tls-keypair", "localhost"]).await;
+        let (key, cert) = pem.split_at(pem.find("-----BEGIN CERTIFICATE-----").unwrap());
+        let password = uuid::Uuid::new_v4().to_string();
+        let server = free_port(&[socks, input]).unwrap();
+        let (_server, _server_job) = start_test_core(
+            &exe,
+            json!({
+                "inbounds":[{
+                    "type":"hysteria2","listen":"127.0.0.1","listen_port":server,
+                    "users":[{"password":password}],
+                    "tls":{"enabled":true,"key":key,"certificate":cert}
+                }],
+                "outbounds":[{"type":"direct"}]
+            }),
+        )
+        .await;
+        let profile = Profile {
+            name: String::new(),
+            source_id: None,
+            options: json!({}),
+            outbound: json!({
+                "type":"hysteria2","server":"127.0.0.1","server_port":server,
+                "password":password,
+                "tls":{"enabled":true,"server_name":"localhost","certificate":cert}
+            }),
+        };
+        let settings = Settings {
+            mixed_port: socks,
+            ..Default::default()
+        };
+        let mut core = config::sing_box(&profile, &settings, "", false, None, None).unwrap();
+        let interface = uplink::interface_for(echo.local_addr().unwrap().ip()).unwrap();
+        uplink::bind_remote(&mut core, &interface);
+        assert_eq!(core["outbounds"][0]["bind_interface"], interface);
+        core.as_object_mut().unwrap().remove("experimental");
+        let (_core, _core_job) = start_test_core(&exe, core).await;
+        let (_adapter, _adapter_job) = start_test_core(&exe, adapter).await;
+        exchange_voice_packets(input, &echo).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires bundled Windows cores"]
+    async fn vless_reality_udp_and_tcp_through_windows_adapter() {
+        use crate::engine::Host;
+        use crate::windows::{free_port, WindowsHost};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let exe = assets.join("core/sing-box.exe");
+        let keys = generate(&exe, &["reality-keypair"]).await;
+        let mut keys = keys
+            .lines()
+            .map(|line| line.split_whitespace().last().unwrap());
+        let private = keys.next().unwrap();
+        let public = keys.next().unwrap();
+        let pem = generate(&exe, &["tls-keypair", "localhost"]).await;
+        let (key, cert) = pem.split_at(pem.find("-----BEGIN CERTIFICATE-----").unwrap());
+        let id = uuid::Uuid::new_v4();
+        let cover = free_port(&[]).unwrap();
+        let server = free_port(&[cover]).unwrap();
+        let profile = crate::parser::parse_uri(&format!(
+            "vless://{id}@127.0.0.1:{server}?encryption=none&fp=firefox&pbk={public}&security=reality&sid=0123456789&sni=localhost&spx=%2Ftest&support-x25519mlkem768=true&type=tcp"
+        ), None).unwrap();
+        // The local Trojan TLS listener supplies the REALITY handshake target.
+        let (_server, _job) = start_test_core(&exe, json!({
+            "inbounds":[
+                {"type":"trojan","listen":"127.0.0.1","listen_port":cover,
+                 "users":[{"password":"test"}],"tls":{"enabled":true,"key":key,"certificate":cert}},
+                {"type":"vless","listen":"127.0.0.1","listen_port":server,"users":[{"uuid":id.to_string()}],
+                 "tls":{"enabled":true,"server_name":"localhost","reality":{"enabled":true,
+                   "handshake":{"server":"127.0.0.1","server_port":cover},
+                   "private_key":private,"short_id":["0123456789"]}}}
+            ],"outbounds":[{"type":"direct"}]
+        })).await;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpListener::bind(echo.local_addr().unwrap()).await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        for core in ["mihomo", "sing-box", "xray"] {
+            let log = crate::engine::Log::default();
+            let host = WindowsHost::isolated_probe(
+                directory.path().join(core),
+                assets.clone(),
+                log.clone(),
+            );
+            let port = free_port(&[]).unwrap();
+            let settings = Settings {
+                core: core.into(),
+                mixed_port: port,
+                api_port: free_port(&[port]).unwrap(),
+                ..Default::default()
+            };
+            host.connect(&profile, &settings).await.unwrap();
+            let input = free_port(&[port, settings.api_port]).unwrap();
+            let adapter = loopback_adapter(port, input, echo.local_addr().unwrap().port());
+            let (_adapter, _adapter_job) = start_test_core(&exe, adapter).await;
+            exchange_voice_packets(input, &echo).await;
+            let result = timeout(Duration::from_secs(6), async {
+                let mut stream = TcpStream::connect(("127.0.0.1", input)).await.unwrap();
+                stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let (mut remote, _) = tcp.accept().await.unwrap();
+                remote.write_all(&[0x41; 32768]).await.unwrap();
+                let mut response = [0; 32768];
+                stream.read_exact(&mut response).await.unwrap();
+                assert_eq!(response, [0x41; 32768]);
+            })
+            .await;
+            host.disconnect().await.unwrap();
+            assert!(result.is_ok(), "{core}: {:?}", log.lock().unwrap().lines);
         }
     }
 
