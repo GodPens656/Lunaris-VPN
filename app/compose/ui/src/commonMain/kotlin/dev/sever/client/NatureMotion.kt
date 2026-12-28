@@ -72,6 +72,26 @@ private fun surfColumns(area: WaterArea, pixel: Boolean): List<SurfColumn> = bui
 
 private const val TURN = 2f * PI.toFloat()
 
+internal fun DrawScope.drawLakeWater(
+    image: ImageBitmap, source: IntOffset, dimensions: IntSize, bands: List<WaterBand>, t: Float,
+    colorFilter: ColorFilter? = null,
+) {
+    val target = IntSize(LANDMARK_W, LANDMARK_H)
+    for (band in bands) {
+        val phase = band.y * .38f + band.x * .007f
+        val drift = (sin(phase - 1.65f * t) + .42f * sin(phase * 1.7f + 2.2f * t)) *
+            min(band.pad / 1.42f, .75f + band.depth)
+        val x = band.x.toFloat()
+        val y = band.y.toFloat()
+        clipRect(x, y, x + band.w, y + band.h) {
+            translate(left = drift) {
+                drawImage(image, source, dimensions, IntOffset.Zero, target,
+                    colorFilter = colorFilter, filterQuality = FilterQuality.Low)
+            }
+        }
+    }
+}
+
 internal fun DrawScope.drawNatureWater(image: ImageBitmap, top: Int, height: Int, motion: NatureMotion, t: Float) {
     val source = IntOffset(0, top)
     val dimensions = IntSize(image.width, height)
@@ -93,20 +113,7 @@ internal fun DrawScope.drawNatureWater(image: ImageBitmap, top: Int, height: Int
         }
     }
     when (motion) {
-        is Lake -> {
-            for (band in motion.bands) {
-                val phase = band.y * .38f + band.x * .007f
-                val drift = (sin(phase - 1.65f * t) + .42f * sin(phase * 1.7f + 2.2f * t)) *
-                    min(band.pad / 1.42f, .75f + band.depth)
-                val x = band.x.toFloat()
-                val y = band.y.toFloat()
-                clipRect(x, y, x + band.w, y + band.h) {
-                    translate(left = drift) {
-                        drawImage(image, source, dimensions, IntOffset.Zero, target, filterQuality = FilterQuality.Low)
-                    }
-                }
-            }
-        }
+        is Lake -> drawLakeWater(image, source, dimensions, motion.bands, t)
         is Surf -> {
             val sx = image.width.toFloat() / LANDMARK_W
             val sy = height.toFloat() / LANDMARK_H

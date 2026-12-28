@@ -46,7 +46,7 @@ const YANDEX: Preset = provider(
     "common.dot.dns.yandex.net",
 );
 const QUAD9: Preset = provider("quad9", "Quad9 DNS", "9.9.9.9", "dns.quad9.net");
-const GOOGLE: Preset = provider("google", "Google DNS", "8.8.8.8", "dns.google");
+pub(crate) const GOOGLE: Preset = provider("google", "Google DNS", "8.8.8.8", "dns.google");
 
 pub const PRESETS: [Preset; 5] = [
     provider(
@@ -90,6 +90,28 @@ fn cloudflare_name(value: &str) -> bool {
         || name.ends_with(".cloudflare-dns.com")
         || name == "one.one.one.one"
         || cloudflare_ip(&name)
+}
+
+/// Old sparse vaults predate the allow-Cloudflare switch. Keep explicit
+/// resolver choices readable; never reinterpret an explicit false as true.
+pub(crate) fn migrate_saved_cloudflare(state: &mut serde_json::Value) {
+    let Some(s) = state.get_mut("settings").and_then(serde_json::Value::as_object_mut) else {
+        return;
+    };
+    let had_cloudflare = ["dns_server", "bootstrap_dns"].iter().any(|key| {
+        s.get(*key).and_then(|v| v.as_str()).is_some_and(cloudflare_ip)
+    }) || s.get("dns_tls_name").and_then(|v| v.as_str()).is_some_and(cloudflare_name);
+    if !s.contains_key("cloudflare_dns") && had_cloudflare {
+        s.insert("cloudflare_dns".into(), true.into());
+    }
+    if s.get("cloudflare_dns").and_then(|v| v.as_bool()) == Some(true) {
+        // These omitted fields used the old Cloudflare defaults on this vault.
+        for (key, value) in [("dns_server", PRESETS[0].dns_server),
+                             ("dns_tls_name", PRESETS[0].dns_tls_name),
+                             ("bootstrap_dns", PRESETS[0].bootstrap_dns)] {
+            s.entry(key).or_insert_with(|| value.into());
+        }
+    }
 }
 
 pub fn uses_cloudflare(settings: &Settings) -> bool {

@@ -49,9 +49,16 @@ impl Repository {
                         .or_insert(serde_json::json!("mihomo"));
                 }
             }
+            crate::dns::migrate_saved_cloudflare(&mut value);
             crate::proxy_ping::normalize_saved_method(&mut value);
             let mut state: State = serde_json::from_value(value)
                 .map_err(|_| "Хранилище повреждено. Исходный файл сохранён.")?;
+            // The former Windows Xray choice maps to the hybrid mode, which
+            // still uses Xray for compatible VLESS and Trojan profiles.
+            if state.settings.core == "xray" {
+                state.settings.core = "sing-box".into();
+                state.automatic_core_result = None;
+            }
             crate::qwdtt::restore_share_options(&mut state);
             state.settings.validate()?;
             state
@@ -76,7 +83,44 @@ impl Repository {
             _lock: lock,
         })
     }
-    pub async fn commit(&mut self, state: State) -> Result<()> {
+    /// Called only by the actual engine initializer with the build's immutable edition.
+    /// Successful creation of a fresh vault records the defaults before any connection.
+    pub async fn open_with_edition(
+        directory: PathBuf,
+        host: Arc<dyn Host>,
+        lite: bool,
+    ) -> Result<Self> {
+        let android = host.android();
+        let mut repo = Self::open(directory, host).await?;
+        repo.state.lite_server_defaults = lite;
+        repo.state.forget_excluded_winner();
+        // The repository owns the exclusive state lock until it is dropped.
+        if !repo.directory.join("state.enc").exists() {
+            let mut initial = repo.state.clone();
+            initial.apply_fresh_edition_defaults(android, lite);
+            repo.commit(initial).await?;
+        }
+        Ok(repo)
+    }
+
+    /// Persist before any identifying request is issued, even when the subsequent fetch fails.
+    /// No identifier is generated for opted-out or cleartext subscription requests.
+    pub(crate) async fn subscription_hwid(&mut self, value: &str) -> Result<Option<String>> {
+        let url = crate::subscriptions::validate_url(value)?;
+        if !self.state.settings.send_hwid || url.scheme() != "https" {
+            return Ok(None);
+        }
+        if self.state.subscription_hwid.is_none() {
+            let mut state = self.state.clone();
+            state.subscription_hwid = Some(crate::models::SubscriptionHwid::new());
+            self.commit(state).await?;
+        }
+        Ok(self.state.subscription_hwid.as_ref().map(|seed| seed.for_origin(&url)))
+    }
+
+    pub async fn commit(&mut self, mut state: State) -> Result<()> {
+        state.lite_server_defaults = self.state.lite_server_defaults;
+        state.forget_excluded_winner();
         state.settings.validate()?;
         let plain =
             serde_json::to_vec(&state).map_err(|_| "Не удалось сериализовать настройки.")?;

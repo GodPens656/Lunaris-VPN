@@ -36,6 +36,9 @@ use winreg::{enums::*, RegKey};
 mod compose_window;
 pub mod service;
 mod uplink;
+mod concord;
+#[cfg(test)]
+mod auto_core_tests;
 
 fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -386,9 +389,19 @@ fn restrict(directory: &Path) -> Result<()> {
         .map_err(|_| "Не удалось защитить каталог конфигурации.".into())
 }
 pub fn free_port(excluded: &[u16]) -> Result<u16> {
-    for _ in 0..128 {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|_| "Не удалось выбрать локальный порт.")?;
+    for attempt in 0..128 {
+        // Windows can return hundreds of consecutive TCP ports reserved for UDP.
+        // After the first OS choice, sample the dynamic range for a usable pair.
+        let candidate = if attempt == 0 {
+            0
+        } else {
+            49152 + rand::random::<u16>() % 16384
+        };
+        let tcp = match std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+            Ok(socket) => socket,
+            Err(_) if candidate != 0 => continue,
+            Err(_) => return Err("Не удалось выбрать локальный порт.".into()),
+        };
         let p = tcp
             .local_addr()
             .map_err(|_| "Не удалось выбрать локальный порт.")?
@@ -427,19 +440,35 @@ impl Drop for ProbePort {
 
 struct ProbeDirectory(PathBuf);
 
+impl ProbeDirectory {
+    fn create(parent: &Path) -> Result<Self> {
+        fs::create_dir_all(parent).map_err(|_| "Не удалось создать каталог замера.")?;
+        let path = parent.join(format!("probe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).map_err(|_| "Не удалось создать изолированный каталог замера.")?;
+        let owned = Self(path);
+        service::protect_directory(&owned.0)
+            .map_err(|_| "Не удалось защитить каталог замера.")?;
+        Ok(owned)
+    }
+}
 impl Drop for ProbeDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        // Only this fresh, exclusively created child belongs to the trial.
+        // On cancellation the host and job are dropped first; bundled cores may
+        // still be closing handles (e.g. FlClash's cache.db). No shared data here.
+        for _ in 0..10 {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 }
 
 enum CoreApi {
     Zapret,
     FlClash(flclash::Monitor),
-    Xray {
-        executable: PathBuf,
-        address: String,
-    },
     Clash {
         client: reqwest::Client,
         base: String,
@@ -450,6 +479,7 @@ enum CoreApi {
 struct Session {
     privileged: Option<service::Lease>,
     children: Vec<Child>,
+    concord_process: Option<concord::Process>,
     job: Option<Job>,
     paths: Vec<PathBuf>,
     readers: Vec<JoinHandle<()>>,
@@ -464,6 +494,7 @@ impl Session {
         Self {
             privileged: None,
             children: Vec::new(),
+            concord_process: None,
             job: None,
             paths: Vec::new(),
             readers: Vec::new(),
@@ -486,6 +517,7 @@ impl Session {
             }
         }
         self.job.take();
+        self.concord_process.take();
         for child in &mut self.children {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -516,6 +548,17 @@ impl Session {
         let mut process = command(exe);
         process.args(args);
         self.spawn_command(process, carrier, log)
+    }
+    // Only the ordinary Go VPN cores are eligible. Do not modify the parent process
+    // environment, unrelated helpers, or the user's own environment.
+    async fn spawn_go(&mut self, exe: &Path, args: &[&str], log: &Log, memory: crate::models::CoreMemory)
+        -> Result<Option<watch::Receiver<Option<&'static str>>>> {
+        let mut process = command(exe);
+        process.args(args);
+        if let Some(mib) = memory.target_mib() {
+            process.env("GOMEMLIMIT", format!("{mib}MiB"));
+        }
+        self.spawn_command(process, false, log)
     }
     fn spawn_command(
         &mut self,
@@ -570,6 +613,7 @@ impl Session {
     }
     fn alive(&mut self) -> bool {
         self.privileged.as_mut().is_none_or(service::Lease::alive)
+            && self.concord_process.as_ref().is_none_or(concord::Process::alive)
             && self.children.iter_mut().all(|c| matches!(c.try_wait(), Ok(None)))
     }
     async fn traffic(&mut self) -> Result<Stats> {
@@ -583,10 +627,6 @@ impl Session {
                 self.state.stats.upload,
                 self.state.stats.download,
             )),
-            CoreApi::Xray {
-                executable,
-                address,
-            } => xray_traffic(executable, address).await?,
             CoreApi::Clash {
                 client,
                 base,
@@ -658,6 +698,7 @@ impl Drop for Session {
         self.privileged.take();
         self.api.take();
         self.job.take();
+        self.concord_process.take();
         for child in &mut self.children {
             let _ = child.start_kill();
         }
@@ -674,6 +715,9 @@ impl Drop for Session {
 }
 pub struct WindowsHost {
     directory: PathBuf,
+    // Shared across isolated probe instances; never search their temporary paths for code.
+    repository_root: PathBuf,
+    concord_runtime: PathBuf,
     vk_profile_dir: PathBuf,
     assets: PathBuf,
     zapret: Option<zapret::Bundle>,
@@ -688,17 +732,29 @@ impl WindowsHost {
     /// It never changes WinINET, registers URLs, or restores another session.
     pub fn isolated_probe(directory: PathBuf, assets: PathBuf, log: Log) -> Self {
         let vk_profile_dir = directory.join("qwdtt-vk-profile");
-        Self::isolated_probe_with_vk_profile(directory, vk_profile_dir, assets, log)
+        Self::isolated_probe_with_vk_profile(
+            directory.clone(), vk_profile_dir, directory.clone(), directory, assets, log,
+        )
+    }
+    pub fn isolated_repository_probe(repository_root: PathBuf, assets: PathBuf, log: Log) -> Self {
+        let runtime = repository_root.join("runtime");
+        Self::isolated_probe_with_vk_profile(
+            runtime.clone(), runtime.join("qwdtt-vk-profile"), repository_root, runtime, assets, log,
+        )
     }
     fn isolated_probe_with_vk_profile(
         directory: PathBuf,
         vk_profile_dir: PathBuf,
+        repository_root: PathBuf,
+        concord_runtime: PathBuf,
         assets: PathBuf,
         log: Log,
     ) -> Self {
         Self {
             session: Mutex::new(Session::new(&directory, true)),
             directory,
+            repository_root,
+            concord_runtime,
             vk_profile_dir,
             zapret: None,
             zapret_probe: Mutex::new(()),
@@ -713,6 +769,12 @@ impl WindowsHost {
         let runtime = directory.join("runtime");
         fs::create_dir_all(&runtime).map_err(|_| "Не удалось создать каталог приложения.")?;
         restore_proxy(&runtime.join("proxy.dpapi"))?;
+        if concord::remove_stale_homes(&runtime).is_err() {
+            // Protected stale optional profiles are retried on the next launch.
+            // A locked leftover must not prevent use of any other core.
+            log.lock().unwrap_or_else(|e| e.into_inner())
+                .add("Не удалось очистить один из старых сеансов Concord.");
+        }
         match fs::remove_file(runtime.join("flclash/config.yaml")) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -739,6 +801,8 @@ impl WindowsHost {
         Ok(Self {
             session: Mutex::new(Session::new(&runtime, false)),
             vk_profile_dir: runtime.join("qwdtt-vk-profile"),
+            repository_root: directory,
+            concord_runtime: runtime.clone(),
             directory: runtime,
             zapret: zapret::Bundle::load(&assets),
             zapret_probe: Mutex::new(()),
@@ -763,52 +827,6 @@ impl WindowsHost {
         } else {
             PathBuf::from(path)
         }
-    }
-    async fn start_xray(
-        &self,
-        session: &mut Session,
-        exe: &Path,
-        profile: &Profile,
-        settings: &Settings,
-        hosts: Option<&Value>,
-    ) -> Result<()> {
-        let verify_port = (!self.probe && settings.verify_connection)
-            .then(|| free_port(&[settings.mixed_port, settings.api_port]))
-            .transpose()?;
-        let mut config = config::xray_desktop(profile, settings, hosts, verify_port)?;
-        uplink::bind(&mut config, profile, hosts);
-        let path = session.config(&self.directory, "xray", &config, &self.log)?;
-        let path = path.to_string_lossy();
-        checked(exe, &["run", "-test", "-c", &path], &self.log).await?;
-        session.spawn(exe, &["run", "-c", &path], &self.log).await?;
-        let api = format!("127.0.0.1:{}", settings.api_port);
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            if !session.alive() {
-                return Err("Xray завершился во время запуска. Проверьте журнал.".into());
-            }
-            if local_port_ready(settings.mixed_port).await
-                && xray_traffic(exe, &api).await.is_ok()
-            {
-                break;
-            }
-            if Instant::now() > deadline {
-                return Err("Xray не открыл локальный прокси и API статистики.".into());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        if let Some(port) = verify_port {
-            let mut verification = settings.clone();
-            verification.mixed_port = port;
-            if latency::proxy(&verification).await.error.is_some() {
-                return Err("Сервер не прошёл проверку HTTPS через Xray.".into());
-            }
-        }
-        session.api = Some(CoreApi::Xray {
-            executable: exe.to_owned(),
-            address: api,
-        });
-        Ok(())
     }
     async fn start_flclash(
         &self,
@@ -839,7 +857,7 @@ impl WindowsHost {
             .reject_remote_clients(true)
             .create(&address)
             .map_err(|_| "Не удалось создать именованный канал FlClashCore.")?;
-        session.spawn(exe, &[&address], &self.log).await?;
+        session.spawn_go(exe, &[&address], &self.log, settings.core_memory).await?;
         let pid = session
             .children
             .last()
@@ -975,6 +993,9 @@ impl WindowsHost {
         settings: &Settings,
     ) -> Result<CoreState> {
         settings.validate()?;
+        if settings.core == "concord" {
+            return self.start_concord(session, p, settings).await;
+        }
         if p.protocol() == zapret::SOURCE {
             self.start_zapret(session, p).await?;
             if settings.verify_connection
@@ -1006,7 +1027,6 @@ impl WindowsHost {
         let mihomo = s.core == "mihomo";
         let flclash = mihomo && s.mihomo_path.is_empty();
         let exe = match s.core.as_str() {
-            "xray" => self.assets.join("core/xray.exe"),
             "mihomo" if flclash => self.assets.join("core/FlClashCore.exe"),
             _ => self.executable(s),
         };
@@ -1040,10 +1060,6 @@ impl WindowsHost {
         let s = &settings;
         restrict(&self.directory)?;
         session.job = Some(Job::new()?);
-        if s.core == "xray" {
-            self.start_xray(session, &exe, p, s, hosts.as_ref()).await?;
-            return self.connected(session, connection_settings);
-        }
         if flclash {
             self.start_flclash(session, &exe, p, s, hosts.as_ref())
                 .await?;
@@ -1078,7 +1094,7 @@ impl WindowsHost {
                 let path = path.to_string_lossy().to_string();
                 checked(&xray, &["run", "-test", "-c", &path], &self.log).await?;
                 session
-                    .spawn(&xray, &["run", "-c", &path], &self.log)
+                    .spawn_go(&xray, &["run", "-c", &path], &self.log, s.core_memory)
                     .await?;
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
@@ -1106,12 +1122,12 @@ impl WindowsHost {
         if mihomo {
             checked(&exe, &["-t", "-d", &directory, "-f", &path], &self.log).await?;
             session
-                .spawn(&exe, &["-d", &directory, "-f", &path], &self.log)
+                .spawn_go(&exe, &["-d", &directory, "-f", &path], &self.log, s.core_memory)
                 .await?;
         } else {
             checked(&exe, &["check", "-c", &path], &self.log).await?;
             session
-                .spawn(&exe, &["run", "-c", &path], &self.log)
+                .spawn_go(&exe, &["run", "-c", &path], &self.log, s.core_memory)
                 .await?;
         }
         let client = reqwest::Client::builder()
@@ -1212,7 +1228,6 @@ async fn local_port_ready(port: u16) -> bool {
 async fn check_core_version(exe: &Path, core: &str, flclash: bool, log: &Log) -> Result<()> {
     let valid = match core {
         "mihomo" if flclash => return Ok(()),
-        "xray" => return check_xray(exe, log).await,
         "mihomo" => checked(exe, &["-v"], log)
             .await?
             .starts_with(&format!("Mihomo Meta v{} ", crate::MIHOMO)),
@@ -1238,44 +1253,6 @@ async fn check_xray(exe: &Path, log: &Log) -> Result<()> {
     Ok(())
 }
 
-async fn xray_traffic(exe: &Path, api: &str) -> Result<(u64, u64)> {
-    let mut command = command(exe);
-    command.args([
-        "api",
-        "statsquery",
-        "-s",
-        api,
-        "-t",
-        "1",
-        "-pattern",
-        "inbound>>>",
-    ]);
-    let output = tokio::time::timeout(Duration::from_secs(2), command.output())
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .filter(|output| output.status.success())
-        .ok_or("Потеряна связь с API статистики Xray.")?;
-    let value: Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "Некорректная статистика Xray.")?;
-    let mut upload: u64 = 0;
-    let mut download: u64 = 0;
-    if let Some(stats) = value["stat"].as_array() {
-        for stat in stats {
-            let amount = stat["value"]
-                .as_u64()
-                .or_else(|| stat["value"].as_str()?.parse().ok())
-                .unwrap_or(0);
-            let name = stat["name"].as_str().unwrap_or_default();
-            if name.ends_with(">>>traffic>>>uplink") {
-                upload = upload.saturating_add(amount);
-            } else if name.ends_with(">>>traffic>>>downlink") {
-                download = download.saturating_add(amount);
-            }
-        }
-    }
-    Ok((upload, download))
-}
 #[cfg(test)]
 #[tokio::test]
 async fn flclash_waits_for_a_delayed_listener() {
@@ -1404,8 +1381,41 @@ mod http_check_tests {
     }
 }
 
+#[cfg(test)]
+mod settings_reset_host_tests {
+    use super::*;
+    #[tokio::test]
+    async fn reset_guard_is_passive_even_when_active_session_has_no_stats_api() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = WindowsHost::isolated_probe(tmp.path().into(), tmp.path().into(), Default::default());
+        assert!(host.idle_for_settings_reset().await.unwrap());
+        {
+            let mut s = host.session.lock().await;
+            s.state.status = "connected".into();
+            assert!(s.api.is_none());
+            assert!(!host.idle_for_settings_reset().await.unwrap(), "held session lock must not block");
+        }
+        assert!(!host.idle_for_settings_reset().await.unwrap());
+        assert_eq!(host.session.lock().await.state.status, "connected",
+                   "no traffic polling, stop, or error transition");
+        {
+            let mut s = host.session.lock().await;
+            s.state.status = "disconnected".into();
+            s.started = Some(Instant::now());
+        }
+        assert!(!host.idle_for_settings_reset().await.unwrap(), "owned resource is not idle");
+    }
+}
+
 #[async_trait]
 impl Host for WindowsHost {
+    async fn bundled_core_directory(&self) -> Option<PathBuf> { Some(self.assets.join("core")) }
+    async fn core_version_proxy(&self) -> std::result::Result<Option<u16>, ()> {
+        let session = self.session.lock().await;
+        let port = *session.http_check_proxy.borrow();
+        if matches!(port, Some(0)) || (port.is_none() && session.proxy.is_some()) { return Err(()); }
+        Ok(port)
+    }
     async fn prepare_zapret_selection(&self) -> Result<()> {
         service::prepare(&self.assets, true).await.map(|_| ())
     }
@@ -1442,12 +1452,23 @@ impl Host for WindowsHost {
                 return self.start(&mut session, p, s).await;
             }
             s.validate()?;
-            let pid = service::prepare(&self.assets, !self.probe).await?;
+            // When the optional core is selected verify and start it before even
+            // requesting the adapter. Missing/tampered packages must not prompt for UAC.
+            let prepared = if s.core == "concord" {
+                None
+            } else {
+                Some(service::prepare(&self.assets, !self.probe).await?)
+            };
             // Keep subscription data, custom executables and core APIs unprivileged.
             // The service only routes the adapter to this session's local SOCKS port.
             let state = self.start(&mut session, p, s).await?;
-            session.privileged =
-                Some(service::tunnel(pid, s, &session.children, p.protocol() == "qwdtt").await?);
+            let pid = match prepared {
+                Some(pid) => pid,
+                None => service::prepare(&self.assets, !self.probe).await?,
+            };
+            session.privileged = Some(service::tunnel(
+                pid, s, &session.children, session.concord_process.as_ref(), p.protocol() == "qwdtt",
+            ).await?);
             Ok(state)
         };
         let result = if p.protocol() == "qwdtt" {
@@ -1480,6 +1501,15 @@ impl Host for WindowsHost {
         session.stop().await?;
         Ok(session.state.clone())
     }
+    async fn idle_for_settings_reset(&self) -> Result<bool> {
+        // Unlike snapshot(), this never samples traffic or calls stop() when a
+        // core fails. A busy session is not an invitation to tear anything down.
+        let Ok(session) = self.session.try_lock() else { return Ok(false); };
+        Ok(session.state.status == "disconnected" && session.privileged.is_none()
+            && session.children.is_empty() && session.concord_process.is_none() && session.job.is_none() && session.api.is_none()
+            && session.started.is_none() && session.readers.is_empty() && session.paths.is_empty()
+            && session.proxy.as_ref().is_none_or(|p| p.guardian.is_none()))
+    }
     async fn snapshot(&self) -> Result<CoreState> {
         let mut session = self.session.lock().await;
         if session.state.status == "connected" {
@@ -1496,6 +1526,24 @@ impl Host for WindowsHost {
             }
         }
         Ok(session.state.clone())
+    }
+    async fn subscription_device_model(&self) -> String {
+        // SMBIOS product/manufacturer description, not the user-assigned Windows machine name.
+        // No machine GUID, username, serial or UUID is read here.
+        let bios = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"HARDWARE\DESCRIPTION\System\BIOS", KEY_READ);
+        let Ok(bios) = bios else { return "Windows PC".into(); };
+        let manufacturer: String = bios.get_value("SystemManufacturer").unwrap_or_default();
+        let model: String = bios.get_value("SystemProductName").unwrap_or_default();
+        crate::subscriptions::device_model_name(&manufacturer, &model, "Windows PC")
+    }
+    async fn physical_network(&self) -> Option<u64> {
+        tokio::task::spawn_blocking(uplink::network_id).await.ok().flatten()
+    }
+    async fn startup_network_available(&self) -> bool {
+        // This is a local OS status query, not an outbound connectivity request.
+        let mut flags = 0u32;
+        unsafe { windows_sys::Win32::Networking::WinInet::InternetGetConnectedState(&mut flags, 0) != 0 }
     }
     async fn take_import_link(&self) -> Result<Value> {
         let directory = self.directory.parent().unwrap_or(&self.directory);
@@ -1605,7 +1653,13 @@ impl Host for WindowsHost {
         let (local, remote): (Vec<_>, Vec<_>) = profiles
             .into_iter()
             .partition(|(_, profile)| profile.protocol() == zapret::SOURCE);
-        let concurrency = remote.len().max(1);
+        // Every Concord probe starts and verifies a complete optional engine.
+        // Do not launch an unbounded number of native processes for a large subscription.
+        let concurrency = if settings.core == "concord" {
+            remote.len().clamp(1, 4)
+        } else {
+            remote.len().max(1)
+        };
         let measure = move |(key, profile)| async move { (key, self.probe(&profile, settings).await) };
         // WinDivert handles system traffic, so test strategies one at a time after the remote checks.
         stream::iter(remote)
@@ -1615,6 +1669,9 @@ impl Host for WindowsHost {
             .boxed()
     }
     async fn probe(&self, p: &Profile, s: &Settings) -> Latency {
+        if s.core == "concord" && !matches!(p.protocol(), "vless" | "trojan" | "hysteria2") {
+            return Latency::error("Для этого типа сервера Concord не поддерживается");
+        }
         if p.protocol() == zapret::SOURCE {
             let _probe = self.zapret_probe.lock().await;
             if self.session.lock().await.state.status == "connected" {
@@ -1628,10 +1685,10 @@ impl Host for WindowsHost {
             let _ = probe.stop().await;
             return result;
         }
-        let directory = ProbeDirectory(
-            self.directory
-                .join(format!("probe-{}", uuid::Uuid::new_v4())),
-        );
+        let directory = match ProbeDirectory::create(&self.directory) {
+            Ok(dir) => dir,
+            Err(error) => return Latency::error(&error),
+        };
         let mut settings = s.clone();
         settings.mode = "proxy".into();
         settings.bypass_russian_domains = false;
@@ -1647,6 +1704,8 @@ impl Host for WindowsHost {
         let host = WindowsHost::isolated_probe_with_vk_profile(
             directory.0.clone(),
             self.qwdtt_vk_profile_dir(),
+            self.repository_root.clone(),
+            self.concord_runtime.clone(),
             self.assets.clone(),
             Arc::new(std::sync::Mutex::new(Default::default())),
         );
@@ -1659,7 +1718,7 @@ impl Host for WindowsHost {
         let _ = host.disconnect().await;
         match result {
             Ok(Ok(result)) => result,
-            Ok(Err(error)) if p.protocol() == "qwdtt" => Latency::error(&error),
+            Ok(Err(error)) if p.protocol() == "qwdtt" || s.core == "concord" => Latency::error(&error),
             _ => Latency::error("Прокси сервера недоступен"),
         }
     }

@@ -71,6 +71,7 @@ internal fun GlassScene(
     time: FloatState,
     flag: CountryFlag?,
     desktop: Boolean,
+    animateWallpaper: Boolean = true,
     content: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
     val look = LocalChrome.current
@@ -79,8 +80,9 @@ internal fun GlassScene(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val portrait = !desktop && maxHeight > maxWidth
         Box(Modifier.matchParentSize().captureBackdrop(backdrop).background(look.base)) {
-            FlagBackdrop(flag, portrait, Modifier.matchParentSize())
-            Wallpaper(wallpaper, intensity, time)
+            Wallpaper(wallpaper, intensity, time, animateMoon = animateWallpaper) {
+                FlagBackdrop(flag, portrait, Modifier.matchParentSize())
+            }
         }
         CompositionLocalProvider(LocalGlassBackdrop provides backdrop) { content() }
     }

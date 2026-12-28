@@ -244,9 +244,25 @@ mod tests {
             dns_kind: "https".into(),
             dns_server: "1.1.1.1".into(),
             dns_tls_name: "cloudflare-dns.com".into(),
+            cloudflare_dns: true,
             processes: vec![r"C:\Users\Тест\sing-box.exe".into()],
+            excluded_apps: Vec::new(),
             qwdtt: false,
         }
+    }
+
+    #[test]
+    fn tunnel_requires_explicit_cloudflare_permission() {
+        let mut wire = serde_json::to_value(tunnel()).unwrap();
+        assert_eq!(wire["Tunnel"]["cloudflare_dns"], true);
+        wire["Tunnel"].as_object_mut().unwrap().remove("cloudflare_dns");
+        let denied: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert!(denied.config().unwrap_err().contains("Cloudflare DNS"));
+        wire["Tunnel"]["dns_server"] = json!("8.8.8.8");
+        wire["Tunnel"]["dns_tls_name"] = json!("dns.google");
+        let legacy: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert!(legacy.config().is_ok());
+        assert_eq!(serde_json::to_value(legacy).unwrap(), wire);
     }
 
     #[test]
@@ -265,9 +281,38 @@ mod tests {
         assert!(req.config().is_err());
     }
 
+    #[test]
+    fn exact_app_exclusions_are_optional_and_do_not_weaken_dns_or_default_route() {
+        let mut req = tunnel();
+        let old_wire = serde_json::to_value(&req).unwrap();
+        assert!(old_wire["Tunnel"].get("excluded_apps").is_none());
+        let restored: Request = serde_json::from_value(old_wire).unwrap();
+        assert_eq!(restored.config().unwrap()["route"]["rules"].as_array().unwrap().len(), 2);
+
+        if let Request::Tunnel { excluded_apps, .. } = &mut req {
+            *excluded_apps = vec![r"C:\Games (x64)\Player+1.exe".into(), "c:/games (X64)/PLAYER+1.EXE".into()];
+        }
+        let cfg = req.config().unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].get("process_path").is_some()); // only trusted core isolation
+        assert_eq!(rules[1], json!({"port":53,"action":"hijack-dns"}));
+        assert_eq!(rules[2], json!({"process_path_regex":[r"(?i)^C:\\Games \(x64\)\\Player\+1\.exe$"],"action":"route","outbound":"direct"}));
+        assert_eq!(cfg["route"]["final"], "proxy");
+        assert_eq!(cfg["outbounds"][0]["server"], "127.0.0.1");
+        if let Request::Tunnel { excluded_apps, .. } = &mut req {
+            *excluded_apps = vec![r"C:\Games\*.exe".into()];
+        }
+        assert!(req.config().is_err()); // IPC revalidates the UI-supplied paths
+    }
+
     #[tokio::test]
     async fn adapter_config_is_loopback_only_and_accepted_by_bundled_core() {
-        let cfg = tunnel().config().unwrap();
+        let mut req = tunnel();
+        if let Request::Tunnel { excluded_apps, .. } = &mut req {
+            *excluded_apps = vec![r"C:\Программы (x86)\Player+1.exe".into()];
+        }
+        let cfg = req.config().unwrap();
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 1);
         assert_eq!(cfg["inbounds"][0]["type"], "tun");
         assert_eq!(cfg["inbounds"][0]["stack"], "gvisor");
@@ -451,10 +496,11 @@ mod tests {
                    "private_key":private,"short_id":["0123456789"]}}}
             ],"outbounds":[{"type":"direct"}]
         })).await;
-        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = free_port(&[cover, server]).unwrap();
+        let echo = UdpSocket::bind(("127.0.0.1", echo_port)).await.unwrap();
         let tcp = TcpListener::bind(echo.local_addr().unwrap()).await.unwrap();
         let directory = tempfile::tempdir().unwrap();
-        for core in ["mihomo", "sing-box", "xray"] {
+        for core in ["mihomo", "sing-box", "sing-box-only"] {
             let log = crate::engine::Log::default();
             let host = WindowsHost::isolated_probe(
                 directory.path().join(core),
@@ -488,6 +534,124 @@ mod tests {
             .await;
             host.disconnect().await.unwrap();
             assert!(result.is_ok(), "{core}: {:?}", log.lock().unwrap().lines);
+        }
+    }
+
+
+    #[tokio::test]
+    #[ignore = "requires pinned LUNARIS_TEST_CONCORD_EXE and prepared adapter; loopback only, no TUN or OS proxy"]
+    async fn concord_adapter_forwards_trojan_and_hysteria2_over_loopback() {
+        use crate::engine::Host;
+        use crate::windows::{free_port, WindowsHost};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let root = tempfile::tempdir().unwrap();
+        let package = root
+            .path()
+            .join("optional-cores/concord/windows-x64-0.1.1.3");
+        std::fs::create_dir_all(&package).unwrap();
+        let image = package.join("concord.exe");
+        std::fs::copy(
+            std::env::var_os("LUNARIS_TEST_CONCORD_EXE").unwrap(),
+            &image,
+        )
+        .unwrap();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let adapter_image = assets.join("core/sing-box.exe");
+        assert!(adapter_image.is_file());
+        let pem = generate(&adapter_image, &["tls-keypair", "localhost"]).await;
+        let (key, cert) = pem.split_at(pem.find("-----BEGIN CERTIFICATE-----").unwrap());
+        for protocol in ["trojan", "hysteria2"] {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_port = target.local_addr().unwrap().port();
+            let mixed = free_port(&[target_port]).unwrap();
+            let api = free_port(&[target_port, mixed]).unwrap();
+            let server = free_port(&[target_port, mixed, api]).unwrap();
+            let input = free_port(&[target_port, mixed, api, server]).unwrap();
+            let password = uuid::Uuid::new_v4().to_string();
+            let (_remote, _remote_job) = start_test_core(&adapter_image, json!({
+                "inbounds":[{"type":protocol,"listen":"127.0.0.1","listen_port":server,
+                    "users":[{"password":password}],"tls":{"enabled":true,"key":key,"certificate":cert}}],
+                "outbounds":[{"type":"direct"}]
+            })).await;
+            let profile = Profile {
+                name: "local test".into(),
+                source_id: None,
+                options: json!({}),
+                outbound: json!({"type":protocol,"server":"127.0.0.1","server_port":server,
+                    "password":password,"tls":{"enabled":true,"server_name":"localhost","insecure":true}}),
+            };
+            let settings = Settings {
+                core: "concord".into(),
+                mode: "proxy".into(),
+                mixed_port: mixed,
+                api_port: api,
+                verify_connection: false,
+                ..Default::default()
+            };
+            let host = WindowsHost::isolated_repository_probe(
+                root.path().into(),
+                assets.clone(),
+                Default::default(),
+            );
+            host.connect(&profile, &settings)
+                .await
+                .unwrap_or_else(|e| panic!("{protocol}: {e}"));
+            // Exercise the same optional per-outbound verification used by the UI.
+            // Use an HTTP-only fabric for this isolated server; user URLs require HTTPS.
+            let ((), checked) = timeout(Duration::from_secs(8), async { tokio::join!(async {
+                let (mut stream, _) = target.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 16384);
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                assert!(String::from_utf8_lossy(&header).contains(" /verify "));
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            }, async {
+                let session = host.session.lock().await;
+                let Some(crate::windows::CoreApi::Clash{client,base,secret}) = &session.api else { panic!("no Concord controller") };
+                crate::windows::concord::verify_outbound(client, base, secret, &format!("http://127.0.0.1:{target_port}/verify")).await
+            }) }).await.unwrap_or_else(|_| panic!("No response from verified Concord/{protocol} delay probe"));
+            checked.unwrap_or_else(|e| panic!("Concord/{protocol} verification: {e}"));
+            // Only a process-match string crosses the existing service boundary.
+            // Swap its one TUN inlet for a loopback inlet to verify forwarding
+            // and the real selected outbound without changing any OS setup.
+            let mut req = tunnel();
+            if let Request::Tunnel {
+                port, processes, ..
+            } = &mut req
+            {
+                *port = mixed;
+                *processes = vec![image.to_string_lossy().to_string()];
+            }
+            let mut cfg = req.config().unwrap();
+            assert_eq!(
+                cfg["route"]["rules"][0]["process_path"],
+                json!([image.to_string_lossy()])
+            );
+            assert_eq!(cfg["outbounds"][0]["type"], "socks");
+            assert_eq!(cfg["outbounds"][0]["server"], "127.0.0.1");
+            assert_eq!(cfg["outbounds"][0]["server_port"], mixed);
+            assert!(cfg.get("experimental").is_none());
+            cfg["route"]["auto_detect_interface"] = json!(false);
+            cfg["inbounds"] = loopback_adapter(mixed, input, target_port)["inbounds"].clone();
+            let (_adapter, _adapter_job) = start_test_core(&adapter_image, cfg).await;
+            timeout(Duration::from_secs(8), async {
+                let mut stream = TcpStream::connect(("127.0.0.1", input)).await.unwrap();
+                stream.write_all(b"concord request").await.unwrap();
+                let (mut peer, _) = target.accept().await.unwrap();
+                let mut request = [0; 15];
+                peer.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"concord request");
+                peer.write_all(b"concord reply").await.unwrap();
+                let mut reply = [0; 13];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"concord reply");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("No loopback reply through Concord/{protocol}"));
+            host.disconnect().await.unwrap();
         }
     }
 

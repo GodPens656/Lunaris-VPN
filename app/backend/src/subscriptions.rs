@@ -159,9 +159,51 @@ pub struct FetchedSubscription {
     pub description: Option<String>,
 }
 
+/// Model metadata is restricted to public manufacturer/product fields (never host names,
+/// serial numbers, MACs or user names), and normalized for an HTTP header.
+const MODEL_BYTES: usize = 96;
+fn clean_model(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return None; // bad device metadata must neither inject a header nor abort a fetch
+    }
+    let raw = raw.trim();
+    let placeholder = raw.to_ascii_lowercase();
+    if matches!(placeholder.as_str(), "" | "unknown" | "none" | "n/a" | "not specified"
+        | "default string" | "system product name" | "system manufacturer" | "to be filled by o.e.m."
+        | "to be filled by oem" | "o.e.m." | "oem" | "not applicable" | "invalid") {
+        return None;
+    }
+    let mut name = String::new();
+    for ch in raw.chars() {
+        let c = if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.' | '(' | ')' | '+' | '/' | ',') {
+            ch
+        } else {
+            ' '
+        };
+        if c == ' ' && (name.is_empty() || name.ends_with(' ')) { continue; }
+        if name.len() + c.len_utf8() > MODEL_BYTES { break; }
+        name.push(c);
+    }
+    let trimmed = name.trim();
+    trimmed.chars().any(char::is_alphanumeric).then(|| trimmed.to_owned())
+}
+pub(crate) fn device_model_name(manufacturer: &str, model: &str, fallback: &str) -> String {
+    let Some(model) = clean_model(model) else { return fallback.to_owned(); };
+    let name = match clean_model(manufacturer) {
+        Some(brand) if !model.to_lowercase().starts_with(&brand.to_lowercase()) => {
+            format!("{brand} {model}")
+        }
+        _ => model.clone(),
+    };
+    // A vendor name too long to leave room for the model isn't useful.
+    if name.len() <= MODEL_BYTES { name } else { model }
+}
+
 pub async fn fetch(value: &str) -> Result<FetchedSubscription> {
-    let mut url = validate_url(value)?;
-    let original_https = url.scheme() == "https";
+    fetch_with_hwid(value, None, None).await
+}
+
+pub(crate) async fn fetch_with_hwid(value: &str, hwid: Option<&str>, model: Option<&str>) -> Result<FetchedSubscription> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -169,12 +211,40 @@ pub async fn fetch(value: &str) -> Result<FetchedSubscription> {
         .user_agent(format!("LunarisVPN/{}", crate::VERSION))
         .build()
         .map_err(|_| "Не удалось создать HTTPS-клиент.")?;
+    fetch_with_client(value, hwid, model, client).await
+}
+
+async fn fetch_with_client(value: &str, hwid: Option<&str>, model: Option<&str>, client: reqwest::Client) -> Result<FetchedSubscription> {
+    let mut url = validate_url(value)?;
+    let original_https = url.scheme() == "https";
+    let origin = url.origin();
+    let mut send_hwid = original_https;
+    // The custom identifier must never appear in debug output or any unrelated global client.
+    let hwid = hwid.map(|value| {
+        let mut header = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| "Некорректный идентификатор подписки.")?;
+        header.set_sensitive(true);
+        Ok::<_, String>(header)
+    }).transpose()?;
+    // The model cannot be sent independently of the HWID. Validate again at the wire boundary.
+    let model = hwid.as_ref().and(model).and_then(clean_model)
+        .and_then(|value| reqwest::header::HeaderValue::from_bytes(value.as_bytes()).ok())
+        .map(|mut header| { header.set_sensitive(true); header });
     let operation = async {
         for redirect in 0..=3 {
-            let response = client
+            let mut request = client
                 .get(url.clone())
                 .header("Accept", "text/plain")
-                .header("Accept-Encoding", "identity")
+                .header("Accept-Encoding", "identity");
+            if send_hwid {
+                if let Some(header) = &hwid {
+                    request = request.header("X-HWID", header.clone());
+                    if let Some(model) = &model {
+                        request = request.header("X-Device-Model", model.clone());
+                    }
+                }
+            }
+            let response = request
                 .send()
                 .await
                 .map_err(|_| {
@@ -193,12 +263,29 @@ pub async fn fetch(value: &str) -> Result<FetchedSubscription> {
                     .join(location)
                     .map_err(|_| "Некорректное перенаправление.")?;
                 validate_url(url.as_str())?;
+                // Strip both identifying headers for the rest of the chain on crossing any origin boundary,
+                // even if a later redirect returns to the original host.
+                if url.origin() != origin { send_hwid = false; }
                 if original_https && url.scheme() != "https" {
                     return Err(
                         "Подписка перенаправляет HTTPS на HTTP. Обновление отменено.".into(),
                     );
                 }
                 continue;
+            }
+            // Some 3x-ui versions return a non-working placeholder node (HTTP 200)
+            // on an HWID rejection. Do not replace good cached profiles or retry with a new ID.
+            let rejected = |header: &str| response.headers().get(header)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+            if rejected("x-hwid-blocked") {
+                return Err("Устройство заблокировано провайдером подписки. Предыдущие серверы сохранены.".into());
+            }
+            if rejected("x-hwid-max-devices-reached") {
+                return Err("Достигнут лимит устройств подписки. Предыдущие серверы сохранены.".into());
+            }
+            if rejected("x-hwid-not-supported") {
+                return Err("Подписка требует идентификатор устройства (HWID) по HTTPS. Предыдущие серверы сохранены.".into());
             }
             if !response.status().is_success() {
                 return Err(format!(
@@ -261,24 +348,25 @@ pub async fn fetch(value: &str) -> Result<FetchedSubscription> {
         .await
         .map_err(|_| "Истекло время запроса подписки (20 секунд).")?
 }
+fn signature(p: &Profile, level: u8) -> String {
+    let endpoint = json!([
+        p.protocol(),
+        p.outbound["server"].as_str().unwrap_or("").to_lowercase(),
+        p.outbound["server_port"]
+    ]);
+    let name = json!([p.protocol(), p.name.trim()]);
+    match level {
+        0 => json!([name, endpoint]).to_string(),
+        1 => endpoint.to_string(),
+        _ => name.to_string(),
+    }
+}
+
 pub fn replacement(
     selected: &Profile,
     previous: &[Profile],
     updated: &[Profile],
 ) -> Option<String> {
-    fn signature(p: &Profile, level: u8) -> String {
-        let endpoint = json!([
-            p.protocol(),
-            p.outbound["server"].as_str().unwrap_or("").to_lowercase(),
-            p.outbound["server_port"]
-        ]);
-        let name = json!([p.protocol(), p.name.trim()]);
-        match level {
-            0 => json!([name, endpoint]).to_string(),
-            1 => endpoint.to_string(),
-            _ => name.to_string(),
-        }
-    }
     for level in 0..3 {
         let id = signature(selected, level);
         if previous
@@ -299,41 +387,117 @@ pub fn replacement(
     }
     None
 }
+// Exact identities win. Fuzzy matches must be unique on BOTH sides, and no new server
+// may inherit preferences from two different servers. Build indexes once, not once per setting.
+fn changed_keys(old: &[Profile], new: &[Profile], new_keys: &HashSet<String>, allow_name_only: bool) -> HashMap<String, String> {
+    let old_keys: Vec<_> = old.iter().map(Profile::key).collect();
+    if old_keys.iter().all(|k| new_keys.contains(k)) || new.is_empty() { return HashMap::new(); }
+    let next_keys: Vec<_> = new.iter().map(Profile::key).collect();
+    let mut used: HashSet<_> = old_keys.iter().filter(|k| new_keys.contains(*k)).cloned().collect();
+    let mut moved = HashMap::new();
+    for level in 0..(if allow_name_only { 3 } else { 2 }) {
+        let unique = |list: &[Profile]| {
+            let mut signatures = HashMap::<String, Option<usize>>::new();
+            for (index, p) in list.iter().enumerate() {
+                signatures.entry(signature(p, level)).and_modify(|slot| *slot = None).or_insert(Some(index));
+            }
+            signatures
+        };
+        let next = unique(new);
+        for (marker, idx) in unique(old) {
+            let Some(i) = idx else { continue };
+            let Some(Some(j)) = next.get(&marker) else { continue };
+            let key = &old_keys[i];
+            if new_keys.contains(key) || moved.contains_key(key) { continue; }
+            let candidate = &next_keys[*j];
+            if used.insert(candidate.clone()) { moved.insert(key.clone(), candidate.clone()); }
+        }
+    }
+    moved
+}
+
 pub fn replace_profiles(state: &mut State, id: &str, profiles: Vec<Profile>) {
+    replace_profile_set(state, id, profiles, true);
+}
+
+/// A replacement address can belong to a different provider. A shared display name such
+/// as "Sweden" is not sufficient proof that two different endpoints represent one server.
+pub(crate) fn retained_by_candidate(state: &State, id: &str, new: &[Profile]) -> usize {
+    let old: Vec<_> = state.profiles.iter().filter(|p| p.source_id.as_deref() == Some(id)).cloned().collect();
+    let next: HashSet<_> = new.iter().map(Profile::key).collect();
+    let exact: HashSet<_> = old.iter().map(Profile::key).filter(|k| next.contains(k)).collect();
+    exact.len() + changed_keys(&old, new, &next, false).len()
+}
+
+pub(crate) fn replace_verified_profiles(state: &mut State, id: &str, profiles: Vec<Profile>) {
+    replace_profile_set(state, id, profiles, false);
+}
+
+fn replace_profile_set(state: &mut State, id: &str, profiles: Vec<Profile>, allow_name_only: bool) {
     let previous: Vec<_> = state
         .profiles
         .iter()
         .filter(|p| p.source_id.as_deref() == Some(id))
         .cloned()
         .collect();
-    let previous_by_key: HashMap<_, _> = previous.iter().map(|p| (p.key(), p)).collect();
+    let previous_keys: HashSet<_> = previous.iter().map(Profile::key).collect();
     let updated_keys: HashSet<_> = profiles.iter().map(Profile::key).collect();
+    let moved = changed_keys(&previous, &profiles, &updated_keys, allow_name_only);
     for key in state
         .selected
         .iter_mut()
         .chain(state.settings.server_exclusions.iter_mut())
+        .chain(state.auto_allowed_profiles.iter_mut())
     {
         if updated_keys.contains(key) {
             continue;
         }
-        let updated = previous_by_key
-            .get(key)
-            .and_then(|profile| replacement(profile, &previous, &profiles));
-        if let Some(updated) = updated {
-            *key = updated;
-        }
+        if let Some(updated) = moved.get(key) { *key = updated.clone(); }
     }
+    let prefix = format!("{id}:");
     let mut seen = HashSet::new();
-    state
-        .settings
-        .server_exclusions
-        .retain(|key| seen.insert(key.clone()));
+    state.settings.server_exclusions.retain(|key|
+        (allow_name_only || !key.starts_with(&prefix) || updated_keys.contains(key)) && seen.insert(key.clone())
+    );
+    // Keep an explicit priority across a unique profile replacement only. Never
+    // transfer it to a different source or guess among ambiguous duplicates.
+    let mut relocated = Vec::new();
+    state.auto_reserve_overrides.retain(|key, reserve| {
+        if !key.starts_with(&prefix) || updated_keys.contains(key) { return true; }
+        if let Some(new) = moved.get(key) { relocated.push((new.clone(), *reserve)); }
+        false
+    });
+    for (key, reserve) in relocated { state.auto_reserve_overrides.entry(key).or_insert(reserve); }
+    // A provider can rotate a credential without changing the displayed server. Transfer a
+    // manual transport setting only to its unique replacement within this subscription.
+    let mut transports = Vec::new();
+    state.settings.profile_transports.retain(|key, prefs| {
+        if !key.starts_with(&prefix) || updated_keys.contains(key) { return true; }
+        if let Some(new) = moved.get(key) {
+            transports.push((new.clone(), prefs.clone()));
+            false
+        } else {
+            // A routine refresh may omit a temporarily unavailable server; retain its
+            // historical exact-key preference, as before. An explicit URL replacement
+            // retires these unmatched keys after showing their count to the user.
+            allow_name_only
+        }
+    });
+    for (key, prefs) in transports { state.settings.profile_transports.entry(key).or_insert(prefs); }
+    let mut allowed_seen = HashSet::new();
+    state.auto_allowed_profiles.retain(|key| (!key.starts_with(&prefix) || updated_keys.contains(key)) && allowed_seen.insert(key.clone()));
     if state
         .auto_server_result
         .as_ref()
-        .is_some_and(|key| previous_by_key.contains_key(key) && !updated_keys.contains(key))
+        .is_some_and(|key| previous_keys.contains(key) && !updated_keys.contains(key))
     {
         state.auto_server_result = None;
+    }
+    if !allow_name_only && state.selected.as_ref().is_some_and(|k|
+        previous_keys.contains(k) && !updated_keys.contains(k)) {
+        // If a server really disappeared, remain within the subscription the user
+        // edited. Never silently select the first profile in an unrelated provider.
+        state.selected = profiles.first().map(Profile::key);
     }
     state
         .profiles
@@ -405,3 +569,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod hwid_tests;

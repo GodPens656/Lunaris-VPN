@@ -22,7 +22,7 @@ fn runtime() -> Result<&'static Runtime> {
 }
 
 #[cfg(windows)]
-async fn engine(path: PathBuf, assets: PathBuf, log: Log) -> Result<Arc<Engine>> {
+async fn engine(path: PathBuf, assets: PathBuf, log: Log, lite: bool) -> Result<Arc<Engine>> {
     let path = std::env::var_os("LUNARIS_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or(path);
@@ -31,7 +31,7 @@ async fn engine(path: PathBuf, assets: PathBuf, log: Log) -> Result<Arc<Engine>>
         .unwrap_or(assets);
     let host: Arc<dyn Host> =
         Arc::new(crate::windows::WindowsHost::new(path.clone(), assets, log.clone()).await?);
-    Engine::new(path, host, log).await
+    Engine::new_with_edition(path, host, log, lite).await
 }
 
 #[cfg(target_os = "android")]
@@ -92,13 +92,15 @@ fn reply(env: &JNIEnv, result: Result<Value>) -> jstring {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_sever_client_NativeEngine_initialize(
+pub extern "system" fn Java_dev_sever_client_NativeEngine_initializeEdition(
     mut env: JNIEnv,
     _object: JObject,
     data: JString,
     assets: JString,
     _bridge: JObject,
+    lite: jboolean,
 ) -> jstring {
+    let lite = lite != 0;
     let result = (|| {
         let data = PathBuf::from(read(&mut env, &data)?);
         let assets = PathBuf::from(read(&mut env, &assets)?);
@@ -107,11 +109,11 @@ pub extern "system" fn Java_dev_sever_client_NativeEngine_initialize(
         let engine = runtime()?.block_on(ENGINE.get_or_try_init(|| async {
             let log: Log = Arc::new(std::sync::Mutex::new(Default::default()));
             #[cfg(windows)]
-            return engine(data, assets, log).await;
+            return engine(data, assets, log, lite).await;
             #[cfg(target_os = "android")]
             {
                 let _ = assets;
-                Engine::new(data, host, log).await
+                Engine::new_with_edition(data, host, log, lite).await
             }
         }))?;
         Ok(runtime()?.block_on(engine.snapshot()))

@@ -1,6 +1,8 @@
 package dev.sever.client
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.FloatState
@@ -25,6 +27,7 @@ import kotlin.random.Random
 
 internal enum class WallpaperMode(val id: String, val title: String) {
     Off("none", "Без обоев"),
+    Moon("moon", "Лунный пейзаж"),
     Aurora("aurora", "Северное сияние"),
     Bubbles("bubbles", "Пузыри"),
     Stars("stars", "Звёзды"),
@@ -52,9 +55,28 @@ internal fun rememberWallpaperTime(animated: Boolean): FloatState {
 }
 
 @Composable
-internal fun Wallpaper(mode: WallpaperMode, strength: Float, time: FloatState) {
-    if (mode == WallpaperMode.Off) return
+internal fun Wallpaper(
+    mode: WallpaperMode, strength: Float, time: FloatState, animateMoon: Boolean = false,
+    flagLayer: @Composable () -> Unit = {},
+) {
     val look = LocalChrome.current
+    if (mode == WallpaperMode.Moon) {
+        // The same portrait/wide artwork and shoreline animation as Lite, not its power button.
+        val moving = animateMoon && moonMotionEnabled()
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            LiteLandscape(wide = maxWidth >= maxHeight * .82f, lake = true, light = 1f,
+                animateWater = moving && LocalLandmarkMotion.current, modifier = Modifier.matchParentSize())
+            if (moving) LiteComets()
+            flagLayer()
+            // The header, section headings and system bars sit directly on the wallpaper.
+            // Keep the selected light/dark palette legible without recolouring the cards.
+            val visibility = if (look.dark) .72f else .34f
+            Box(Modifier.matchParentSize().background(look.base.copy(alpha = 1f - visibility * strength.coerceIn(0f, 1f))))
+        }
+        return
+    }
+    flagLayer()
+    if (mode == WallpaperMode.Off) return
     val palette = remember(look.accent, look.dark) {
         val main = lerp(look.accent, if (look.dark) Color(0xFFA8B0FF) else Color(0xFFCCD6FF), 0.3f)
         listOf(main, lerp(main, Color(0xFF57BCCD), 0.48f), lerp(main, Color(0xFFBA79E7), 0.46f))
@@ -80,7 +102,7 @@ internal fun Wallpaper(mode: WallpaperMode, strength: Float, time: FloatState) {
                 WallpaperMode.Stars -> drawStars(particles, palette, look.dark, strength, t)
                 WallpaperMode.Waves -> drawWaves(wave, palette, strength, t)
                 WallpaperMode.Gradient -> drawShiftedGradient(palette, strength, t)
-                WallpaperMode.Off -> Unit
+                WallpaperMode.Moon, WallpaperMode.Off -> Unit
             }
         }
     })

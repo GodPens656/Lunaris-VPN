@@ -48,19 +48,39 @@ fun main() {
         var exiting by remember { mutableStateOf(false) }
         val traySupported = remember { SystemTray.isSupported() }
         val appearance = File(directory, "compose-appearance.json")
+        val quit: () -> Unit = {
+            if (!exiting) {
+                exiting = true
+                scope.launch {
+                    runCatching { client.request("shutdown") }
+                    exitApplication()
+                }
+            }
+        }
+        val trayController = remember { DesktopTrayController() }
         val platform = remember {
             object : AppPlatform {
                 override val desktop = true
+                override val canMinimizeToTray: Boolean get() = trayController.trayIcon != null
+                override fun chooseWindowsExecutables(result: (List<String>) -> Unit) = chooseLocalExecutables(result)
                 override fun readAppearance() = runCatching { appearance.readText() }.getOrNull()
                 override fun saveAppearance(value: String) {
                     runCatching { appearance.parentFile.mkdirs(); appearance.writeText(value) }
                 }
+                override val canReadImportQr = true
+                override fun readImportQr(camera: Boolean, result: (String?) -> Unit) {
+                    if (camera) result(null) else chooseImportQrFile(scope, result)
+                }
+                override fun readImportClipboard(): String? = runCatching {
+                    Toolkit.getDefaultToolkit().systemClipboard.getData(java.awt.datatransfer.DataFlavor.stringFlavor) as? String
+                }.getOrNull()
                 override fun copySubscriptionLink(link: String) {
                     Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(link), null)
                 }
                 override fun dateTime(epochSeconds: Double): String = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm")
                     .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(epochSeconds.toLong()))
-                override fun minimize() { if (traySupported) visible = false }
+                override fun minimize() { if (canMinimizeToTray) visible = false }
+                override fun quitForUpdate() { quit() }
                 override fun reveal() {
                     if (exiting) return
                     windowState.isMinimized = false
@@ -73,16 +93,6 @@ fun main() {
                 }
             }
         }
-        val quit: () -> Unit = {
-            if (!exiting) {
-                exiting = true
-                scope.launch {
-                    runCatching { client.request("shutdown") }
-                    exitApplication()
-                }
-            }
-        }
-        val trayController = remember { DesktopTrayController() }
         fun launch(method: String, args: JsonObject = json()) {
             scope.launch {
                 runCatching { client.request(method, args) }.onFailure { error ->
@@ -91,8 +101,9 @@ fun main() {
                 }
             }
         }
-        LaunchedEffect(windowState.isMinimized, minimizeToTray) {
-            if (windowState.isMinimized && minimizeToTray && traySupported) visible = false
+        val trayReady = platform.canMinimizeToTray
+        LaunchedEffect(windowState.isMinimized, minimizeToTray, trayReady) {
+            if (windowState.isMinimized && minimizeToTray && trayReady) visible = false
         }
         if (activation > 0) {
             LaunchedEffect(platform) {
@@ -115,7 +126,7 @@ fun main() {
             onQuit = quit,
         )
         Window(
-            onCloseRequest = { if (closeToTray && traySupported) visible = false else quit() },
+            onCloseRequest = { if (closeToTray && platform.canMinimizeToTray) visible = false else quit() },
             state = windowState, visible = visible, title = "Lunaris client", icon = appIcon
         ) {
             val frame = if (windows) rememberWindowsFrame(window) else 0L

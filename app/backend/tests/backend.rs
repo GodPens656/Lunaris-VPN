@@ -18,6 +18,7 @@ use std::sync::{
 #[derive(Default)]
 struct Fake {
     android: bool,
+    network: Mutex<Option<u64>>,
     builtin_profiles: Vec<Profile>,
     state: Mutex<CoreState>,
     fail: AtomicBool,
@@ -34,6 +35,10 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    async fn physical_network(&self) -> Option<u64> {
+        *self.network.lock().unwrap()
+    }
+
     fn android(&self) -> bool {
         self.android
     }
@@ -183,6 +188,29 @@ fn identity_and_grpc_options_survive_roundtrip() {
         json!({"serviceName":"test","multiMode":true,"authority":"cdn.example.com"})
     );
 }
+#[test]
+fn xray_flat_outbound_settings_match_on_desktop_and_android() {
+    let settings = Settings::default();
+    for (link, expected) in [
+        (
+            "vless://11111111-1111-4111-8111-111111111111@vpn.example:443?security=tls&flow=xtls-rprx-vision",
+            json!({"address":"vpn.example","port":443,"id":"11111111-1111-4111-8111-111111111111",
+                   "encryption":"none","flow":"xtls-rprx-vision"}),
+        ),
+        (
+            "trojan://synthetic@vpn.example:8443",
+            json!({"address":"vpn.example","port":8443,"password":"synthetic"}),
+        ),
+    ] {
+        let profile = parser::parse_uri(link, None).unwrap();
+        let desktop = config::xray_desktop(&profile, &settings, None, None).unwrap();
+        let android = config::android(&profile, &settings, "api", "local").unwrap();
+        for config in [&desktop, &android["sever_xray"]] {
+            assert_eq!(config["outbounds"][0]["settings"], expected);
+        }
+    }
+}
+
 #[test]
 fn strict_json_rejects_duplicates_and_import_limits() {
     for s in [r#"{"a":1,"a":2}"#, r#"{"a":{"x":1,"x":2}}"#] {
@@ -391,7 +419,7 @@ async fn bundled_cores_start_report_traffic_and_release_ports() {
     )
     .unwrap();
     let directory = tempfile::tempdir().unwrap();
-    for core in ["mihomo", "sing-box", "xray"] {
+    for core in ["mihomo", "sing-box", "sing-box-only"] {
         let log = Arc::new(std::sync::Mutex::new(Default::default()));
         let host =
             WindowsHost::isolated_probe(directory.path().join(core), assets.clone(), log.clone());
@@ -552,6 +580,62 @@ fn bootstrap_dns_checks_question_and_compressed_answer() {
         assert!(parse(&packet[..n], 0x1234).is_none());
     }
 }
+#[tokio::test]
+async fn edition_defaults_apply_only_to_fresh_state_and_manual_core_selection_persists() {
+    for android in [false, true] {
+        let core = if android { "sing-box" } else { "mihomo" };
+        for lite in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(Fake { android, ..Default::default() });
+            let repo = Repository::open_with_edition(dir.path().into(), host.clone(), lite).await.unwrap();
+            assert_eq!(repo.state.automatic_core, lite);
+            assert_eq!(repo.state.settings.auto_server, lite);
+            assert_eq!(repo.state.settings.core, core);
+            assert_eq!(repo.state.server_source.as_deref(), if lite { Some("all") } else { None });
+            assert!(dir.path().join("state.enc").exists());
+            drop(repo);
+
+            // Switching editions must not reset preferences, even without manual edits.
+            let engine = Engine::new_with_edition(dir.path().into(), host.clone(), Default::default(), !lite).await.unwrap();
+            assert_eq!(engine.snapshot().await["automatic_core"], lite);
+            engine.dispatch("settings", json!({"automatic_core":true})).await.unwrap();
+            assert_eq!(engine.snapshot().await["automatic_core"], true);
+            // Same-valued manual core selection still opts out.
+            engine.dispatch("settings", json!({"core":core,"automatic_core":true,"auto_server":false})).await.unwrap();
+            assert_eq!(engine.snapshot().await["automatic_core"], false);
+            engine.dispatch("settings", json!({"ipv6":true})).await.unwrap();
+            assert_eq!(engine.snapshot().await["automatic_core"], false);
+            assert!(engine.dispatch("settings", json!({"automatic_core":"yes"})).await.is_err());
+            engine.shutdown().await.unwrap();
+            drop(engine);
+            let repo = Repository::open_with_edition(dir.path().into(), host, true).await.unwrap();
+            assert!(!repo.state.automatic_core);
+            assert!(repo.state.automatic_core_result.is_none());
+            assert!(!repo.state.settings.auto_server);
+            assert_eq!(repo.state.settings.core, core);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_manual_core_state_without_automatic_flag_is_preserved_in_lite() {
+    for android in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(Fake { android, ..Default::default() });
+        let saved = json!({"settings":{"core":"mihomo","auto_server":false},"server_source":"manual"});
+        let mut payload = lunaris_backend::storage::MAGIC.to_vec();
+        payload.extend(host.encrypt(saved.to_string().as_bytes()).await.unwrap());
+        std::fs::write(dir.path().join("state.enc"),&payload).unwrap();
+        let repo = Repository::open_with_edition(dir.path().into(), host, true).await.unwrap();
+        assert_eq!(repo.state.settings.core, "mihomo");
+        assert!(!repo.state.automatic_core);
+        assert!(repo.state.automatic_core_result.is_none());
+        assert!(!repo.state.settings.auto_server);
+        assert_eq!(repo.state.server_source.as_deref(), Some("manual"));
+        assert_eq!(std::fs::read(dir.path().join("state.enc")).unwrap(), payload);
+    }
+}
+
 #[tokio::test]
 async fn vault_is_atomic_and_detects_concurrent_access() {
     let dir = tempfile::tempdir().unwrap();
@@ -816,7 +900,10 @@ async fn qwdtt_subscription_is_local_private_and_connects_with_automatic_selecti
     let repo = Repository::open(dir.path().into(), host).await.unwrap();
     let profile = &repo.state.profiles[0];
     assert_eq!(repo.state.settings.qwdtt_mode, "raw");
-    let raw = config::android(profile, &repo.state.settings, "api", "bridge").unwrap();
+    let mut native = repo.state.settings.clone();
+    native.core = "sing-box-only".into();
+    let raw = config::android(profile, &native, "api", "bridge").unwrap();
+    assert!(raw.get("sever_xray").is_none());
     assert_eq!(raw["sever_qwdtt"]["mode"], "raw");
     assert_eq!(raw["sever_qwdtt"]["peer"], "[2001:db8::5]:8443");
     assert!(raw["sever_qwdtt"].get("discover_route").is_none());
@@ -1187,7 +1274,7 @@ async fn android_selected_proxy_check_starts_the_candidate_when_disconnected() {
                     serde_json::from_str(args["config"].as_str().unwrap()).unwrap();
                 assert_eq!(config["inbounds"][0]["listen_port"], args["port"]);
                 assert_eq!(
-                    config["sever_xray"]["outbounds"][0]["settings"]["servers"][0]["address"],
+                    config["sever_xray"]["outbounds"][0]["settings"]["address"],
                     "proxy.example"
                 );
                 Err("Диагностика сервиса проверки".into())
@@ -1267,7 +1354,8 @@ async fn periodic_server_check_respects_exclusions_and_only_switches_to_a_faster
     engine
         .dispatch(
             "settings",
-            json!({"auto_server":true, "server_exclusions":[keys[2]]}),
+            // This fixture explicitly checks raw GET times, not an Incy estimate.
+            json!({"auto_server":true, "latency_method":"proxy", "server_exclusions":[keys[2]]}),
         )
         .await
         .unwrap();
@@ -1332,7 +1420,8 @@ async fn periodic_server_check_keeps_a_working_server_until_it_stops_responding(
     engine
         .dispatch(
             "settings",
-            json!({"auto_server":true, "keep_working_auto_server":true}),
+            // This fixture explicitly checks raw GET times, not an Incy estimate.
+            json!({"auto_server":true, "latency_method":"proxy", "keep_working_auto_server":true}),
         )
         .await
         .unwrap();
@@ -1360,6 +1449,109 @@ async fn periodic_server_check_keeps_a_working_server_until_it_stops_responding(
     drop(engine);
     let repo = Repository::open(dir.path().into(), host).await.unwrap();
     assert!(repo.state.settings.keep_working_auto_server);
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_rechecks_after_handover_without_waiting_for_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake {
+        android: true,
+        network: Mutex::new(Some(10)),
+        active_ms: Mutex::new(25.0),
+        ..Default::default()
+    });
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default()).await.unwrap();
+    engine.dispatch("import", json!({"text":
+        "trojan://a@example.com:443#First\ntrojan://b@example.com:444#Second\ntrojan://c@example.com:445#Excluded"
+    })).await.unwrap();
+    let state = engine.snapshot().await;
+    assert_eq!(state["settings"]["auto_server_on_network_change"], false);
+    let keys: Vec<_> = state["profiles"].as_array().unwrap().iter()
+        .map(|p| p["key"].as_str().unwrap().to_owned()).collect();
+    engine.dispatch("settings", json!({
+        "auto_server":true, "keep_working_auto_server":true,
+        "latency_method":"proxy", "server_exclusions":[keys[2]]
+    })).await.unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    host.probes.lock().unwrap().clear();
+    tick_server_timer(1).await;
+    *host.network.lock().unwrap() = Some(11);
+    tick_server_timer(5).await;
+    engine.dispatch("settings", json!({"auto_server_on_network_change":true})).await.unwrap();
+    tick_server_timer(1).await;
+    tick_server_timer(5).await;
+    // Drop Wi-Fi, touch cellular, then settle on a different Wi-Fi.
+    *host.network.lock().unwrap() = None;
+    host.state.lock().unwrap().status = "connecting".into();
+    tick_server_timer(2).await;
+    *host.network.lock().unwrap() = Some(12);
+    tick_server_timer(1).await;
+    *host.network.lock().unwrap() = Some(13);
+    tick_server_timer(1).await;
+    tick_server_timer(2).await;
+    assert!(host.probes.lock().unwrap().is_empty());
+    host.state.lock().unwrap().status = "connected".into();
+    tick_server_timer(1).await;
+    assert_eq!(*host.probes.lock().unwrap(), [keys[1].clone()]);
+    assert_eq!(*host.starts.lock().unwrap(), keys[..2]);
+    // The same server wins on the next network. Do not reconnect or loop.
+    *host.active_ms.lock().unwrap() = 5.0;
+    tick_server_timer(1).await;
+    *host.network.lock().unwrap() = Some(14);
+    tick_server_timer(1).await;
+    tick_server_timer(3).await;
+    tick_server_timer(10).await;
+    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    assert_eq!(host.starts.lock().unwrap().len(), 2);
+    engine.dispatch("select", json!({"key":keys[1]})).await.unwrap();
+    *host.network.lock().unwrap() = Some(15);
+    tick_server_timer(1).await;
+    tick_server_timer(5).await;
+    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    engine.dispatch("disconnect", json!({})).await.unwrap();
+    engine.dispatch("settings", json!({"auto_server":true})).await.unwrap();
+    *host.network.lock().unwrap() = Some(16);
+    tick_server_timer(1).await;
+    tick_server_timer(5).await;
+    assert_eq!(host.starts.lock().unwrap().len(), 2);
+    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_during_probes_invalidates_the_old_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(Fake {
+        network: Mutex::new(Some(1)),
+        active_ms: Mutex::new(25.0),
+        probe_barrier: Some(tokio::sync::Barrier::new(2)),
+        ..Default::default()
+    });
+    let engine = Engine::new(dir.path().into(), host.clone(), Default::default()).await.unwrap();
+    engine.dispatch("import", json!({"text":
+        "trojan://a@example.com:443#First\ntrojan://b@example.com:444#Second"
+    })).await.unwrap();
+    engine.dispatch("connect", json!({})).await.unwrap();
+    tick_server_timer(0).await;
+    engine.dispatch("settings", json!({
+        "auto_server":true, "auto_server_on_network_change":true, "latency_method":"proxy"
+    })).await.unwrap();
+    tick_server_timer(1).await;
+    *host.network.lock().unwrap() = Some(2);
+    tick_server_timer(1).await;
+    tick_server_timer(3).await;
+    assert_eq!(host.probes.lock().unwrap().len(), 1);
+    *host.network.lock().unwrap() = Some(3);
+    host.probe_barrier.as_ref().unwrap().wait().await;
+    tick_server_timer(1).await;
+    assert_eq!(host.starts.lock().unwrap().len(), 1);
+    tick_server_timer(3).await;
+    assert_eq!(host.probes.lock().unwrap().len(), 2);
+    host.probe_barrier.as_ref().unwrap().wait().await;
+    tick_server_timer(0).await;
+    assert_eq!(host.starts.lock().unwrap().len(), 2);
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1689,6 +1881,8 @@ async fn dns_presets_save_all_three_fields_in_one_request() {
     .unwrap();
     let state = engine.snapshot().await;
     let presets = state["dns_presets"].as_array().unwrap();
+    // Cloudflare is now an opt-in preset.
+    engine.dispatch("settings", json!({"cloudflare_dns":true})).await.unwrap();
     for (id, server, bootstrap, tls) in [
         ("google", "8.8.8.8", "8.8.8.8", "dns.google"),
         ("cloudflare", "1.1.1.1", "1.1.1.1", "cloudflare-dns.com"),
@@ -1723,7 +1917,11 @@ async fn cloudflare_dns_switch_is_persistent_and_blocks_manual_and_automatic_use
     let engine = Engine::new(dir.path().into(), host.clone(), Default::default())
         .await
         .unwrap();
-    assert_eq!(engine.snapshot().await["settings"]["cloudflare_dns"], true);
+    assert_eq!(engine.snapshot().await["settings"]["cloudflare_dns"], false);
+    engine.dispatch("settings", json!({
+        "cloudflare_dns": true, "dns_server": "1.1.1.1",
+        "dns_tls_name": "cloudflare-dns.com", "bootstrap_dns": "1.1.1.1"
+    })).await.unwrap();
     engine
         .dispatch(
             "settings",

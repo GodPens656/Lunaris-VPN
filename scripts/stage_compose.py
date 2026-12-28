@@ -7,6 +7,7 @@ import shutil
 
 from PIL import Image
 
+from optional_core_packaging import check_inputs
 from stage_atlas_resources import retire_stale_panorama_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,9 @@ def stage(output: Path, target: str):
     output = output.resolve()
     if not str(output).isascii() or output == ROOT or ROOT in output.parents:
         raise SystemExit("Choose a separate ASCII build directory.")
+    # Never copy a downloaded engine from the source or reuse one in old staging.
+    check_inputs(ROOT, target)
+    check_inputs(output, target, staged=True)
     # copytree(dirs_exist_ok=True) does not remove paintings from older staged builds.
     retire_stale_panorama_inputs(ROOT, output)
     for relative in ("app/backend", "app/compose"):

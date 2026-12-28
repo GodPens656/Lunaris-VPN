@@ -86,8 +86,8 @@ async fn main() {
                 });
             let log = Arc::new(std::sync::Mutex::new(Default::default()));
             let host = Arc::new(if std::env::args().any(|s| s == "--probe") {
-                lunaris_backend::windows::WindowsHost::isolated_probe(
-                    directory.join("runtime"),
+                lunaris_backend::windows::WindowsHost::isolated_repository_probe(
+                    directory.clone(),
                     assets,
                     log.clone(),
                 )

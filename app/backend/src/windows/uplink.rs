@@ -7,6 +7,48 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias, GetBestInterfaceEx,
 };
 
+/// Distinguish different networks on one Wi-Fi adapter without reading the SSID.
+/// Only keep an in-memory comparison token. Ignore VPN tunnels and offline adapters.
+pub(super) fn network_id() -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use windows_sys::Win32::{
+        Foundation::ERROR_BUFFER_OVERFLOW,
+        NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
+    };
+
+    let mut bytes = 15 * 1024u32;
+    for _ in 0..3 {
+        // The API returns a linked list inside this aligned, caller-owned buffer.
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
+        let mut current = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the buffer lives through traversal and is never resized while in use.
+        unsafe {
+            match GetAdaptersAddresses(0, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_DNS_SERVER,
+                std::ptr::null(), current, &mut bytes) {
+                ERROR_BUFFER_OVERFLOW => continue,
+                0 => (),
+                _ => return None,
+            }
+            let mut best = None;
+            while let Some(adapter) = current.as_ref() {
+                current = adapter.Next;
+                if adapter.OperStatus != IfOperStatusUp || adapter.FirstGatewayAddress.is_null()
+                    || !matches!(adapter.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211 | IF_TYPE_WWANPP | IF_TYPE_WWANPP2)
+                {
+                    continue;
+                }
+                let guid = adapter.NetworkGuid;
+                let mut id = DefaultHasher::new();
+                (adapter.Luid.Value, guid.data1, guid.data2, guid.data3, guid.data4).hash(&mut id);
+                let candidate = (adapter.Ipv4Metric.min(adapter.Ipv6Metric), id.finish());
+                best = Some(best.map_or(candidate, |old| std::cmp::min(old, candidate)));
+            }
+            return best.map(|(_, id)| id);
+        }
+    }
+    None
+}
+
 pub(super) fn interface_for(ip: IpAddr) -> Option<String> {
     let dst = socket2::SockAddr::from(SocketAddr::new(ip, 0));
     let mut index = 0;

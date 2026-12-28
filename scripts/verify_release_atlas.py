@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import lzma
 import mmap
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import uuid
 import zipfile
 
 import build_atlas_packs as atlas
+from optional_core_packaging import assert_not_payload
 
 
 def require(ok, message):
@@ -92,6 +94,7 @@ def bundle(path):
             if i.is_dir():
                 continue
             n = i.filename.replace("\\", "/")
+            assert_not_payload(n)
             require(not forbidden(n), f"Non-shipping preview/source in {path.name}: {n}")
             if n.lower().endswith(".webp") and not re.search(r"(?:^|/)files/realistic/[a-z]{2}\.webp$", n):
                 require(atlas.digest(archive.read(i)) not in guarded, f"Extra atlas image under a different path: {n}")
@@ -177,6 +180,9 @@ def prepare(project, target):
 _CFB = bytes.fromhex("d0cf11e0a1b11ae1")
 _PREFIX_LEN = 32 * 1024
 _CHUNK = 1024 * 1024
+# Inno's chunk marker and LZMA2 dictionary property for 64 MiB (lunaris.iss).
+_INNO = b"zlb\x1a\x1c"
+_MAX_MSI = 2 ** 31 - 1
 
 
 def _identity(f):
@@ -187,6 +193,34 @@ def _identity(f):
 def _chunks(mm, start, end):
     for pos in range(start, end, _CHUNK):
         yield mm[pos:min(end, pos + _CHUNK)]
+
+
+def _msi_chunks(mm, offset, size, compressed):
+    if not compressed:
+        require(offset + size <= len(mm) and mm[offset:offset+len(_CFB)] == _CFB, "Invalid MSI bounds or header")
+        yield from _chunks(mm, offset, offset + size)
+        return
+    require(mm.find(_INNO) == offset and mm.find(_INNO, offset + 1) == -1, "Missing or duplicate Inno stream")
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                    filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 64 << 20}])
+    remaining = size
+    pos = offset + len(_INNO)
+    while not decoder.eof:
+        data = b""
+        if decoder.needs_input:
+            data = mm[pos:pos + _CHUNK]
+            require(data, "Truncated compressed MSI")
+            pos += len(data)
+        try:
+            block = decoder.decompress(data, max_length=min(_CHUNK, remaining + 1))
+        except lzma.LZMAError as exc:
+            raise ValueError("Invalid compressed MSI") from exc
+        if block:
+            require(remaining != size or block.startswith(_CFB), "Invalid compressed MSI header")
+            remaining -= len(block)
+            require(remaining >= 0, "MSI exceeds declared size")
+            yield block
+    require(remaining == 0, "Compressed MSI size mismatch")
 
 
 def _write_new(path, writer):
@@ -216,32 +250,32 @@ def wrapped(msi, exe, receipt=None):
     with msi.open("rb") as payload, exe.open("rb") as outer:
         inner_before, outer_before = _identity(payload), _identity(outer)
         size, outer_size = inner_before[2], outer_before[2]
-        require(_PREFIX_LEN <= size <= outer_size, "Invalid MSI or wrapper length")
+        require(_PREFIX_LEN <= size <= _MAX_MSI, "Invalid MSI length")
         with mmap.mmap(outer.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             require(mm[:2] == b"MZ", "Not an EXE wrapper")
             prefix = payload.read(_PREFIX_LEN)
             require(len(prefix) == _PREFIX_LEN and prefix.startswith(_CFB), "Not a compound-file MSI")
             idx = mm.find(prefix)
-            require(idx >= 0 and idx + size <= len(mm), "The verified MSI is not embedded in this EXE")
-            require(mm.find(prefix, idx + 1) < 0, "Duplicate installer MSI payload")
+            compressed = idx == -1
+            if compressed:
+                idx = mm.find(_INNO)
+                require(idx >= 2, "The verified MSI is not embedded in this EXE")
+            else:
+                require(mm.find(prefix, idx + 1) < 0, "Duplicate installer MSI payload")
             inner_hash, outer_hash = hashlib.sha256(), hashlib.sha256()
-            if receipt is not None:
-                for chunk in _chunks(mm, 0, idx):
-                    outer_hash.update(chunk)
             payload.seek(0)
-            for chunk in _chunks(mm, idx, idx + size):
+            for chunk in _msi_chunks(mm, idx, size, compressed):
                 require(payload.read(len(chunk)) == chunk, "EXE contains different MSI payload bytes")
                 if receipt is not None:
                     inner_hash.update(chunk)
-                    outer_hash.update(chunk)
             require(not payload.read(1), "MSI changed during comparison")
             if receipt is not None:
-                for chunk in _chunks(mm, idx + size, len(mm)):
+                for chunk in _chunks(mm, 0, len(mm)):
                     outer_hash.update(chunk)
             require(_identity(payload) == inner_before and _identity(outer) == outer_before,
                     "Payload or wrapper changed during comparison")
     if receipt is not None:
-        record = {"schema": 1, "exe": {"bytes": outer_size, "sha256": outer_hash.hexdigest()},
+        record = {"schema": 2 if compressed else 1, "exe": {"bytes": outer_size, "sha256": outer_hash.hexdigest()},
                   "msi": {"offset": idx, "bytes": size, "sha256": inner_hash.hexdigest()}}
         encoded = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
         _write_new(receipt, lambda out: out.write(encoded))
@@ -265,7 +299,7 @@ def _read_receipt(path):
     except RecursionError as exc:
         raise ValueError("Wrapper receipt is nested too deeply") from exc
     require(type(record) is dict and set(record) == {"schema", "exe", "msi"}
-            and type(record["schema"]) is int and record["schema"] == 1, "Invalid wrapper receipt schema")
+            and type(record["schema"]) is int and record["schema"] in (1, 2), "Invalid wrapper receipt schema")
     for section, keys in (("exe", {"bytes", "sha256"}), ("msi", {"offset", "bytes", "sha256"})):
         block = record[section]
         require(type(block) is dict and set(block) == keys, f"Invalid {section} receipt fields")
@@ -273,8 +307,9 @@ def _read_receipt(path):
                 f"Invalid {section} SHA-256")
         require(type(block["bytes"]) is int and 0 < block["bytes"] < 2**63, f"Invalid {section} byte count")
     m, e = record["msi"], record["exe"]
-    require(type(m["offset"]) is int and 2 <= m["offset"] <= e["bytes"]
-            and _PREFIX_LEN <= m["bytes"] <= e["bytes"] - m["offset"], "MSI receipt bounds exceed EXE")
+    require(type(m["offset"]) is int and 2 <= m["offset"] < e["bytes"]
+            and _PREFIX_LEN <= m["bytes"] <= (_MAX_MSI if record["schema"] == 2 else e["bytes"] - m["offset"]),
+            "Invalid MSI receipt bounds")
     return record
 
 
@@ -288,22 +323,17 @@ def extract_receipt(exe, receipt, output):
         before = _identity(outer)
         require(before[2] == e["bytes"], "EXE size does not match receipt")
         with mmap.mmap(outer.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            start, end = m["offset"], m["offset"] + m["bytes"]
-            require(mm[:2] == b"MZ" and mm[start:start+len(_CFB)] == _CFB,
-                    "Invalid wrapper or compound-file header at receipt offset")
+            require(mm[:2] == b"MZ", "Invalid wrapper header")
 
             def verified(out):
                 whole, inner = hashlib.sha256(), hashlib.sha256()
-                for chunk in _chunks(mm, 0, start):
+                for chunk in _chunks(mm, 0, len(mm)):
                     whole.update(chunk)
-                for chunk in _chunks(mm, start, end):
+                require(whole.hexdigest() == e["sha256"], "EXE hash does not match receipt")
+                for chunk in _msi_chunks(mm, m["offset"], m["bytes"], record["schema"] == 2):
                     out.write(chunk)
                     inner.update(chunk)
-                    whole.update(chunk)
-                for chunk in _chunks(mm, end, len(mm)):
-                    whole.update(chunk)
                 require(inner.hexdigest() == m["sha256"], "MSI hash does not match receipt")
-                require(whole.hexdigest() == e["sha256"], "EXE hash does not match receipt")
                 require(_identity(outer) == before, "EXE changed while reading")
 
             _write_new(output, verified)

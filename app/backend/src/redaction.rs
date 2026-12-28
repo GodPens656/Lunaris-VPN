@@ -21,6 +21,10 @@ impl SafeLog {
                             | "public_key"
                             | "publicKey"
                             | "public-key"
+                            | "pqv"
+                            | "mldsa65Verify"
+                            | "mldsa65_verify"
+                            | "mldsa65-verify"
                             | "short_id"
                             | "shortId"
                             | "short-id"
@@ -75,7 +79,7 @@ impl SafeLog {
                 "[UUID скрыт]",
             ),
             (
-                r"(?i)(password|uuid|pbk|public_key|short_id|token|secret|authorization)\s*[:=]\s*[^\s,;]+",
+                r"(?i)(password|uuid|pbk|public_key|pqv|mldsa65[_-]?verify|short_id|token|secret|authorization)\s*[:=]\s*[^\s,;]+",
                 "${1}=[скрыто]",
             ),
             (r"\b[A-Za-z0-9_+/-]{32,}={0,2}\b", "[ключ скрыт]"),

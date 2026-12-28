@@ -10,7 +10,7 @@ import flet as ft
 from .models import Status, UserError
 from .deep_links import subscription_url
 from .flags import flag_text
-from . import APP_VERSION, CORE_VERSION
+from . import APP_VERSION, CORE_VERSION, LIBBOX_VERSION
 from .mihomo import MIHOMO_VERSION
 from .latency import measure_latency, measure_profiles, transport_label
 from .theme import BG, SURFACE, EDGE, TEXT, MUTED, MINT, YELLOW, configure_theme
@@ -429,7 +429,10 @@ class AppUI:
         self.status_text.value, self.status_text.color = label, color
         self.mode_text.value = "Режим: TUN · Всё устройство" if self.android or self.repo.state.settings.mode == "tun" else "Режим: Системный прокси"
         session_core = self.core.session_core or self.repo.state.settings.core
-        self.core_text.value = f"Mihomo {MIHOMO_VERSION}" if session_core == "mihomo" else f"sing-box {CORE_VERSION} / Xray"
+        sing_label = f"sing-box {LIBBOX_VERSION if self.android else CORE_VERSION}"
+        if session_core == "sing-box":
+            sing_label += " / Xray"
+        self.core_text.value = f"Mihomo {MIHOMO_VERSION}" if session_core == "mihomo" else sing_label
         if session_core != self.repo.state.settings.core:
             self.core_text.value += " · автоматически"
         self.error_log_button.visible = bool(self.core.error)
@@ -886,7 +889,8 @@ class AppUI:
                 self.page.update()
         mode.on_select = change_mode
         engine = ft.Dropdown(label="Ядро", value=s.core, disabled=running,
-            options=[ft.DropdownOption("sing-box", "sing-box / Xray"), ft.DropdownOption("mihomo", "Clash (Mihomo)")])
+            options=[ft.DropdownOption("sing-box", "sing-box / Xray"), ft.DropdownOption("sing-box-only", "sing-box"),
+                     ft.DropdownOption("mihomo", "Clash (Mihomo)")])
         dns_kind = ft.Dropdown(label="DNS транспорт", value=s.dns_kind, options=[ft.DropdownOption("https", "HTTPS (DoH)"), ft.DropdownOption("tls", "TLS (DoT)"), ft.DropdownOption("udp", "UDP через VPN")])
         dns = ft.TextField(label="IP DNS-сервера", value=s.dns_server)
         tls_name = ft.TextField(label="TLS-имя DNS", value=s.dns_tls_name)

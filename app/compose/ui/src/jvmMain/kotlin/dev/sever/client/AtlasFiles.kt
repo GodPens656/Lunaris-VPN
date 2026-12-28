@@ -89,6 +89,9 @@ internal class AtlasFiles(
         } catch (_: IOException) { false }
     }
 
+    /** Read-only, fully verified local cache. Never opens a connection or changes files. */
+    fun cached(p: AtlasPack): Boolean = Files.isDirectory(root, NOFOLLOW_LINKS) && valid(p, AtlasGate())
+
     fun install(p: AtlasPack, gate: AtlasGate, event: (AtlasTransfer) -> Unit) {
         Files.createDirectories(root)
         if (!Files.isDirectory(root, NOFOLLOW_LINKS)) throw AtlasException(AtlasProblem.Storage)

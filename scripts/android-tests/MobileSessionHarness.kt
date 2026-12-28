@@ -1,0 +1,62 @@
+package dev.sever.vpn
+
+fun main() {
+    var count = 0
+    fun verify(value: Boolean) { count++; check(value) { "check #$count" } }
+    val defaults = MobileSessionOptions()
+    verify(defaults.showSpeed && defaults.holdWakeLock)
+    verify(!defaults.guardOnFailure && !defaults.bypassEnabled && defaults.packages.isEmpty())
+    val excluded = setOf("org.one.app", "org.two", "com.lunaris", " ", "dir/evil", ".broken", "org.one.app ")
+    val settings = MobileSessionOptions(bypassEnabled = true, packages = excluded)
+    verify(settings.bypassed("com.lunaris", false) == setOf("org.one.app", "org.two"))
+    verify(settings.bypassed("com.lunaris", true) == setOf("org.one.app", "org.two", "com.lunaris"))
+    verify(settings.copy(bypassEnabled=false).bypassed("com.lunaris",true) == setOf("com.lunaris"))
+    verify(settings.copy(bypassEnabled=false).bypassed("com.lunaris",false).isEmpty())
+    verify(MobileSessionOptions.normalizePackages((0..700).map { "org.app$it" }).size == 512)
+    verify(MobileSessionOptions.normalizePackages(listOf("org.app"," org.app ","not a package")).size == 1)
+    val rates = MobileRateMeter()
+    verify(rates.sample(5000,10000,1000)==null)
+    verify(rates.sample(7048,14096,3000)==VpnRates(1024,2048))
+    verify(rates.sample(7048,14096,4000)==VpnRates(0,0))
+    verify(rates.sample(10,20,5000)==null)
+    verify(rates.sample(30,40,5000)==null)
+    verify(rates.sample(1030,2040,5500)==VpnRates(2000,4000))
+    rates.reset()
+    verify(rates.sample(5000000,6000000,10000)==null)
+    verify(VpnRates(1,1536).label()=="↑ 1 Б/с   ↓ 1,5 КиБ/с")
+    verify(VpnRates(1048576,1073741824).label()=="↑ 1 МиБ/с   ↓ 1 ГиБ/с")
+    var held = false; var clock = 0L; val acquireArgs = mutableListOf<Long>(); var released = 0
+    val lease = MobileWakeLease({clock},{held},{held=true;acquireArgs+=it},{check(held);held=false;released++})
+    lease.start(false); lease.tick()
+    verify(!held && acquireArgs.isEmpty())
+    lease.start(true); verify(held && acquireArgs == listOf(600000L))
+    clock=299999; lease.tick(); verify(acquireArgs.size==1)
+    clock=300000; lease.tick(); verify(acquireArgs.size==2 && held)
+    held=false; clock++; lease.tick(); verify(held && acquireArgs.size==3)
+    lease.stop(); verify(!held && released==1)
+    lease.tick(); lease.stop(); verify(acquireArgs.size==3 && released==1)
+    lease.start(true); lease.start(false); verify(!held && released==2)
+    for (enabled in listOf(false,true)) for (tunnel in listOf(false,true)) for (previous in listOf(false,true))
+        for (manual in listOf(false,true)) for (probe in listOf(false,true)) {
+            val expected = enabled && (tunnel || previous) && !manual && !probe
+            verify(shouldArmFailureGuard(enabled,tunnel,previous,manual,probe)==expected)
+        }
+    val history = MobileGuardStatus()
+    val dead = mapOf<String, Any?>("status" to "disconnected")
+    val heldError = mapOf<String, Any?>("status" to "error","error" to "Трафик заблокирован.",
+        "failure_guard_active" to true)
+    verify(history.observed(dead) == dead)
+    verify(history.processGone(false) == null)
+    verify(history.observed(heldError) == heldError)
+    verify(history.timeout(heldError)["error"].toString().contains("Нельзя подтвердить"))
+    verify(history.processGone(false)?.get("error").toString().contains("больше не действует"))
+    verify(history.processGone(true)?.get("status") == "disconnected")
+    verify(history.observed(dead)["error"].toString().contains("больше не действует"))
+    verify(history.observed(dead)["error"].toString().contains("больше не действует"))
+    history.observed(mapOf("status" to "connected"))
+    verify(history.observed(dead) == dead)
+    verify(history.processGone(false) == null)
+    val regular = mapOf<String, Any?>("status" to "error", "error" to "ordinary error")
+    verify(history.timeout(regular) == regular)
+    println("Mobile session checks passed: $count")
+}

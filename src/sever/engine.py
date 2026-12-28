@@ -5,7 +5,7 @@ import asyncio
 import copy
 from dataclasses import asdict, fields
 
-from . import APP_VERSION, CORE_VERSION
+from . import APP_VERSION, CORE_VERSION, LIBBOX_VERSION
 from .deep_links import subscription_url
 from .latency import measure_latency, measure_profiles
 from .mihomo import MIHOMO_VERSION
@@ -40,7 +40,7 @@ class Engine:
         state = self.repo.state
         return {
             "version": APP_VERSION, "platform": "android" if self.android else "windows",
-            "cores": {"sing-box": CORE_VERSION, "mihomo": MIHOMO_VERSION},
+            "cores": {"sing-box": LIBBOX_VERSION if self.android else CORE_VERSION, "mihomo": MIHOMO_VERSION},
             "status": str(self.core.status), "error": self.core.error,
             "stats": asdict(self.core.stats), "selected": state.selected,
             "active": self.active_key, "settings": asdict(state.settings),

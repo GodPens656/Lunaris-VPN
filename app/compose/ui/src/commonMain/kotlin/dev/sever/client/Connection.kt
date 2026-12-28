@@ -51,14 +51,19 @@ internal fun ConnectionCard(
     val visibleHall = if (hall?.landmark != null && atlas.art == null) hall.copy(landmark = null, flag = null) else hall
     val docked = visibleHall?.nature != null || dockPower(visibleHall?.landmark?.region)
     val desktopScene = desktop && docked
-    val backdrop = if (desktopScene) rememberGlassBackdrop(12.dp) else null
+    val moon = hall?.moon == true
+    val animateMoon = moon && moonMotionEnabled()
+    val phase = powerPhase(status)
+    val light = if (moon) moonLight(phase, animateMoon) else 0f
+    val backdrop = if (desktopScene || (desktop && moon && look.effect == GlassEffect.Full))
+        rememberGlassBackdrop(12.dp) else null
     val showStats = !empty || status == "connected"
     val stats: @Composable () -> Unit = {
         SessionStats(state.obj("stats"), profile?.text("protocol") == "zapret2")
     }
     var sitesOpen by rememberSaveable { mutableStateOf(false) }
     val controls: @Composable (GlassBackdrop?) -> Unit = { glass ->
-        ServerShortcut(profile, choosing, empty, model.settings.flag("auto_server"), onServers, onImport, glass)
+        ServerShortcut(profile, choosing, empty, model.settings.flag("auto_server"), onServers, onImport, glass, desktop && moon)
         DiagnosticButtons(model, state, profile, sitesOpen, glass) {
             sitesOpen = !sitesOpen
             if (sitesOpen && desktop) model.checkSite()
@@ -71,10 +76,15 @@ internal fun ConnectionCard(
     ChromeSurface(Modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val bannerWidth = maxWidth
-            val compact = maxWidth < (if (hall == null || desktopScene) 480.dp else 700.dp) * LocalDensity.current.fontScale
+            // Keep phone controls below the artwork, including in landscape orientation.
+            val compact = (!desktop && hall != null && hall.nature == null) || maxWidth < (when {
+                moon -> 560.dp
+                hall == null || desktopScene -> 480.dp
+                else -> 700.dp
+            }) * LocalDensity.current.fontScale
             val landmark = visibleHall?.landmark != null
             // Stacked controls need their own space below a narrow 16:9 picture.
-            val overlayStats = desktopScene && !(landmark && compact)
+            val overlayStats = (desktop && moon) || (desktopScene && !(landmark && compact))
             val statusWidth = if (compact && hall != null) maxWidth * 0.65f else maxWidth
             val statusLabel: @Composable () -> Unit = {
                 Row(Modifier.widthIn(max = statusWidth).semantics { liveRegion = LiveRegionMode.Polite },
@@ -84,7 +94,7 @@ internal fun ConnectionCard(
                         contentAlignment = Alignment.Center) {
                         Box(Modifier.size(10.dp).background(tone, CircleShape))
                     }
-                    val titleSize = if (docked) 16.sp else if (compact) 22.sp else 28.sp
+                    val titleSize = if (docked || moon) 16.sp else if (compact) 22.sp else 28.sp
                     BasicText(caption, style = LocalTextStyle.current.copy(
                         color = LocalContentColor.current, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.6).sp,
                         fontSize = titleSize, lineHeight = if (docked) 21.sp else if (compact) 26.sp else 32.sp),
@@ -97,8 +107,30 @@ internal fun ConnectionCard(
                     size = if (compact) 102.dp else (maxWidth / 5).coerceIn(108.dp, 136.dp), caption = caption)
             }
             Column(Modifier.fillMaxWidth()) {
-                ConnectionBanner(look, compact, visibleHall, backdrop, atlas.art) {
-                    if (docked) {
+                ConnectionBanner(look, compact, visibleHall, backdrop, atlas.art, light, animateMoon, phase.needsBannerMessage) {
+                    if (moon) {
+                        val diameter = if (compact) 108.dp else (bannerWidth * .17f).coerceIn(108.dp, 156.dp)
+                        val disk: @Composable () -> Unit = {
+                            Box(Modifier.padding(diameter * .27f)) {
+                                LiteMoon(phase, caption, diameter, light, animateMoon, canToggle, model::toggleConnection)
+                            }
+                        }
+                        if (compact) {
+                            Column(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                statusLabel()
+                                disk()
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth().heightIn(min = bannerWidth * .36f).padding(24.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f).widthIn(max = 350.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    statusLabel()
+                                    controls(backdrop)
+                                }
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { disk() }
+                            }
+                        }
+                    } else if (docked) {
                         // Statistics share the 16:9 frame on desktop. Reserve their
                         // measured height first and dock the power button just above them.
                         val controlArea = if (landmark) Modifier.weight(1f) else {
@@ -109,32 +141,17 @@ internal fun ConnectionCard(
                         val inset = if (compact) 14.dp else 20.dp
                         val diameter = if (compact) 62.dp else 72.dp
                         Box(controlArea.fillMaxWidth().testTag("panorama-controls")) {
-                            if (!compact || powerPhase(status).needsBannerMessage) {
+                            if (!compact || phase.needsBannerMessage) {
                                 Column(Modifier.align(if (compact) Alignment.TopStart else Alignment.CenterStart)
                                     .padding(start = inset, end = diameter + inset * 2, top = inset, bottom = inset)
                                     .widthIn(max = 340.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (powerPhase(status).needsBannerMessage) statusLabel()
+                                    if (phase.needsBannerMessage) statusLabel()
                                     if (!compact) controls(backdrop)
                                 }
                             }
                             PowerControl(status, caption, canToggle, model::toggleConnection, diameter,
                                 Modifier.align(Alignment.BottomEnd).padding(end = inset, bottom = inset))
-                        }
-                        if (overlayStats) {
-                            if (compact) compactControls(backdrop)
-                            if (showStats) {
-                                val shade = LocalChrome.current.base
-                                Box(Modifier.fillMaxWidth().drawWithCache {
-                                    val fade = 16.dp.toPx()
-                                    val gradient = Brush.verticalGradient(
-                                        0f to Color.Transparent, .32f to shade.copy(alpha = .70f),
-                                        1f to shade.copy(alpha = .86f), startY = -fade, endY = size.height)
-                                    onDrawBehind {
-                                        drawRect(gradient, Offset(0f, -fade), Size(size.width, size.height + fade))
-                                    }
-                                }) { stats() }
-                            }
                         }
                     } else if (compact) {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 14.dp),
@@ -154,8 +171,42 @@ internal fun ConnectionCard(
                             Box(Modifier.weight(0.46f), contentAlignment = Alignment.Center) { power() }
                         }
                     }
+                    if (overlayStats) {
+                        if (compact) compactControls(backdrop)
+                        if (showStats) {
+                            val shade = LocalChrome.current.base
+                            Box(Modifier.fillMaxWidth().drawWithCache {
+                                val fade = 16.dp.toPx()
+                                val gradient = Brush.verticalGradient(
+                                    0f to Color.Transparent, .32f to shade.copy(alpha = .70f),
+                                    1f to shade.copy(alpha = .86f), startY = -fade, endY = size.height)
+                                onDrawBehind {
+                                    drawRect(gradient, Offset(0f, -fade), Size(size.width, size.height + fade))
+                                }
+                            }) { stats() }
+                        }
+                    }
                 }
                 AtlasDownloadStrip(atlas)
+                val automaticMessage = when {
+                    status == "connecting" && state.flag("core_selecting") ->
+                        state.automaticCoreStage() ?: "Подбираем ядро для подключения…"
+                    status == "error" && state.text("connection_error_code") in
+                        listOf("all_cores_failed", "no_compatible_core", "requires_hybrid", "concord_reality_unsupported") ->
+                        liteConnectionFailure(state.text("connection_error_code"))
+                    else -> null
+                }
+                if (automaticMessage != null) {
+                    HorizontalDivider()
+                    Text(automaticMessage, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)
+                        .testTag("automatic-core-message").semantics { liveRegion = LiveRegionMode.Polite },
+                        color = if (status == "error") connectionTone(status) else LocalChrome.current.ink,
+                        fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium)
+                }
+                concordSpiderXDisclosure(state, model.selectedCoreForDisclosure())?.let {
+                    HorizontalDivider()
+                    Caption(it, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp))
+                }
                 if (compact && !overlayStats) compactControls(null)
                 if (sitesOpen) {
                     HorizontalDivider()
@@ -172,22 +223,34 @@ internal fun ConnectionCard(
 
 @Composable
 private fun ConnectionBanner(
-    look: Chrome, compact: Boolean, hall: HallScene?, backdrop: GlassBackdrop?, art: LoadedLandmark?, content: @Composable ColumnScope.() -> Unit,
+    look: Chrome, compact: Boolean, hall: HallScene?, backdrop: GlassBackdrop?, art: LoadedLandmark?,
+    light: Float, animateMoon: Boolean, message: Boolean, content: @Composable ColumnScope.() -> Unit,
 ) {
     if (hall == null) {
-        Column((if (look.theme == "simple") Modifier else Modifier.horizon(look, compact)).testTag("connection-banner"), content = content)
+        Box((if (look.theme == "simple") Modifier else Modifier.horizon(look, compact)).testTag("connection-banner")) {
+            NewYearDecor(Modifier.matchParentSize(), shallow = true)
+            Column(content = content)
+        }
         return
     }
-    val panorama = hall.landmark != null || hall.nature != null
+    val panorama = hall.landmark != null || hall.nature != null || hall.moon
     // Keep controls legible over dusk artwork without tinting the panorama itself.
-    val banner = remember(look, hall.dark, panorama) {
+    val banner = remember(look, hall.dark, panorama, hall.moon) {
         val darkSurface = panorama || hall.dark
-        look.copy(dark = darkSurface, theme = if (!darkSurface && look.theme == "amoled") "material" else look.theme)
+        if (hall.moon) look.copy(theme = "glass", dark = true, accent = Color(0xFFCCBEFF))
+        else look.copy(dark = darkSurface, theme = if (!darkSurface && look.theme == "amoled") "material" else look.theme)
     }
     Box(Modifier.testTag("connection-banner")) {
         val background = Modifier.matchParentSize().captureBackdrop(backdrop)
-        if (hall.nature != null) NatureBackground(hall.nature, hall.pixelMode, background)
+        if (hall.moon) {
+            BoxWithConstraints(background.semantics { contentDescription = "Пейзаж: Лунное озеро" }) {
+                LiteLandscape(maxWidth >= maxHeight * .82f, true, light, animateMoon && LocalLandmarkMotion.current,
+                    Modifier.matchParentSize())
+                if (animateMoon && hall.animate && !LocalNewYear.current.enabled) LiteComets()
+            }
+        } else if (hall.nature != null) NatureBackground(hall.nature, hall.pixelMode, background)
         else LandmarkOrHallBackground(hall, compact, background, art)
+        NewYearDecor(Modifier.matchParentSize(), shallow = hall.landmark == null || (compact && message))
         CompositionLocalProvider(LocalChrome provides banner, LocalContentColor provides banner.ink) {
             if (panorama) {
                 val px = LocalDensity.current.density
@@ -203,7 +266,7 @@ private fun ConnectionBanner(
 @Composable
 private fun ServerShortcut(
     profile: JsonObject?, choosing: Boolean, empty: Boolean, auto: Boolean, onServers: () -> Unit, onImport: () -> Unit,
-    backdrop: GlassBackdrop?,
+    backdrop: GlassBackdrop?, onLandscape: Boolean,
 ) {
     val look = LocalChrome.current
     if (empty) {
@@ -213,14 +276,16 @@ private fun ServerShortcut(
         }
         return
     }
-    val shape = RoundedCornerShape(11.dp)
+    val shape = RoundedCornerShape(if (onLandscape) 17.dp else 11.dp)
     val pane = Modifier.fillMaxWidth().clip(shape)
-    val surface = if (backdrop == null) pane else pane.frostedBackdrop(backdrop)
-        .background(look.base.copy(alpha = .68f)).border(1.dp, look.ink.copy(alpha = .2f), shape)
+    val framed = backdrop != null || onLandscape
+    val glass = if (backdrop == null) pane else pane.frostedBackdrop(backdrop)
+    val surface = if (!framed) pane else glass
+        .background(look.base.copy(alpha = if (backdrop == null) .85f else .68f)).border(1.dp, look.ink.copy(alpha = .2f), shape)
     Row(surface.chromeClick(role = Role.Button, onClick = onServers).heightIn(min = 48.dp)
-        .then(if (backdrop == null) Modifier else Modifier.padding(horizontal = 12.dp, vertical = 8.dp)),
+        .then(if (!framed) Modifier else Modifier.padding(horizontal = 12.dp, vertical = 8.dp)),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(Modifier.weight(1f, fill = backdrop != null)) {
+        Column(Modifier.weight(1f, fill = framed)) {
             ServerName(when {
                 choosing -> "Подбираем сервер…"
                 profile != null -> profile.text("name").orEmpty()

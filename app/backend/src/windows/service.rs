@@ -51,7 +51,12 @@ enum Request {
         dns_kind: String,
         dns_server: String,
         dns_tls_name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cloudflare_dns: bool,
         processes: Vec<String>,
+        // Keep the original wire format when empty, including for previously installed helpers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excluded_apps: Vec<String>,
         qwdtt: bool,
     },
 }
@@ -64,7 +69,9 @@ impl Request {
             dns_kind,
             dns_server,
             dns_tls_name,
+            cloudflare_dns,
             processes,
+            excluded_apps,
             qwdtt,
         } = self
         else {
@@ -88,6 +95,7 @@ impl Request {
             dns_kind: dns_kind.clone(),
             dns_server: dns_server.clone(),
             dns_tls_name: dns_tls_name.clone(),
+            cloudflare_dns: *cloudflare_dns,
             ..Default::default()
         };
         let profile = Profile {
@@ -119,6 +127,14 @@ impl Request {
             {"process_path":processes,"action":"route","outbound":"direct"},
             {"port":53,"action":"hijack-dns"}
         ]);
+        let apps = crate::models::windows_exclusions::exact_patterns(excluded_apps)?;
+        if !apps.is_empty() {
+            // Keep DNS interception ahead of user rules; unmatched or unidentifiable processes
+            // go through the VPN via route.final. Caller-supplied paths are never opened.
+            cfg["route"]["rules"].as_array_mut().unwrap().push(json!({
+                "process_path_regex":apps, "action":"route", "outbound":"direct"
+            }));
+        }
         Ok(cfg)
     }
 }
@@ -266,13 +282,16 @@ pub(super) async fn tunnel(
     pid: u32,
     settings: &Settings,
     children: &[Child],
+    concord: Option<&super::concord::Process>,
     qwdtt: bool,
 ) -> Result<Lease> {
     let mut processes = Vec::new();
-    for child in children {
+    // The verified user process is only an image-path routing match. The worker
+    // still only starts its installed service-owned adapter, never this image.
+    for handle in children.iter().map(|c| c.raw_handle()).chain(concord.map(|p| Some(p.handle()))) {
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
-        let handle = child.raw_handle().ok_or("Ядро завершилось.")?;
+        let handle = handle.ok_or("Ядро завершилось.")?;
         check(unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) })
             .map_err(|_| "Не удалось определить путь к ядру.")?;
         processes.push(String::from_utf16_lossy(&buf[..len as usize]));
@@ -285,11 +304,20 @@ pub(super) async fn tunnel(
             dns_kind: settings.dns_kind.clone(),
             dns_server: settings.dns_server.clone(),
             dns_tls_name: settings.dns_tls_name.clone(),
+            cloudflare_dns: settings.cloudflare_dns && crate::dns::uses_cloudflare(settings),
             processes,
+            excluded_apps: crate::models::windows_exclusions::normalize(&settings.desktop_excluded_app_paths)?,
             qwdtt,
         },
     )
     .await
+    .map_err(|message| {
+        if !settings.desktop_excluded_app_paths.is_empty() && message == LOST {
+            format!("{message} Если служба установлена до обновления, удалите только «Lunaris Service» через «Установленные приложения» Windows, затем подключите TUN снова для установки новой службы. Соединение без запрошенных исключений не запущено.")
+        } else {
+            message
+        }
+    })
 }
 
 // The pipe is the lease. Closing it (including on a crash) terminates the worker.

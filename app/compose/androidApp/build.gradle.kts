@@ -20,6 +20,13 @@ val branding = tasks.register<Copy>("generateLauncherIcon") {
 android {
     namespace = "dev.sever.client"
     compileSdk = 36
+    ndkVersion = "28.2.13676358"
+    externalNativeBuild {
+        cmake {
+            path = native.resolve("src/main/cpp/concord/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
     defaultConfig {
         applicationId = "dev.sever.sever_client"
         minSdk = 26
@@ -29,7 +36,10 @@ android {
         ndk { abiFilters.addAll(androidAbis) }
     }
     buildTypes {
-        release { signingConfig = signingConfigs.getByName("debug") }
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles("concord-rules.pro")
+        }
     }
     sourceSets["main"].apply {
         res.srcDir(native.resolve("src/main/res"))
@@ -45,6 +55,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // Match the exact pinned AAR native bytes during the manual core-version check.
+            keepDebugSymbols += "**/libbox.so"
             keepDebugSymbols += setOf("**/libxray.so", "**/liblunaris_mihomo.so", "**/libqwdtt.so")
         }
     }
@@ -61,7 +73,10 @@ kotlin {
 tasks.named("preBuild") { dependsOn(branding) }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20180813") // Android-compatible JSON for local JVM contract tests
     implementation(project(":ui"))
+    testImplementation("com.google.zxing:core:3.5.3") // generates local QR fixtures
     implementation("androidx.activity:activity:1.10.1")
     implementation("org.jetbrains.compose.ui:ui:1.9.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")

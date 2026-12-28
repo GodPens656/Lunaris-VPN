@@ -21,7 +21,7 @@ const TLS: &[&str] = &[
     "insecure",
     "ech",
 ];
-const REALITY: &[&str] = &["pbk", "sid", "spx", "support-x25519mlkem768"];
+const REALITY: &[&str] = &["pbk", "sid", "spx", "pqv", "support-x25519mlkem768"];
 const TRANSPORT: &[&str] = &[
     "type",
     "path",
@@ -137,7 +137,7 @@ pub fn ech(value: &str) -> Result<Value> {
         json!({"enabled":true,"config":[format!("-----BEGIN ECH CONFIGS-----\n{lines}\n-----END ECH CONFIGS-----")]}),
     )
 }
-fn tls(q: &Query, server: &str, security: &str) -> Result<Option<Value>> {
+fn tls(q: &Query, server: &str, security: &str, protocol: &str) -> Result<Option<Value>> {
     if security == "none" {
         if any(q, TLS) || any(q, REALITY) {
             return Err("TLS-параметры заданы при отключённом TLS.".into());
@@ -186,11 +186,16 @@ fn tls(q: &Query, server: &str, security: &str) -> Result<Option<Value>> {
     }
     if security == "reality" {
         let pbk = get(q, "pbk", "");
+        // XTLS share-link spec #716: omitted SNI defaults to the endpoint's
+        // hostname. An IP-only endpoint does not tell us the provider's SNI.
         if !q.contains_key("sni")
-            || pbk.len() != 43
-            || URL_SAFE_NO_PAD.decode(pbk).map_or(true, |v| v.len() != 32)
+            && !q.contains_key("peer")
+            && (protocol != "vless" || server.parse::<std::net::IpAddr>().is_ok())
         {
-            return Err("Reality требует SNI и 32-байтовый Base64URL public key (pbk).".into());
+            return Err("Для этого REALITY-сервера укажите имя сервера (sni).".into());
+        }
+        if pbk.len() != 43 || URL_SAFE_NO_PAD.decode(pbk).map_or(true, |v| v.len() != 32) {
+            return Err("Для REALITY нужен 32-байтовый ключ в формате Base64URL (pbk).".into());
         }
         let sid = get(q, "sid", "").to_lowercase();
         if sid.len() > 16
@@ -350,7 +355,18 @@ fn transport(q: &Query) -> Result<Option<Value>> {
     }
     Ok(Some(t))
 }
-fn encryption(s: &str) -> Result<()> {
+/// Optional Xray REALITY ML-DSA-65 public verification key from the share link.
+pub(crate) fn validate_reality_pqv(s: &str) -> Result<()> {
+    if !s.is_empty()
+        && (s.len() != 2603
+            || URL_SAFE_NO_PAD.decode(s).map_or(true, |key| key.len() != 1952))
+    {
+        return Err("Некорректный ключ проверки REALITY (pqv).".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn encryption(s: &str) -> Result<()> {
     if s == "none" {
         return Ok(());
     }
@@ -536,6 +552,7 @@ pub fn parse_uri(input: &str, source: Option<&str>) -> Result<Profile> {
         &q,
         &server,
         get(&q, "security", if kind == "vless" { "none" } else { "tls" }),
+        kind,
     )?;
     if kind == "hysteria2" {
         if get(&q, "security", "tls") != "tls" {
@@ -576,9 +593,15 @@ pub fn parse_uri(input: &str, source: Option<&str>) -> Result<Profile> {
             }
             out["transport"] = tr;
         }
-        if let Some(spx) = q.get("spx") {
-            if !spx.starts_with('/') {
-                return Err("Reality spiderX должен начинаться с /.".into());
+        // Empty optional values from subscription exporters mean "not set".
+        // In particular, never turn a supplied verification key into "not set".
+        if let Some(pqv) = q.get("pqv").filter(|value| !value.is_empty()) {
+            validate_reality_pqv(pqv)?;
+            options["pqv"] = json!(pqv);
+        }
+        if let Some(spx) = q.get("spx").filter(|value| !value.is_empty()) {
+            if !spx.starts_with('/') || spx.chars().any(char::is_control) {
+                return Err("Путь REALITY spiderX должен начинаться с / и не содержать управляющих символов.".into());
             }
             options["spx"] = json!(spx);
         }
@@ -601,7 +624,23 @@ pub fn parse_uri(input: &str, source: Option<&str>) -> Result<Profile> {
         options,
     };
     if profile.requires_xray() {
-        crate::config::xray(&profile, 1080, "validation", &Default::default(), None)?;
+        let mut settings = crate::models::Settings::default();
+        if let Err(xray_error) = crate::config::xray(&profile, 1080, "validation", &settings, None) {
+            // A REALITY hint (e.g. spx=/) requests the Xray path in hybrid mode,
+            // not an exclusive data format. Xray can't apply a custom REALITY
+            // ALPN, but Concord can. Admit only if its normal guarded adapter
+            // accepts the same profile unchanged, including all verification data.
+            let tls = &profile.outbound["tls"];
+            settings.core = "concord".into();
+            if profile.protocol() != "vless"
+                || !tls["reality"].is_object()
+                || !tls["alpn"].is_array()
+                || tls["insecure"] == true
+                || crate::config::concord(&profile, &settings, "validation", None).is_err()
+            {
+                return Err(xray_error);
+            }
+        }
     }
     Ok(profile)
 }

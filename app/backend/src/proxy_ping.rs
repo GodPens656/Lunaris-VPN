@@ -13,7 +13,7 @@ pub(crate) enum ProxyTiming {
 }
 
 /// Default for new settings or an absent method in old saved settings.
-pub(crate) const DEFAULT_METHOD: &str = "incy";
+pub(crate) const DEFAULT_METHOD: &str = "proxy";
 
 /// Repair only this preference while reading storage. An explicitly saved valid
 /// mode remains untouched; invalid live UI commands still fail normal validation.

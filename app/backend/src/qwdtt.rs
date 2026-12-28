@@ -558,6 +558,11 @@ pub(crate) fn restore_share_options(state: &mut State) {
             }
         }
     }
+    for (old, new) in &renamed {
+        if let Some(reserve) = state.auto_reserve_overrides.remove(old) {
+            state.auto_reserve_overrides.entry(new.clone()).or_insert(reserve);
+        }
+    }
     for key in state
         .selected
         .iter_mut()

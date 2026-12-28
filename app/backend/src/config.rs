@@ -20,6 +20,26 @@ fn direct_domains(settings: &Settings) -> Result<Vec<String>> {
 fn s<'a>(v: &'a Value, k: &str, default: &'a str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or(default)
 }
+/// Revalidate security parameters when reading a previously persisted profile.
+/// An invalid/missing typed field must never degrade to an ordinary protocol.
+fn protected_options(p: &Profile) -> Result<()> {
+    if p.options.get("support-x25519mlkem768").is_some_and(|v| !v.is_boolean()) {
+        return Err("Некорректный параметр поддерживаемого обмена ключами REALITY.".into());
+    }
+    if let Some(value) = p.options.get("encryption") {
+        if p.protocol() != "vless" { return Err("Поле VLESS encryption допустимо только для VLESS.".into()); }
+        crate::parser::encryption(value.as_str().ok_or("Некорректный VLESS encryption.")?)?;
+    }
+    if let Some(value) = p.options.get("pqv") {
+        let pqv=value.as_str().ok_or("Некорректная дополнительная проверка REALITY (pqv).")?;
+        crate::parser::validate_reality_pqv(pqv)?;
+        if !pqv.is_empty() && p.outbound["tls"]["reality"]["enabled"] != true {
+            return Err("Дополнительная проверка pqv требует корректный профиль REALITY.".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn sidecar(port: u16, password: &str) -> Value {
     json!({"type":"socks","server":"127.0.0.1","server_port":port,"version":"5","username":"sever","password":password})
 }
@@ -49,7 +69,18 @@ fn sing_box_config(
     hosts: Option<&Value>,
 ) -> Result<Value> {
     settings.validate()?;
-    if p.requires_xray() && sidecar.is_none() {
+    protected_options(p)?;
+    if settings.core == "sing-box-only" && p.protocol() != "qwdtt" {
+        if sidecar.is_some() {
+            if crate::transport_preferences::choose_wire(p, settings)?
+                != Some(crate::transport_preferences::Wire::Xray)
+            {
+                return Err("Для запуска Xray выберите Mux.Cool или режим «sing-box / Xray».".into());
+            }
+        } else if let Some(feature) = p.sing_box_incompatibility() {
+            return Err(format!("sing-box не поддерживает {feature}. Выберите «sing-box / Xray»."));
+        }
+    } else if p.requires_xray() && sidecar.is_none() {
         return Err("Для этого профиля требуется запуск Xray вместе с sing-box.".into());
     }
     if p.protocol() == "qwdtt" && sidecar.is_none() {
@@ -57,6 +88,9 @@ fn sing_box_config(
     }
     let local = sidecar.is_some();
     let mut proxy = sidecar.unwrap_or_else(|| p.outbound.clone());
+    if !local {
+        crate::transport_preferences::apply(p, settings, crate::transport_preferences::Wire::Sing, &mut proxy)?;
+    }
     proxy["tag"] = json!("proxy");
     if android && local {
         proxy["inet4_bind_address"] = json!("127.0.0.1");
@@ -118,7 +152,20 @@ pub fn xray(
     settings: &Settings,
     hosts: Option<&Value>,
 ) -> Result<Value> {
+    let mut doc = xray_base(p, port, password, settings, hosts)?;
+    crate::transport_preferences::apply(p, settings, crate::transport_preferences::Wire::Xray, &mut doc["outbounds"][0])?;
+    Ok(doc)
+}
+
+pub(crate) fn xray_base(
+    p: &Profile,
+    port: u16,
+    password: &str,
+    settings: &Settings,
+    hosts: Option<&Value>,
+) -> Result<Value> {
     settings.validate()?;
+    protected_options(p)?;
     let o = &p.outbound;
     let tls = &o["tls"];
     let mut tr = o.get("transport").cloned().unwrap_or(json!({"type":"tcp"}));
@@ -163,6 +210,11 @@ pub fn xray(
         rsettings["publicKey"] = r["public_key"].clone();
         rsettings["shortId"] = r["short_id"].clone();
         rsettings["spiderX"] = json!(s(&p.options, "spx", "/"));
+        if let Some(pqv) = p.options["pqv"].as_str().filter(|v| !v.is_empty()) {
+            // Extra ML-DSA-65 server authentication remains required; no
+            // conversion to a plain REALITY connection is allowed.
+            rsettings["mldsa65Verify"] = json!(pqv);
+        }
         stream["realitySettings"] = rsettings;
     } else if tls.is_object() {
         if tls["insecure"] == true {
@@ -201,13 +253,20 @@ pub fn xray(
         if o["packet_encoding"] == "packetaddr" {
             return Err("Xray не поддерживает packetEncoding=packetaddr для этого профиля.".into());
         }
-        let mut user = json!({"id":o["uuid"],"encryption":s(&p.options,"encryption","none")});
+        let encryption = match p.options.get("encryption") {
+            Some(value) => value.as_str().ok_or("Некорректный VLESS encryption.")?,
+            None => "none",
+        };
+        let mut settings = json!({
+            "address": o["server"], "port": o["server_port"], "id": o["uuid"],
+            "encryption": encryption
+        });
         if let Some(f) = o.get("flow") {
-            user["flow"] = f.clone();
+            settings["flow"] = f.clone();
         }
-        json!({"vnext":[{"address":o["server"],"port":o["server_port"],"users":[user]}]})
+        settings
     } else if p.protocol() == "trojan" {
-        json!({"servers":[{"address":o["server"],"port":o["server_port"],"password":o["password"]}]})
+        json!({"address":o["server"],"port":o["server_port"],"password":o["password"]})
     } else {
         return Err(
             "Xray поддерживает профили VLESS и Trojan. Для Hysteria2 выберите sing-box или Mihomo."
@@ -235,8 +294,26 @@ pub(crate) fn xray_for_sing_box(
     settings: &Settings,
     hosts: Option<&Value>,
 ) -> Result<Option<Value>> {
+    if settings.automatic_strict_hybrid {
+        // Auto mode can never certify a native fallback as successful Xray.
+        if !matches!(profile.protocol(), "vless" | "trojan") {
+            return Err("Для этого профиля нет совместимого Xray.".into());
+        }
+        let wire=crate::transport_preferences::choose_wire(profile,settings)?;
+        if wire.is_some_and(|wire|wire!=crate::transport_preferences::Wire::Xray){
+            return Err("Этот транспорт нельзя запустить через Xray.".into());
+        }
+        return xray(profile,0,password,settings,hosts).map(Some);
+    }
     if !matches!(profile.protocol(), "vless" | "trojan") {
         return Ok(None);
+    }
+    match crate::transport_preferences::choose_wire(profile, settings)? {
+        Some(crate::transport_preferences::Wire::Sing) => return Ok(None),
+        Some(crate::transport_preferences::Wire::Xray) => return xray(profile, 0, password, settings, hosts).map(Some),
+        Some(crate::transport_preferences::Wire::Mihomo) => return Err("Для этого профиля выбран Mihomo.".into()),
+        None if settings.core == "sing-box-only" => return Ok(None),
+        None => (),
     }
     match xray(profile, 0, password, settings, hosts) {
         Ok(config) => Ok(Some(config)),
@@ -357,6 +434,10 @@ pub fn xray_desktop(
     Ok(c)
 }
 pub fn mihomo_proxy(p: &Profile) -> Result<Value> {
+    protected_options(p)?;
+    if p.options.get("pqv").is_some_and(|v| v.as_str().is_none_or(|v| !v.is_empty())) {
+        return Err("Для дополнительной проверки REALITY (pqv) выберите «sing-box / Xray».".into());
+    }
     if p.xray_grpc() {
         return Err("gRPC mode=multi и authority требуют sing-box / Xray.".into());
     }
@@ -491,7 +572,9 @@ pub fn mihomo(
     hosts: Option<&Value>,
 ) -> Result<Value> {
     settings.validate()?;
-    let mut proxies = vec![mihomo_proxy(p)?];
+    let mut remote_proxy = mihomo_proxy(p)?;
+    crate::transport_preferences::apply(p, settings, crate::transport_preferences::Wire::Mihomo, &mut remote_proxy)?;
+    let mut proxies = vec![remote_proxy];
     let mut hosts = hosts.cloned().unwrap_or(json!({}));
     let remote = if settings.dns_kind == "udp" {
         let ip = if settings.dns_server.contains(':') {
@@ -537,6 +620,85 @@ pub fn mihomo(
     }
     Ok(c)
 }
+/// Only compose a fixed, ordinary outbound from an imported Lunaris profile.
+/// No raw YAML, provider hooks, remote scripts or executable paths are accepted.
+pub fn concord(p: &Profile, settings: &Settings, secret: &str, hosts: Option<&Value>) -> Result<Value> {
+    if !matches!(p.protocol(), "vless" | "trojan" | "hysteria2") {
+        return Err("Для Concord выберите сервер VLESS, Trojan или Hysteria2.".into());
+    }
+    if p.xray_grpc() {
+        return Err("Этот вариант gRPC требует sing-box / Xray. Выберите другое ядро.".into());
+    }
+    // Both currently pinned Concord builds implement reality-opts with
+    // public-key / short-id / support-x25519mlkem768 only. An explicit PQV
+    // (ML-DSA-65 public verification key) must never be dropped.
+    if p.options.get("pqv").is_some_and(|value| value.as_str() != Some("")) {
+        return Err("Эта версия Concord не поддерживает проверку REALITY ML-DSA-65 (pqv). Выберите sing-box / Xray.".into());
+    }
+    // A provider field translated by the hybrid/Xray adapter is not necessarily
+    // representable in this Clash dialect. Reject it instead of silently changing
+    // what the user imported. New option types require an explicit mapping.
+    if p.options.as_object().is_some_and(|options| options.keys().any(|key|
+        !matches!(key.as_str(), "encryption" | "fp" | "grpc_mode" | "grpc_authority" | "spx" | "support-x25519mlkem768" | "pqv"))) {
+        return Err("У этого профиля есть дополнительные параметры, которые Concord пока не поддерживает.".into());
+    }
+    // Xray's client uses spiderX only in the !Verified (rejected REALITY)
+    // branch of transport/internet/reality/reality.go. It is not a server
+    // path, routing rule, or input to an authenticated connection. Concord
+    // terminates on failed authentication and cannot make the optional
+    // spider request. Retain the original in Profile for Xray; do not emit
+    // a fictitious unsupported Clash key, change authentication, or send a
+    // separate HTTP request. The non-default case is disclosed in the UI.
+    if let Some(spx) = p.options.get("spx") {
+        if !matches!(spx.as_str(), Some("" | "/")) && !p.concord_spiderx_hint() {
+            return Err("В профиле некорректно задан путь REALITY (spiderX).".into());
+        }
+    }
+    if p.concord_spiderx_hint() && (p.protocol() != "vless"
+        || !matches!(p.outbound["transport"]["type"].as_str(), None | Some("tcp"))) {
+        return Err("Для этого транспорта с путём REALITY (spiderX) выберите sing-box / Xray.".into());
+    }
+    if p.protocol() == "hysteria2" && p.options.get("fp").is_some() {
+        return Err("Concord не может применить отдельный TLS-отпечаток из этого профиля Hysteria2. Выберите другое ядро.".into());
+    }
+    if p.options["support-x25519mlkem768"] == true
+        && p.outbound["tls"]["utls"]["fingerprint"].as_str().is_some_and(|fp| !matches!(fp, "chrome" | "firefox")) {
+        return Err("Concord не может сохранить это сочетание TLS-отпечатка и параметров REALITY. Выберите другое ядро.".into());
+    }
+    let tr = &p.outbound["transport"];
+    if p.outbound["tls"]["reality"].is_object()
+        && matches!(tr["type"].as_str(), Some("ws" | "httpupgrade"))
+    {
+        // Upstream ignore_ws_reality in proxy/parse/tls.rs intentionally
+        // strips REALITY from WS (including our HTTPUpgrade mapping). Our
+        // importer promised REALITY, not an ordinary TLS fallback.
+        return Err("Concord не поддерживает REALITY поверх WebSocket или HTTPUpgrade без замены защиты. Выберите совместимое ядро.".into());
+    }
+    if tr["type"] == "xhttp" && tr["extra"].as_object()
+        .is_some_and(|options| options.keys().any(|key| key != "xPaddingBytes")) {
+        return Err("Эти дополнительные параметры XHTTP не поддерживаются в адаптере Concord.".into());
+    }
+    let mut result = mihomo(p, settings, secret, hosts)
+        .map_err(|message| message.replace("Mihomo", "Concord"))?;
+    // Current Chrome and Firefox REALITY fingerprints in both pinned
+    // Concord builds include X25519MLKEM768. However, the upstream REALITY
+    // option defaults to false when omitted (unlike the native TLS offer).
+    // Xray 26.12.22 rejected that inconsistent handshake in the loopback
+    // interoperability test; enabling its advertised hybrid key share
+    // alone fixed it. Preserve an explicit true/false and never rewrite the
+    // fingerprint, server identity, verification, or imported profile.
+    if p.outbound["tls"]["reality"].is_object()
+        && p.options.get("support-x25519mlkem768").is_none()
+        && matches!(result["proxies"][0]["client-fingerprint"].as_str(), Some("chrome" | "firefox"))
+    {
+        result["proxies"][0]["reality-opts"]["support-x25519mlkem768"] = json!(true);
+    }
+    // No OS interfaces or listeners are controlled by an imported profile.
+    // The host (VpnService or the separately installed desktop TUN adapter)
+    // exclusively owns the VPN interface; this core processes ordinary traffic.
+    result["tun"] = json!({"enable": false});
+    Ok(result)
+}
 pub fn android(p: &Profile, settings: &Settings, secret: &str, password: &str) -> Result<Value> {
     android_config(p, settings, secret, password, true)
 }
@@ -551,7 +713,9 @@ pub fn android_proxy_probe(
     settings.bypass_russian_domains = false;
     settings.bypass_domains.clear();
     let mut config = android_config(p, &settings, secret, password, false)?;
-    if let Some(mihomo) = config.get_mut("sever_mihomo") {
+    if let Some(concord) = config.get_mut("sever_concord") {
+        concord["authentication"] = json!([format!("lunaris:{password}")]);
+    } else if let Some(mihomo) = config.get_mut("sever_mihomo") {
         mihomo["authentication"] = json!([format!("lunaris:{password}")]);
     } else {
         config["inbounds"][0]["users"] = json!([{"username":"lunaris","password":password}]);
@@ -742,6 +906,9 @@ fn android_config(
     password: &str,
     tun: bool,
 ) -> Result<Value> {
+    if settings.core == "concord" && p.protocol() != "qwdtt" {
+        return Ok(json!({"sever_concord": concord(p, settings, secret, None)?}));
+    }
     if p.protocol() == "qwdtt" {
         let mut settings = settings.clone();
         settings.mode = if tun { "tun" } else { "proxy" }.into();
@@ -751,12 +918,9 @@ fn android_config(
         config["sever_qwdtt"] = crate::qwdtt::bridge(p, &settings, password)?;
         return Ok(config);
     }
-    if settings.core == "xray" {
-        return Err("Выберите sing-box для запуска профилей Xray на Android.".into());
-    }
     let mut settings = settings.clone();
     settings.mode = if tun { "tun" } else { "proxy" }.into();
-    if p.xray_grpc() {
+    if settings.core == "mihomo" && p.xray_grpc() {
         settings.core = "sing-box".into();
     }
     if settings.core == "mihomo" {
@@ -775,6 +939,13 @@ fn android_config(
     )?;
     if let Some(xray_config) = xray_config {
         c["sever_xray"] = xray_config;
+    }
+    // Only the ordinary Android sing-box runtime and its optional Xray child are covered.
+    // libbox 1.14.10 scales experimental.debug.memory_limit by 1/1.5 in debug.go.
+    if let Some(mib) = settings.core_memory.target_mib() {
+        c["experimental"]["debug"]["memory_limit"] = json!(u64::from(mib) * 1024 * 1024 * 3 / 2);
+        // Removed by the service before libbox sees the JSON; no secrets or inherited global env.
+        c["lunaris_core_memory_mib"] = json!(mib);
     }
     Ok(c)
 }

@@ -17,8 +17,9 @@ import kotlin.test.*
 /** Drives the same settings picker and save command as Android/desktop, with no native client. */
 @OptIn(InternalComposeUiApi::class, ExperimentalComposeUiApi::class)
 class IncyPingUiTest {
-    @Test fun missingPreferenceStartsAtIncy() = checkPicker(null, true)
-    @Test fun invalidPreferenceStartsAtIncy() = checkPicker("obsolete", true)
+    @Test fun missingPreferenceStartsAtProxyGet() = checkPicker(null, false)
+    @Test fun invalidPreferenceStartsAtProxyGet() = checkPicker("obsolete", false)
+    @Test fun explicitIncySurvivesUpgrade() = checkPicker("incy", true)
     @Test fun explicitProxyGetSurvivesUpgrade() = checkPicker("proxy", false)
 
     private fun checkPicker(initial: String?, startAtIncy: Boolean) {

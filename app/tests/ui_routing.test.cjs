@@ -51,6 +51,9 @@ test('connection starts collapsed and all bypass settings live in Routing on bot
   const connection=sections.find(([, ,body])=>body.includes('Подключение</summary>'));
   const routing=sections.find(([, ,body])=>body.includes('Маршрутизация</summary>'));
   assert.ok(connection);assert.ok(routing);
+  assert.match(connection[2], /value="sing-box"[^>]*>sing-box \/ Xray</);
+  assert.match(connection[2], /value="sing-box-only"[^>]*>sing-box</);
+  assert.doesNotMatch(connection[2], /value="xray"/);
   assert.doesNotMatch(connection[1],/\bopen\b/);
   assert.doesNotMatch(connection[2],/bypass_/);
   assert.match(routing[2],/name="bypass_russian_domains"/);

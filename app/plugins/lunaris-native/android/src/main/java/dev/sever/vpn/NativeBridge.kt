@@ -33,17 +33,47 @@ private class NativeCall(val method: String, private val args: JSONObject) {
 }
 
 /** Only permission, protected storage and Binder IPC; VPN packets stay in :vpn. */
-class NativeBridge(private val activity: Activity) {
-    private val context: Context = activity.applicationContext
+class NativeBridge(owner: Context) {
+    // The JNI engine may already be running when the launcher or Quick Settings opens.
+    // Keep the shared connection/Binder in the app process, never an Activity strongly.
+    private var screen: java.lang.ref.WeakReference<Activity>? = null
+    private val activity: Activity? get() = screen?.get()?.takeUnless { it.isDestroyed || it.isFinishing }
+
+    fun attachActivity(value: Activity) {
+        screen = java.lang.ref.WeakReference(value)
+        VkAuthWebViewManager.setHostActivity(value)
+        value.intent?.let(::acceptIntent)
+    }
+
+    fun detachActivity(value: Activity) {
+        if (screen?.get() === value) {
+            screen = null
+            VkAuthWebViewManager.setHostActivity(null)
+        }
+    }
+
+    private companion object {
+        val guardStatus = MobileGuardStatus()
+        val connectionAttempt = MobileConnectionAttempt()
+    }
+    private val context: Context = owner.applicationContext
     private val vpnPrefs = context.getSharedPreferences("vpn_service", Context.MODE_PRIVATE)
-    private var useMihomo = vpnPrefs.getBoolean("mihomo", false)
+    private var vpnCore = vpnPrefs.getString("core", null)?.takeIf { it in setOf("concord", "mihomo", "sing-box") }
+        ?: if (vpnPrefs.getBoolean("mihomo", false)) "mihomo" else "sing-box"
+    private val tileBindingLoss = mutableSetOf<() -> Unit>()
+    fun addTileBindingLoss(listener: () -> Unit) { tileBindingLoss.add(listener) }
+    fun removeTileBindingLoss(listener: () -> Unit) { tileBindingLoss.remove(listener) }
+    private fun invalidateTileBinding() { tileBindingLoss.toList().forEach { it() } }
     private var service: Messenger? = null
-    private var bound = false
+    private var connection: VpnBinding? = null
+    private var reply: Messenger? = null
     private val importLinks = java.util.ArrayDeque<String>()
     private val qwdttLogs = java.util.ArrayDeque<String>()
     private var snapshot: Map<String, Any?> = mapOf("status" to "disconnected")
-    private val pendingSnapshots = mutableListOf<NativeResult>()
+    private val pendingSnapshots = mutableListOf<(Map<String, Any?>?) -> Unit>()
     private val pendingStops = mutableListOf<NativeResult>()
+    private var stopSource: Messenger? = null
+    private var checkingStart: NativeResult? = null
     private var permissionResult: NativeResult? = null
     private var pendingConfig: String? = null
     private var pendingProbe: String? = null
@@ -51,10 +81,10 @@ class NativeBridge(private val activity: Activity) {
     private var pendingServerName: String? = null
     private val permissionRequest = VpnPermissionRequest<Intent>(
         prepare = {
-            VpnService.prepare(activity)
+            VpnService.prepare(context)
         },
         requestPermission = { intent ->
-            VpnPermissionActivity.launch(activity, intent) { granted -> onPermissionResult(granted) }
+            VpnPermissionActivity.launch(checkNotNull(activity), intent) { granted -> onPermissionResult(granted) }
         },
         start = { startVpn() },
         finish = { code ->
@@ -72,52 +102,93 @@ class NativeBridge(private val activity: Activity) {
     private val vkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val proxyProbe = ProxyProbeBinding(context, handler)
     private var closed = false
-    private val reply = Messenger(object : Handler(Looper.getMainLooper()) {
+    private fun receiver(source: Messenger) = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(message: Message) {
+            // Even the same core can have queued replies from a previous binding.
+            if (closed || source !== service) return
             if (message.what == QWDTT_LOG_MESSAGE) {
                 message.data.getString("stage")?.let(::addQwdttLog)
                 return
             }
             if (message.what != 10 && message.what != 11) return
-            if (message.data.getBoolean("mihomo") != useMihomo) return
-            snapshot = message.data.keySet().associateWith { message.data.get(it) }
-            pendingSnapshots.toList().forEach { it.success(snapshot) }
-            pendingSnapshots.clear()
+            val reporting = message.data.getString("core") ?: if (message.data.getBoolean("mihomo")) "mihomo" else "sing-box"
+            if (reporting != vpnCore) return
+            if (!connectionAttempt.accept(message.data.getString(MobileConnectionAttempt.EXTRA),
+                    message.data.getString("status"))) return
+            val fresh = message.data.keySet().associateWith { message.data.get(it) }
+            snapshot = guardStatus.reconcile(snapshot, fresh, pendingStops.isNotEmpty())
             // A queued pre-stop snapshot is not an acknowledgement of STOP.
-            if (message.what == 11 && snapshot["status"] == "disconnected") completeStops()
+            if ((message.what == 11 || source !== stopSource) && snapshot["status"] == "disconnected") completeStops()
+            completeSnapshots(snapshot)
         }
     })
-    private val connection = object : ServiceConnection {
+    private inner class VpnBinding : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (name.className != vpnServiceClass().name) return
-            service = Messenger(binder)
+            if (connection !== this) return
+            val source = Messenger(binder)
+            service = source
+            reply = receiver(source)
             requestSnapshot()
         }
         override fun onServiceDisconnected(name: ComponentName) {
-            if (name.className != vpnServiceClass().name) return
+            if (connection !== this) return
+            invalidateTileBinding()
+            // Android can reconnect this binding. Wait for the new endpoint to
+            // confirm the session instead of retiring the token on IPC loss.
             service = null
-            snapshot = when {
-                pendingStops.isNotEmpty() -> mapOf("status" to "disconnected", "site_proxy_port" to 0)
-                snapshot["status"] == "error" -> snapshot
-                else -> mapOf("status" to "error", "error" to "VPN service process stopped", "site_proxy_port" to 0)
-            }
-            pendingSnapshots.toList().forEach { it.success(snapshot) }
-            pendingSnapshots.clear()
-            completeStops()
+            reply = null
+        }
+        override fun onBindingDied(name: ComponentName) {
+            if (connection === this) bindVpnService()
+        }
+        override fun onNullBinding(name: ComponentName) {
+            if (connection === this) unbindVpnService()
         }
     }
 
     init {
-        VkAuthWebViewManager.setHostActivity(activity)
+        if (owner is Activity) attachActivity(owner)
         bindVpnService()
-        activity.intent?.let { acceptIntent(it) }
     }
 
-    private fun vpnServiceClass() =
-        if (useMihomo) MihomoVpnService::class.java else SeverVpnService::class.java
+    private fun vpnServiceClass() = when (vpnCore) {
+        "concord" -> ConcordVpnService::class.java
+        "mihomo" -> MihomoVpnService::class.java
+        else -> SeverVpnService::class.java
+    }
 
     private fun bindVpnService() {
-        bound = context.bindService(Intent(context, vpnServiceClass()), connection, Context.BIND_AUTO_CREATE)
+        unbindVpnService()
+        if (closed) return
+        val next = VpnBinding()
+        connection = next
+        val bound = runCatching {
+            context.bindService(Intent(context, vpnServiceClass()), next, Context.BIND_AUTO_CREATE)
+        }.getOrDefault(false)
+        if (!bound) unbindVpnService()
+    }
+
+    /** The engine can outlive both screens. Release an idle binding; a future snapshot
+     * rebinds and verifies service state. Never unbind mid-command or from a live guard. */
+    fun unbindIfIdle() {
+        if (snapshot["status"] in setOf("disconnected", "error") && snapshot["failure_guard_active"] != true &&
+            pendingStops.isEmpty() && pendingSnapshots.isEmpty() && permissionResult == null && checkingStart == null)
+            unbindVpnService()
+    }
+
+    private fun unbindVpnService() {
+        val old = connection ?: return
+        invalidateTileBinding()
+        connection = null
+        runCatching { service?.send(Message.obtain(null, 3).apply { replyTo = reply }) }
+        service = null
+        reply = null
+        runCatching { context.unbindService(old) }
+    }
+
+    // Called on the Activity main thread. The UI only receives this as an import draft.
+    fun enqueueSharedImport(text: String) {
+        if (text.isNotBlank() && text.length <= 25000 && importLinks.size < 16) importLinks.addLast(text)
     }
 
     fun acceptIntent(intent: Intent) {
@@ -137,12 +208,9 @@ class NativeBridge(private val activity: Activity) {
         proxyProbe.close()
         permissionRequest.cancel("unavailable")
         VpnPermissionActivity.cancel()
-        if (bound) context.unbindService(connection)
-        bound = false
-        service = null
+        unbindVpnService()
         handler.removeCallbacksAndMessages(null)
-        pendingSnapshots.forEach { it.error("unavailable", "Bridge closed", null) }
-        pendingSnapshots.clear()
+        completeSnapshots(null)
         pendingStops.forEach { it.error("unavailable", "Bridge closed", null) }
         pendingStops.clear()
         // The foreground :vpn service keeps running after the UI is destroyed.
@@ -161,6 +229,7 @@ class NativeBridge(private val activity: Activity) {
                 val safe = when (code) {
                     "vault_unavailable" -> "Защищённое хранилище Android недоступно."
                     "permission_denied" -> "Разрешение VPN не выдано. Проверьте режим постоянной VPN другого клиента."
+                    "already_running" -> "Состояние VPN изменилось. Обновляем данные подключения."
                     "stop_timeout" -> "VPN-служба не подтвердила отключение. Повторите попытку."
                     "update_download_unavailable" -> "Не удалось открыть браузер для скачивания обновления."
                     "proxy_probe_failed", "vk_auth_failed" -> message
@@ -172,6 +241,7 @@ class NativeBridge(private val activity: Activity) {
         handler.post {
             try {
                 if (closed) result.error("unavailable", "Bridge closed", null)
+                else if (method == "connect") checkBeforeStart(NativeCall(method, JSONObject(arguments)), result)
                 else onNativeCall(NativeCall(method, JSONObject(arguments)), result)
             }
             catch (_: Exception) { result.error("unavailable", "Native bridge unavailable", null) }
@@ -189,20 +259,79 @@ class NativeBridge(private val activity: Activity) {
     }
 
     private fun requestSnapshot() {
+        if (connection == null) bindVpnService()
         try {
             service?.send(Message.obtain(null, 1).apply { replyTo = reply })
         } catch (_: RemoteException) {
-            snapshot = mapOf("status" to "error", "error" to "VPN IPC unavailable")
+            bindVpnService()
+        }
+    }
+
+    private fun awaitSnapshot(callback: (Map<String, Any?>?) -> Unit) {
+        pendingSnapshots.add(callback)
+        requestSnapshot()
+        handler.postDelayed({
+            if (callback in pendingSnapshots && service == null) bindVpnService()
+        }, 1200)
+        handler.postDelayed({
+            if (pendingSnapshots.remove(callback)) {
+                bindVpnService()
+                callback(null)
+            }
+        }, 5000)
+    }
+
+    /** Main looper only. No cached fallback on binder timeout, no side effects on the tunnel. */
+    fun readTileServiceState(callback: (Map<String, Any?>?) -> Unit) {
+        if (closed) callback(null) else awaitSnapshot(callback)
+    }
+
+    private fun completeSnapshots(value: Map<String, Any?>?) {
+        val waiting = pendingSnapshots.toList()
+        pendingSnapshots.clear()
+        waiting.forEach { it(value) }
+    }
+
+    private fun checkBeforeStart(call: NativeCall, result: NativeResult) {
+        if (checkingStart != null || permissionResult != null || pendingStops.isNotEmpty()) {
+            result.error("unavailable", "VPN busy", null)
+            return
+        }
+        checkingStart = result
+        awaitSnapshot { fresh ->
+            if (checkingStart !== result) return@awaitSnapshot
+            checkingStart = null
+            // A busy service ignores a duplicate CONNECT, leaving the UI waiting
+            // for a token the service will never send. Keep the live token instead.
+            when {
+                canStartVpn(fresh) -> try {
+                    onNativeCall(call, result)
+                } catch (_: Exception) { result.error("unavailable", "VPN start failed", null) }
+                fresh == null -> result.error("unavailable", "VPN service unavailable", null)
+                else -> result.error("already_running", "VPN is already active", null)
+            }
         }
     }
 
     private fun completeStops() {
+        stopSource = null
         pendingStops.toList().forEach { it.success(snapshot) }
         pendingStops.clear()
     }
 
     private fun onNativeCall(call: NativeCall, result: NativeResult) {
         when (call.method) {
+            "bundled_core_directory" -> result.success(context.applicationInfo.nativeLibraryDir)
+            "concord_package_root" -> result.success(ConcordLibrary.root(context))
+            "physical_network" -> result.success(snapshot["uplink"])
+            "subscription_device_model" -> result.success(mapOf(
+                "manufacturer" to Build.MANUFACTURER.orEmpty(), "model" to Build.MODEL.orEmpty()))
+            "startup_network_available" -> {
+                val manager = context.getSystemService(android.net.ConnectivityManager::class.java)
+                // No network access or captive-portal check, only the OS's current route capability.
+                val caps = manager?.activeNetwork?.let { manager.getNetworkCapabilities(it) }
+                result.success(caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true)
+            }
             "take_import_link" -> result.success(importLinks.pollFirst())
             "take_qwdtt_logs" -> {
                 result.success(org.json.JSONArray(qwdttLogs))
@@ -215,7 +344,8 @@ class NativeBridge(private val activity: Activity) {
             }
             "qwdtt_vk_login" -> {
                 vkScope.launch {
-                    val outcome = VkAuthWebViewManager.loginOnly(activity)
+                    val outcome = activity?.let { VkAuthWebViewManager.loginOnly(it) }
+                        ?: Result.failure(IllegalStateException("Откройте приложение, чтобы войти в аккаунт VK."))
                     handler.post {
                         outcome.fold(
                             onSuccess = { result.success(mapOf("logged_in" to true)) },
@@ -265,7 +395,7 @@ class NativeBridge(private val activity: Activity) {
                     return
                 }
                 try {
-                    activity.startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
+                    checkNotNull(activity).startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
                         addCategory(Intent.CATEGORY_BROWSABLE)
                     })
                     result.success(null)
@@ -273,15 +403,9 @@ class NativeBridge(private val activity: Activity) {
                     result.error("update_download_unavailable", "Browser unavailable", null)
                 }
             }
-            "snapshot" -> {
-                pendingSnapshots.add(result)
-                requestSnapshot()
-                handler.postDelayed({
-                    if (pendingSnapshots.remove(result)) {
-                        result.success(if (snapshot["status"] == "error") snapshot
-                            else mapOf("status" to "error", "error" to "VPN service did not respond"))
-                    }
-                }, 5000)
+            "snapshot" -> awaitSnapshot { fresh ->
+                if (closed) result.error("unavailable", "Bridge closed", null)
+                else result.success(fresh ?: guardStatus.timeout(snapshot))
             }
             "proxy_probe_start" -> {
                 val id = call.argument<String>("id")
@@ -338,7 +462,7 @@ class NativeBridge(private val activity: Activity) {
                     addQwdttLog("qWDTT: получаем параметры звонка через аккаунт VK.")
                     permissionResult = result
                     vkScope.launch {
-                        val prepared = runCatching { prepareQwdttVkCreds(config, allowVisible = true) }
+                        val prepared = runCatching { prepareQwdttVkCreds(config, allowVisible = activity != null) }
                         handler.post {
                             if (closed || permissionResult !== result) return@post
                             prepared.fold(
@@ -370,12 +494,15 @@ class NativeBridge(private val activity: Activity) {
                 permissionRequest.begin()
             }
             "disconnect" -> {
+                checkingStart?.error("cancelled", "VPN start cancelled", null)
+                checkingStart = null
                 permissionRequest.cancel()
                 if (service == null) {
                     result.error("unavailable", "VPN service is not bound; retry stop", null)
                     return
                 }
                 pendingStops.add(result)
+                stopSource = service
                 try {
                     service!!.send(Message.obtain(null, 2).apply { replyTo = reply })
                     handler.postDelayed({
@@ -383,6 +510,7 @@ class NativeBridge(private val activity: Activity) {
                     }, 35000)
                 } catch (_: RemoteException) {
                     pendingStops.remove(result)
+                    bindVpnService()
                     result.error("unavailable", "VPN stop failed", null)
                 }
             }
@@ -397,26 +525,36 @@ class NativeBridge(private val activity: Activity) {
 
     private fun startVpn() {
         val current = activity
-        if (Build.VERSION.SDK_INT >= 33 &&
+        if (current != null && Build.VERSION.SDK_INT >= 33 &&
             current.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             current.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 43103)
         }
-        val mihomo = JSONObject(checkNotNull(pendingConfig)).has("sever_mihomo")
-        if (useMihomo != mihomo) {
-            if (bound) context.unbindService(connection)
-            service = null
-            useMihomo = mihomo
+        val core = coreProcessId(JSONObject(checkNotNull(pendingConfig)))
+        if (vpnCore != core) {
+            vpnCore = core
             bindVpnService()
         }
+        val token = java.util.UUID.randomUUID().toString()
         val intent = Intent(context, vpnServiceClass()).apply {
             action = "CONNECT"
+            putExtra(MobileConnectionAttempt.EXTRA, token)
+            putExtra(MobileOptionStore.EXTRA, MobileOptionStore.snapshot(context))
             putExtra("config", pendingConfig)
             putExtra("probe", pendingProbe)
             putExtra("verify_connection", pendingVerifyConnection)
             putExtra("server_name", pendingServerName)
         }
-        context.startForegroundService(intent)
-        vpnPrefs.edit().putBoolean("mihomo", useMihomo).apply()
+        try {
+            context.startForegroundService(intent)
+        } catch (failure: Exception) {
+            snapshot = mapOf("status" to "error", "site_proxy_port" to 0,
+                "error" to "Не удалось запустить VPN-службу Android.")
+            throw failure
+        }
+        // Binder replies run on this same looper. A failed launch must not
+        // invalidate the token of the service that is still bound.
+        snapshot = connectionAttempt.begin(token, snapshot)
+        vpnPrefs.edit().putString("core", vpnCore).putBoolean("mihomo", vpnCore == "mihomo").apply()
     }
 
     private fun needsQwdttVkCreds(configJson: String): Boolean {
@@ -454,7 +592,7 @@ class NativeBridge(private val activity: Activity) {
                 if (value.isNotEmpty()) allHashes.add(value)
             }
         }
-        val creds = VkAuthWebViewManager.authenticateAll(activity, allHashes.toList(), allowVisible)
+        val creds = VkAuthWebViewManager.authenticateAll(activity ?: context, allHashes.toList(), allowVisible)
         val file = VkAuthWebViewManager.writeCredsFile(context, creds)
         targets.forEach { it.put("vk_creds_file", file.absolutePath) }
         return doc.toString()

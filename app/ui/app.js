@@ -259,7 +259,7 @@ function routingSettings(){
 }
 function settings(){
  const a=state.platform==='android';
- const cores=[['sing-box','sing-box / Xray'],['mihomo','Mihomo'],...(!a?[['xray','Xray']]:[])];
+ const cores=[['sing-box','sing-box / Xray'],['sing-box-only','sing-box'],['mihomo','Mihomo']];
  return `<form id="settings-form">
  ${section('Подключение','shield',`<div class="field-grid">${!a?select('Режим','mode',connectionModes):''}${select('Ядро','core',cores)}${!a?input('Порт прокси','mixed_port','number')+input('Порт управления','api_port','number'):''}</div>${check('IPv6','ipv6')}${check('Проверять HTTPS при подключении','verify_connection','Подтверждает доступ к интернету перед статусом «Подключено».')}${select('Способ проверки задержки','latency_method',latencyMethods)}${input('Адрес проверки HTTPS','probe_url','url')}${!a?input('Путь к sing-box (необязательно)','core_path')+input('Путь к Mihomo (необязательно)','mihomo_path')+'<p class="helper">Режим TUN требует запуска приложения от имени администратора.</p>':''}`)}
  ${section('Маршрутизация','routing',routingSettings())}

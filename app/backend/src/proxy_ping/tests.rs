@@ -18,8 +18,8 @@ fn persisted_default_repairs_only_missing_or_invalid_methods() {
         normalize_saved_method(&mut state);
         serde_json::from_value(state["settings"].clone()).unwrap()
     }
-    assert_eq!(Settings::default().latency_method, "incy");
-    assert_eq!(loaded(json!({"settings":{}})).latency_method, "incy");
+    assert_eq!(Settings::default().latency_method, "proxy");
+    assert_eq!(loaded(json!({"settings":{}})).latency_method, "proxy");
     for method in ["proxy", "tcp", "icmp", "incy"] {
         assert_eq!(
             loaded(json!({"settings":{"latency_method":method}})).latency_method,
@@ -37,7 +37,7 @@ fn persisted_default_repairs_only_missing_or_invalid_methods() {
         normalize_saved_method(&mut state);
         assert_eq!(
             state,
-            json!({"settings":{"latency_method":"incy", "mixed_port":6789},"other":17})
+            json!({"settings":{"latency_method":"proxy", "mixed_port":6789},"other":17})
         );
     }
 }

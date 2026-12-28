@@ -207,6 +207,8 @@ internal enum class Glyph(vararg val paths: String, val filledPaths: IntRange = 
     Settings("M4 6h5m4 0h7 M4 12h9m4 0h3 M4 18h3m4 0h9",
         "M9 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M13 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0 M7 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
         filledPaths = 1..1),
+    Gear("M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z",
+        "M10 3h4l.6 2.4 1.7 1 2.4-.7 2 3.5-1.8 1.7v2.2l1.8 1.7-2 3.5-2.4-.7-1.7 1L14 21h-4l-.6-2.4-1.7-1-2.4.7-2-3.5 1.8-1.7v-2.2L3.3 9.2l2-3.5 2.4.7 1.7-1Z"),
     Routing("M12 8v5 M5 16v-3h14v3 M12 2a3 3 0 1 0 0 6 3 3 0 1 0 0-6 M2 16h6v5H2z M16 16h6v5h-6z"),
     Log("M7 3h10a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z", "M9 8h6 M9 12h6 M9 16h4",
         filledPaths = 0..0),
@@ -288,7 +290,7 @@ private val dialogMotion = Easing { fraction ->
     val settled = 1f - (1f + 9.23f) * exp(-9.23f)
     (1f - (1f + time) * exp(-time)) / settled
 }
-private val LocalDialogInteractive = staticCompositionLocalOf { true }
+internal val LocalDialogInteractive = staticCompositionLocalOf { true }
 
 @Composable
 internal fun <T : Any> ChromeDialogHost(value: T?, dismiss: () -> Unit, content: @Composable (T) -> Unit) {
@@ -334,12 +336,14 @@ internal fun ChromeDialog(
     onConfirm: () -> Unit,
     cancel: String? = null,
     enabled: Boolean = true,
+    scrollBody: Boolean = true,
+    surfaceColor: Color = LocalChrome.current.popup,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val look = LocalChrome.current
     val interactive = LocalDialogInteractive.current
     Box(Modifier.padding(20.dp).widthIn(max = 450.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
-        ChromeSurface(Modifier.fillMaxWidth(), color = look.popup) {
+        ChromeSurface(Modifier.fillMaxWidth(), color = surfaceColor) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     ChromeSurface(Modifier.size(40.dp), radius = 13.dp, color = look.field) {
@@ -350,7 +354,8 @@ internal fun ChromeDialog(
                     Text(title, Modifier.semantics { heading() }, color = look.ink,
                         fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
                 }
-                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                val body = Modifier.weight(1f, fill = false)
+                Column(if (scrollBody) body.verticalScroll(rememberScrollState()) else body,
                     verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                     if (cancel != null) ChromeButton(cancel, dismiss, enabled = interactive)

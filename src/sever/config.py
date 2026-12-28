@@ -6,7 +6,10 @@ from .routing import RUSSIAN_DOMAIN_SUFFIXES
 
 def build_config(profile: Profile, settings: Settings, api_secret: str, *, android: bool = False, sidecar: dict | None = None, endpoint_hosts: dict | None = None) -> dict:
     settings.validate()
-    if profile.requires_xray and sidecar is None:
+    if settings.core == "sing-box-only":
+        if profile.needs_xray_transport or sidecar is not None:
+            raise UserError("Этот профиль требует Xray. Выберите «sing-box / Xray».")
+    elif profile.requires_xray and sidecar is None:
         raise UserError("Для этого профиля требуется запуск Xray вместе с sing-box.")
     proxy = deepcopy(sidecar if sidecar is not None else profile.outbound)
     proxy["tag"] = "proxy"
@@ -38,7 +41,7 @@ def build_config(profile: Profile, settings: Settings, api_secret: str, *, andro
         # In Windows TUN, bootstrap contains only pre-resolved VPN endpoints.
         # Website names must use the existing DNS server through the proxy.
         direct["domain_resolver"] = "remote"
-    if profile.requires_xray and not android:
+    if settings.core == "sing-box" and profile.requires_xray and not android:
         # Xray's physical sockets (including bootstrap DNS) must not loop into the TUN.
         rules.insert(0, {"process_name": ["xray.exe"], "action": "route", "outbound": "direct"})
     bootstrap = {"type": "udp", "tag": "bootstrap", "server": settings.bootstrap_dns}

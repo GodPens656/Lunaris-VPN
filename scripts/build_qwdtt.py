@@ -10,8 +10,8 @@ from urllib.request import Request, urlopen
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "1b4277fda92a8364f17315f6651dd28392a90cfc"
-ARCHIVE_SHA256 = "5af8e54438283854768f6a4ddac3637035e74154878902b15a6ee0f5f66ba477"
+REVISION = "5b29d6e831a3e8586d861e122a8ae27aeb075eea"
+ARCHIVE_SHA256 = "5772a596f0b863aaf1ef7f3b92828e1063a0b3ae43ee2769491c2e6c83daf048"
 SOURCE = f"https://codeload.github.com/ttrroyy/Rawline/zip/{REVISION}"
 TEAMS_VERSION = "1.5.1"
 TEAMS_SOURCE = f"https://codeload.github.com/SpaceNeuroX/proxy-turn-vk-android/zip/refs/tags/v{TEAMS_VERSION}"
@@ -245,61 +245,22 @@ def prepare_teams_source(package):
     patch_source(package, "creds_teams_test.go", 'import (\n', 'import (\n\t"runtime"\n')
     patch_source(package, "creds_teams_test.go", 'info.Mode().Perm() != 0o600',
                  '(runtime.GOOS != "windows" && info.Mode().Perm() != 0o600)')
+    # Rawline implements Teams natively. Keep Lunaris's JSON field name.
+    patch_source(package, "bridge_config.go", 'json:"vk_auth"', 'json:"vk_auth_mode"')
     patch_source(
-        package, "vk_account.go", 'if mode != "anonymous" {',
-        'if mode != "anonymous" && mode != vkAuthModeTeams {',
-    )
-    patch_source(
-        package, "bridge_config.go", '\tif len(c.Hashes) == 0 || len(c.Hashes) > 6 {',
-        '\tif c.VKAuthMode == vkAuthModeTeams {\n'
+        package, "bridge_config.go", '\t\tc.Hashes = []string{teamsLinkPlaceholder}',
         '\t\tc.Hashes = []string{teamsLinkPlaceholder}\n'
-        '\t\tc.VKCredsFile, c.VKProfileDir = "", ""\n'
-        '\t}\n'
-        '\tif len(c.Hashes) == 0 || len(c.Hashes) > 6 {',
+        '\t\tc.VKCredsFile, c.VKProfileDir = "", ""',
     )
     patch_source(
         package, "bridge_config.go", '\treturn enterDesktopState(c.DeviceID)',
         '\tif err := enterDesktopState(c.DeviceID); err != nil {\n'
         '\t\treturn err\n'
         '\t}\n'
-        '\tif c.VKAuthMode == vkAuthModeTeams {\n'
+        '\tif c.VKAuth == vkAuthModeTeams {\n'
         '\t\tsetTeamsCacheFile("teams_creds.json")\n'
         '\t}\n'
         '\treturn nil',
-    )
-    patch_source(
-        package, "creds.go", '\tuser, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)',
-        '\tif getVkAuthMode() == vkAuthModeTeams {\n'
-        '\t\tfresh, err := fetchTeamsCredentials(ctx, link, streamID)\n'
-        '\t\tif err != nil {\n'
-        '\t\t\treturn "", "", nil, err\n'
-        '\t\t}\n'
-        '\t\tfresh.Link = link\n'
-        '\t\tcache.creds = fresh\n'
-        '\t\treturn fresh.Username, fresh.Password, cloneStringSlice(fresh.ServerAddrs), nil\n'
-        '\t}\n'
-        '\tuser, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)',
-    )
-    patch_source(
-        package, "creds.go", '\tc.creds = TurnCredentials{}',
-        '\tc.creds = TurnCredentials{}\n'
-        '\tif getVkAuthMode() == vkAuthModeTeams {\n'
-        '\t\tdropTeamsStored(getCacheID(streamID))\n'
-        '\t}',
-    )
-    patch_source(
-        package, "main.go", '\tnumGroups := (*numW + workersPerGroup - 1) / workersPerGroup',
-        '\tif activeVkAuthMode == vkAuthModeTeams {\n'
-        '\t\tenableTeamsUseTracking()\n'
-        '\t}\n'
-        '\tnumGroups := (*numW + workersPerGroup - 1) / workersPerGroup',
-    )
-    patch_source(
-        package, "session.go", '\tlog.Printf("[ВОРКЕР #%d] [READY]',
-        '\tif getVkAuthMode() == vkAuthModeTeams {\n'
-        '\t\tconfirmTeamsStored(getCacheID(creds.CacheStreamID))\n'
-        '\t}\n'
-        '\tlog.Printf("[ВОРКЕР #%d] [READY]',
     )
 
 
@@ -351,7 +312,6 @@ def prepare_vk_source(package):
         package, "bridge_config.go",
         '\tVKAnonPath         string `json:"vk_anon_path"`\n'
         '\tCaptchaMode        string `json:"captcha_mode"`',
-        '\tVKAuthMode         string `json:"vk_auth_mode"`\n'
         '\tVKCredsFile        string `json:"vk_creds_file"`\n'
         '\tVKProfileDir       string `json:"vk_profile_dir"`\n'
         '\tVKAnonPath         string `json:"vk_anon_path"`\n'
@@ -359,32 +319,17 @@ def prepare_vk_source(package):
     )
     patch_source(
         package, "bridge_config.go",
-        '\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9',
-        '\tif c.VKAuthMode == vkAuthModeTeams {\n'
+        '\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*perHash)) / 9 * 9',
+        '\tif c.VKAuth == vkAuthModeTeams {\n'
         '\t\tc.Workers = max(9, min(c.Workers, 54)) / 9 * 9\n'
-        '\t} else if c.VKAuthMode != "account" {\n'
-        '\t\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9\n'
+        '\t} else if c.VKAuth != "account" {\n'
+        '\t\tc.Workers = max(9, min(c.Workers, len(c.Hashes)*perHash)) / 9 * 9\n'
         '\t}',
     )
     patch_source(
         package, "bridge_config.go",
-        '\tif c.VKAnonPath == "" {\n'
-        '\t\tc.VKAnonPath = "vkcalls"\n'
-        '\t}',
-        '\tif c.VKAuthMode == "" {\n'
-        '\t\tc.VKAuthMode = "anonymous"\n'
-        '\t}\n'
-        '\tif c.VKAuthMode != "anonymous" && c.VKAuthMode != "account" && c.VKAuthMode != vkAuthModeTeams {\n'
-        '\t\treturn nil, fmt.Errorf("invalid VK auth mode")\n'
-        '\t}\n'
-        '\tif c.VKAnonPath == "" {\n'
-        '\t\tc.VKAnonPath = "vkcalls"\n'
-        '\t}',
-    )
-    patch_source(
-        package, "bridge_config.go",
-        '\t\t"captcha-mode": c.CaptchaMode, "vk-auth": "anonymous", "vk-anon-path": c.VKAnonPath,',
-        '\t\t"captcha-mode": c.CaptchaMode, "vk-auth": c.VKAuthMode, "vk-anon-path": c.VKAnonPath,\n'
+        '\t\t"captcha-mode": c.CaptchaMode, "vk-auth": c.VKAuth, "vk-anon-path": c.VKAnonPath,',
+        '\t\t"captcha-mode": c.CaptchaMode, "vk-auth": c.VKAuth, "vk-anon-path": c.VKAnonPath,\n'
         '\t\t"vk-creds-file": c.VKCredsFile,',
     )
     patch_source(

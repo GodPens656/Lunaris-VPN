@@ -36,6 +36,28 @@ internal class AtlasRepository(
         if (running[pixel] === w && !w.gate.cancelled) flows.getValue(pixel).value = state
     }
 
+    private val inspectLocks = listOf(false, true).associateWith { Mutex() }
+    private val inspected = mutableSetOf<Boolean>()
+    // Opening the appearance studio is not consent to download. Restore verified offline packs
+    // after an app restart; a missing pack remains Idle until a real selection/explicit download.
+    override suspend fun inspectCached(pixel: Boolean) = withContext(Dispatchers.IO) {
+        inspectLocks.getValue(pixel).withLock {
+            val flow = flows.getValue(pixel)
+            val needed = synchronized(this@AtlasRepository) { pixel !in inspected && flow.value.phase == AtlasPhase.Idle }
+            if (!needed) return@withLock
+            val p = try { spec(pixel) } catch (e: CancellationException) { throw e } catch (_: Exception) { return@withLock }
+            val ready = try { files.cached(p) } catch (e: CancellationException) { throw e } catch (_: IOException) { false }
+            synchronized(this@AtlasRepository) {
+                if (running[pixel] == null && flow.value.phase == AtlasPhase.Idle) {
+                    inspected.add(pixel)
+                    flow.value = if (ready) AtlasTransfer(AtlasPhase.Ready, p.bytes, p.bytes)
+                        else AtlasTransfer(AtlasPhase.Idle, total = p.bytes)
+                }
+            }
+        }
+        Unit
+    }
+
     /** At most one flight per style; recomposition, selection changes and preview share it. */
     @Synchronized override fun ensure(pixel: Boolean, manual: Boolean) {
         val flow = flows.getValue(pixel)

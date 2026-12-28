@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import lzma
 import os
 from pathlib import Path
 import tempfile
@@ -54,6 +55,26 @@ class ReceiptTest(unittest.TestCase):
                     self.wrap()
                 self.assertFalse(self.note.exists())
                 self.assert_no_scratch()
+
+    def test_inno_lzma2_round_trip_and_bad_streams(self):
+        def pack(data):
+            return guard._INNO + lzma.compress(data, format=lzma.FORMAT_RAW,
+                filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}])
+
+        stream = pack(self.content)
+        self.exe.write_bytes(self.prefix + stream + b"trailer")
+        record = self.wrap()
+        self.assertEqual(record["schema"], 2)
+        self.assertLess(record["exe"]["bytes"], record["msi"]["bytes"])
+        guard.extract_receipt(self.exe, self.note, self.out)
+        self.assertEqual(self.content, self.out.read_bytes())
+        self.note.unlink()
+        for bad in (stream[:-1], stream + stream, pack(self.content + b"!"),
+                    pack(self.content[:-1]), pack(self.content[:-1] + b"!")):
+            self.exe.write_bytes(self.prefix + bad)
+            with self.assertRaises(ValueError):
+                self.wrap()
+            self.assertFalse(self.note.exists())
 
     def test_refuses_existing_receipt_or_output_even_when_empty(self):
         self.note.write_bytes(b"untouched")

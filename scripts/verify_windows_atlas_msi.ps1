@@ -25,6 +25,12 @@ function Read-Rows($db, [string]$sql, [scriptblock]$action) {
     } finally { [void]$v.Close(); Close-Com $v }
 }
 function LongName([string]$name) { ($name.Split(':')[0]).Split('|')[-1] }
+# This name policy is shared with stage_compose.py and APK verification. Applies to the
+# actual MSI File table and the embedded project UI JAR; no downloaded code is executed.
+$optionalCoreNames = [regex]::new([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'optional_core_payload_names.re')).Trim(), [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+function Assert-NotOptionalCore([string]$path) {
+    if ($optionalCoreNames.IsMatch($path.Replace('\','/').Split('/')[-1])) { throw "Optional Concord must not be bundled: $path" }
+}
 function Is-ExtraAtlasFile([string]$path) {
     $path = $path.Replace('\','/')
     $name = $path.Split('/')[-1]
@@ -62,6 +68,7 @@ function Assert-UiJar([string]$jar) {
         foreach ($e in $z.Entries) {
             $n = $e.FullName
             if ($n.EndsWith('/')) { continue }
+            Assert-NotOptionalCore $n
             if ($expected.ContainsKey($n)) {
                 if ($n -cnotin $expected.Keys -or -not $seen.Add($n)) { throw "Unexpected case or duplicate entry in UI JAR: $n" }
                 Assert-ZipEntryMatches $e $expected[$n]
@@ -87,52 +94,7 @@ function InstallerPath($directories, [string]$id, [string]$name) {
     $name
 }
 
-# Windows Installer automation's ReadStream returns text/VARIANTs on some PowerShell hosts.
-# Use the platform's binary MSI API; no installer entry point besides read-only database queries.
-function Export-Cabinet([string]$msiPath, [string]$stream, [string]$destination) {
-    if (-not ('Lunaris.Atlas.ReadOnlyCab' -as [type])) {
-        Add-Type -TypeDefinition @"
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-namespace Lunaris.Atlas {
- public static class ReadOnlyCab {
-  [DllImport("msi.dll", CharSet=CharSet.Unicode)] static extern uint MsiOpenDatabase(string name, IntPtr readOnly, out uint db);
-  [DllImport("msi.dll", CharSet=CharSet.Unicode)] static extern uint MsiDatabaseOpenView(uint db,string query,out uint view);
-  [DllImport("msi.dll")] static extern uint MsiCreateRecord(uint fields);
-  [DllImport("msi.dll", CharSet=CharSet.Unicode)] static extern uint MsiRecordSetString(uint r,uint i,string text);
-  [DllImport("msi.dll")] static extern uint MsiViewExecute(uint view,uint param);
-  [DllImport("msi.dll")] static extern uint MsiViewFetch(uint view,out uint record);
-  [DllImport("msi.dll")] static extern uint MsiRecordDataSize(uint record,uint field);
-  [DllImport("msi.dll")] static extern uint MsiRecordReadStream(uint record,uint field,[Out] byte[] buffer,ref uint bytes);
-  [DllImport("msi.dll")] static extern uint MsiCloseHandle(uint handle);
-  static void Check(uint status) { if(status!=0) throw new IOException("MSI read failed: "+status); }
-  public static void Copy(string msi, string name, string output) {
-   uint db=0, view=0, param=0, rec=0;
-   try {
-    Check(MsiOpenDatabase(msi,IntPtr.Zero,out db));
-    // The cabinet name is data, never interpolated into a query or a filesystem path.
-    Check(MsiDatabaseOpenView(db,"SELECT \u0060Data\u0060 FROM \u0060_Streams\u0060 WHERE \u0060Name\u0060 = ?",out view));
-    param=MsiCreateRecord(1); if(param==0) throw new IOException("Cannot allocate MSI record.");
-    Check(MsiRecordSetString(param,1,name)); Check(MsiViewExecute(view,param)); Check(MsiViewFetch(view,out rec));
-    long expected=MsiRecordDataSize(rec,1), left=expected;
-    if(expected<1 || expected>new FileInfo(msi).Length) throw new IOException("Invalid embedded cabinet length.");
-    byte[] buf=new byte[65536];
-    using(var file=new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
-     while(left>0) {
-      uint n=(uint)Math.Min(buf.Length,left); Check(MsiRecordReadStream(rec,1,buf,ref n));
-      if(n==0||n>left) throw new IOException("Truncated embedded cabinet.");
-      file.Write(buf,0,(int)n); left-=n;
-     }
-    }
-   } finally { if(rec!=0) MsiCloseHandle(rec); if(param!=0) MsiCloseHandle(param); if(view!=0) MsiCloseHandle(view); if(db!=0) MsiCloseHandle(db); }
-  }
- }
-}
-"@
-    }
-    [Lunaris.Atlas.ReadOnlyCab]::Copy($msiPath,$stream,$destination)
-}
+. (Join-Path $PSScriptRoot 'windows_cabinet.ps1')
 
 $msiFile = Get-Item -LiteralPath $Msi
 if ($msiFile -isnot [IO.FileInfo] -or $msiFile.Extension -ine '.msi') { throw 'Expected a local MSI file.' }
@@ -154,6 +116,7 @@ try {
         $component=$r.StringData(4)
         if (-not $components.ContainsKey($component)) { throw 'MSI contains an invalid component.' }
         $target=InstallerPath $dirs $components[$component] $name
+        Assert-NotOptionalCore $target
         if (Is-ExtraAtlasFile $target) { throw "Unexpected standalone panorama file in MSI: $target" }
         if ($name -match '^ui-desktop(?:-[0-9a-f]{1,64})?\.jar$') {
             $jars.Add(@{Id=$r.StringData(1);Size=$r.IntegerData(3);Sequence=$r.IntegerData(5)})

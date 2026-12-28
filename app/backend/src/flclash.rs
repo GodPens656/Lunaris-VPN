@@ -1,4 +1,4 @@
-//! Desktop transport for the FlClash v0.9.4 core.
+//! Desktop transport for the FlClash v0.9.5 core.
 
 use crate::{engine::Log, Result};
 use futures_util::future::BoxFuture;

@@ -4,7 +4,7 @@ from copy import deepcopy
 from .models import Profile, Settings, UserError
 from .routing import RUSSIAN_DOMAIN_SUFFIXES
 
-MIHOMO_VERSION = "1.19.34"
+MIHOMO_VERSION = "1.19.36"
 
 
 def effective_client_fingerprint(profile: Profile) -> str | None:

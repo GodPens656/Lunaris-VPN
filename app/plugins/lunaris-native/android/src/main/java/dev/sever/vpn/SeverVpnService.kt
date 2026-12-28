@@ -42,12 +42,15 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private var sidecarLabel = ""
     private var sidecarLogs: Job? = null
     @Volatile private var mihomoActive = false
+    @Volatile private var concord: ConcordRuntime? = null
     private var tun: ParcelFileDescriptor? = null
     @Volatile private var network: Network? = null
     @Volatile private var qwdttRecoveryDeadline = 0L
     private var interfaceListener: InterfaceUpdateListener? = null
     private lateinit var connectivity: ConnectivityManager
     @Volatile private var state = "disconnected"
+    // Read/written on the service looper. Set only for an admitted CONNECT, never for a busy rejeсtion.
+    private var connectionAttempt: String? = null
     @Volatile private var serverName = ""
     @Volatile private var initializing = false
     @Volatile private var error: String? = null
@@ -57,12 +60,50 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private var mixedPort = 0
     private var apiPort = 0
     private var apiSecret = ""
+    private var coreMemoryMiB: Int? = null
+    private fun readCoreBudget(doc: JSONObject) {
+        coreMemoryMiB = (doc.remove("lunaris_core_memory_mib") as? Number)?.toInt()?.takeIf { it == 64 || it == 128 }
+    }
     private var probeUrl = ""
     private var verifyConnection = true
     private var poll: Job? = null
     private var startup: Job? = null
     private var proxyProbeId: String? = null
     private var notificationMonitor: Job? = null
+    @Volatile private var mobileOptions = MobileSessionOptions()
+    private val rateMeter = MobileRateMeter()
+    @Volatile private var lastRateLabel: String? = null
+    private var powerLock: android.os.PowerManager.WakeLock? = null
+    private val wakeLease = MobileWakeLease(SystemClock::elapsedRealtime,
+        held = { powerLock?.isHeld == true },
+        acquire = { timeout ->
+            val lock = powerLock ?: getSystemService(android.os.PowerManager::class.java)
+                .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Lunaris:ActiveVPN")
+                .apply { setReferenceCounted(false) }.also { powerLock = it }
+            lock.acquire(timeout)
+        }, release = { powerLock?.release() })
+    @Volatile private var trafficBlocker: ParcelFileDescriptor? = null
+    @Volatile private var ordinarySessionConnected = false
+    @Volatile private var blockerEstablishedAt = -1L
+    private var replacementReceiverRegistered = false
+    // Each native core lives in its own process. Stop an older blackhole only AFTER
+    // another core in this same app has obtained a real TUN; ignore stale broadcasts.
+    private val replacementReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == MobileOptionStore.RELEASE_BLOCKER) { releaseUserGuard(); return }
+            if (intent.action != REPLACED_TUN || intent.getStringExtra("owner") == this@SeverVpnService.javaClass.name) return
+            val establishedAt = intent.getLongExtra("elapsed_nanos", -1)
+            scope.launch { serial.withLock {
+                if (state != "error" || tun != null || trafficBlocker == null ||
+                    blockerEstablishedAt < 0 || establishedAt <= blockerEstablishedAt) return@withLock
+                stopping = true
+                cleanup()
+                state = "disconnected"; error = null; broadcast()
+                // The new service now owns this package's notification ID.
+                stopForeground(STOP_FOREGROUND_DETACH); stopSelf()
+            } }
+        }
+    }
     private var wakeReceiverRegistered = false
     @Volatile private var stopping = false
     @Volatile private var apiConnection: HttpURLConnection? = null
@@ -97,6 +138,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 if (msg.what == ProxyProbeBinding.STOP && msg.data.getString("id") == proxyProbeId) startup?.cancel()
                 return
             }
+            if (msg.what == 3) {
+                msg.replyTo?.let { subscribers.remove(it) }
+                return
+            }
             msg.replyTo?.let { subscribers.add(it) }
             if (msg.what == 2) requestStop(msg.replyTo)
             else broadcast()
@@ -106,6 +151,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     override fun onCreate() {
         super.onCreate()
         connectivity = getSystemService(ConnectivityManager::class.java)
+        if (this is ConcordVpnService || this is ConcordProxyProbeService)
+            ConcordRuntime.cleanInterrupted(this, proxyOnly)
         if (proxyOnly) return
         if (this is MihomoVpnService) File(filesDir, "mihomo-core/config.yaml").delete()
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -114,6 +161,12 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(wakeReceiver, wakeFilter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(wakeReceiver, wakeFilter)
         wakeReceiverRegistered = true
+        val onlyOurPackage = "$packageName.permission.INTERNAL_TUN"
+        val internalSignals = IntentFilter(REPLACED_TUN).apply { addAction(MobileOptionStore.RELEASE_BLOCKER) }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(replacementReceiver, internalSignals,
+            onlyOurPackage, null, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(replacementReceiver, internalSignals, onlyOurPackage, null)
+        replacementReceiverRegistered = true
     }
 
     override fun onBind(intent: Intent): IBinder? {
@@ -132,23 +185,31 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         if (intent?.action != "CONNECT") { stopSelf(); return START_NOT_STICKY }
         if (initializing || hasCore() || state == "disconnecting") return START_NOT_STICKY
         initializing = true
+        // This transition and snapshot() run on the same looper. No new ID is ever attached to
+        // the previous connection's 'connected' status. The ID survives teardown for its STOP ack.
+        state = "connecting"
+        error = null
+        connectionAttempt = intent.getStringExtra(MobileConnectionAttempt.EXTRA)
         stopping = false
+        mobileOptions = MobileOptionStore.from(intent)
+        ordinarySessionConnected = false
+        rateMeter.reset(); lastRateLabel = null
         notifications.start()
         serverName = intent.getStringExtra("server_name")?.trim().orEmpty()
         foreground("Подключается…") // Before potentially slow native initialization.
+        runCatching { wakeLease.start(mobileOptions.holdWakeLock) }
         notificationMonitor?.cancel()
         notificationMonitor = scope.launch {
             // Independent of both the UI looper and potentially slow core API requests.
             while (isActive && notifications.active) {
                 delay(2000)
                 runCatching { notifications.checkVisibility() }
+                runCatching { wakeLease.tick() }
             }
         }
         val config = intent.getStringExtra("config")
         val probe = intent.getStringExtra("probe")
-        if (config == null || probe == null) { scope.launch { fail("VPN configuration is missing") }; return START_NOT_STICKY }
-        state = "connecting"
-        error = null
+        if (config == null || probe == null) { scope.launch { fail("Отсутствует конфигурация VPN.") }; return START_NOT_STICKY }
         broadcast()
         startup = scope.launch {
             serial.withLock {
@@ -159,14 +220,24 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                     if (prepare(this@SeverVpnService) != null)
                         throw ProbeFailure("Android не предоставил разрешение VPN. Разрешите подключение и повторите запуск.")
                     val doc = JSONObject(config)
+                    require(androidCoreRoute(doc) != AndroidCoreRoute.BATCH)
+                    readCoreBudget(doc)
                     val mihomoConfig = doc.optJSONObject("sever_mihomo")
+                    val concordConfig = doc.optJSONObject("sever_concord")
+                    val ordinaryTransport = MobileOptionStore.isOrdinaryTransport(doc, concordConfig ?: mihomoConfig)
                     val qwdtt = doc.has("sever_qwdtt")
                     check((this@SeverVpnService is MihomoVpnService) == (mihomoConfig != null))
-                    mixedPort = mihomoConfig?.getInt("mixed-port")
+                    check((this@SeverVpnService is ConcordVpnService) == (concordConfig != null))
+                    mixedPort = (concordConfig ?: mihomoConfig)?.getInt("mixed-port")
                         ?: doc.getJSONArray("inbounds").getJSONObject(0).getInt("listen_port")
                     probeUrl = probe
                     verifyConnection = intent.getBooleanExtra("verify_connection", true)
-                    if (mihomoConfig != null) {
+                    if (concordConfig != null) {
+                        startupStep = "Не удалось запустить Concord. Проверьте установку модуля и настройки сервера."
+                        val runtime = ConcordRuntime(this@SeverVpnService, false).also { concord = it }
+                        runtime.configure(concordConfig, probeUrl, this@SeverVpnService, coreMemoryMiB)
+                        establishClashTun(concordConfig, runtime::attach)
+                    } else if (mihomoConfig != null) {
                         startupStep = "Не удалось создать VPN-туннель FlClashCore."
                         startMihomo(mihomoConfig)
                     } else {
@@ -196,10 +267,13 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                     ensureActive()
                     upload = 0; download = 0
                     started = SystemClock.elapsedRealtime()
+                    // Positively identify the ordinary transport; unknown profiles don't inherit
+                    // a promise of fail-closed routing from an unrelated backend.
+                    ordinarySessionConnected = ordinaryTransport
                     state = "connected"
                     if (qwdtt) reportQwdttStage("qWDTT: подключение установлено.")
                     initializing = false
-                    foreground("Подключено")
+                    foreground()
                     broadcast()
                     poll = scope.launch {
                         var failures = 0
@@ -207,8 +281,9 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                             delay(1000)
                             if (sidecar?.isAlive == false) { fail("$sidecarLabel завершился. VPN остановлен."); break }
                             try {
-                                if (mihomoActive) {
-                                    val (up, down) = MihomoNative.traffic()
+                                val runtime = concord
+                                if (runtime != null || mihomoActive) {
+                                    val (up, down) = runtime?.totals() ?: MihomoNative.traffic()
                                     upload = up; download = down
                                 } else {
                                     val counters = api("/connections")
@@ -216,10 +291,18 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                                     download = counters.getLong("downloadTotal")
                                 }
                                 failures = 0
+                                if (state == "connected" && mobileOptions.showSpeed && !stopping) {
+                                    val rates = rateMeter.sample(upload, download, SystemClock.elapsedRealtime())
+                                    val label = rates?.label() ?: VpnRates(0, 0).label()
+                                    if (label != lastRateLabel) {
+                                        lastRateLabel = label
+                                        runCatching { foreground(rates = label) }
+                                    }
+                                }
                                 broadcast()
                             } catch (_: Exception) {
                                 if (!isActive) break
-                                if (++failures >= 3) { fail("Connection to native core was lost"); break }
+                                if (++failures >= 3) { fail("Потеряна связь с ядром VPN."); break }
                             }
                             if (state == "connecting" && qwdttRecoveryDeadline != 0L &&
                                 SystemClock.elapsedRealtime() >= qwdttRecoveryDeadline) {
@@ -232,7 +315,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                                     probeConnection()
                                     if (isActive && !stopping && network == currentNetwork && hasCore()) {
                                         qwdttRecoveryDeadline = 0
-                                        state = "connected"; foreground("Подключено"); broadcast()
+                                        state = "connected"; foreground(); broadcast()
                                     }
                                 }
                             }
@@ -242,6 +325,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                     cleanup()
                     throw cancelled
                 } catch (failure: ProbeFailure) { if (!stopping) failLocked(failure.safeMessage) }
+                catch (failure: ConcordProfileIncompatible) { if (!stopping) failLocked(failure.safeMessage) }
                 catch (_: Exception) { if (!stopping) failLocked(startupStep) }
                 catch (_: LinkageError) { if (!stopping) failLocked(startupStep) }
             }
@@ -249,19 +333,31 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         return START_NOT_STICKY // No plaintext config is persisted for automatic restart.
     }
 
-    private fun foreground(label: String) {
-        val text = if (serverName.isBlank()) label else "$label: $serverName"
+    private fun foreground(status: String? = null, rates: String? = null, blocked: Boolean = false) {
+        if (rates == null) { lastRateLabel = null; rateMeter.reset() }
+        val content = vpnNoticeContent(serverName, status, rates)
         val launch = packageManager.getLaunchIntentForPackage(packageName)
         val open = launch?.let { PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) }
-        val stop = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val stop = if (blocked) PendingIntent.getBroadcast(this, 3,
+            Intent(MobileOptionStore.RELEASE_BLOCKER).setPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        else PendingIntent.getService(this, 1, Intent(this, javaClass).setAction("STOP"),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val restore = PendingIntent.getService(this, 2,
             Intent(this, javaClass).setAction(RESTORE_NOTIFICATION),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notice = android.app.Notification.Builder(this, "sever-vpn")
-            .setSmallIcon(android.R.drawable.ic_lock_lock).setContentTitle("Lunaris client").setContentText(text)
-            .setStyle(android.app.Notification.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle(content.title)
+            .apply {
+                content.body?.let { body ->
+                    setContentText(body)
+                    setStyle(android.app.Notification.BigTextStyle().bigText(body))
+                }
+            }
             .setOngoing(true).setOnlyAlertOnce(true).setDeleteIntent(restore)
-            .setContentIntent(open).addAction(android.app.Notification.Action.Builder(null, "Отключить", stop).build())
+            .setContentIntent(open).addAction(android.app.Notification.Action.Builder(null,
+                if (blocked) "Снять блокировку" else "Отключить", stop).build())
             .apply {
                 if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(android.app.Notification.FOREGROUND_SERVICE_IMMEDIATE)
             }.build()
@@ -285,9 +381,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private class ProbeFailure(val safeMessage: String) : Exception()
 
     private fun probeConnection() {
+        val runtime = concord
         if (!verifyConnection) {
             // Still require a responsive core, including after a network change.
-            api("/version")
+            if (runtime != null) runtime.healthy() else api("/version")
             return
         }
         // URL-test dials the selected outbound directly. A SOCKS sidecar can
@@ -299,7 +396,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             parts.size == 4 && parts.all { part -> part.toIntOrNull()?.let { it in 0..255 } == true }
         }
         // A user-supplied literal-IP probe does not need DNS resolution.
-        if (!numericHost) {
+        if (!numericHost && runtime != null) {
+            if (!runCatching { runtime.dnsWorks(host) }.getOrDefault(false))
+                throw ProbeFailure("DNS через VPN не вернул адрес сайта проверки.")
+        } else if (!numericHost) {
             val dns = try {
                 api("/dns/query?type=A&name=" + URLEncoder.encode(host, "UTF-8"))
             } catch (_: Exception) {
@@ -312,7 +412,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             }
         }
         val passed = try {
-            if (mihomoActive) MihomoNative.checkProxy(probeUrl)
+            if (runtime != null) runtime.checkProxy(probeUrl)
+            else if (mihomoActive) MihomoNative.checkProxy(probeUrl)
             else api("/proxies/proxy/delay?timeout=10000&url=" + URLEncoder.encode(probeUrl, "UTF-8")).has("delay")
         } catch (_: Exception) {
             throw ProbeFailure("HTTPS через VPN недоступен. Проверьте сервер и адрес проверки соединения.")
@@ -344,6 +445,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 proxyCore.withLock {
                     try {
                         val doc = JSONObject(document)
+                        androidCoreRoute(doc) // Validate mutually exclusive engine markers before opening any sockets.
+                        readCoreBudget(doc)
                         supervisorScope {
                             withTimeout(if (doc.has("sever_qwdtt")) 130_000 else 26_000) {
                                 val underlying = physicalNetwork()
@@ -352,7 +455,12 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                                     throw ProbeFailure("Не удалось привязать проверку прокси к активной сети")
                                 val mihomo = doc.optJSONObject("sever_mihomo")
                                 check((this@SeverVpnService is MihomoProxyProbeService) == (mihomo != null))
-                                if (mihomo != null) {
+                                val cc = doc.optJSONObject("sever_concord")
+                                check((this@SeverVpnService is ConcordProxyProbeService) == (cc != null))
+                                if (cc != null) {
+                                    val runtime = ConcordRuntime(this@SeverVpnService, true).also { concord = it }
+                                    runtime.configure(cc, url, null, coreMemoryMiB)
+                                } else if (mihomo != null) {
                                     mihomoActive = true
                                     MihomoNative.configure(File(filesDir, "probe-mh"), mihomo, url)
                                     MihomoNative.startProbeListener()
@@ -383,6 +491,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: ProbeFailure) {
+                report(failure.safeMessage)
+            } catch (failure: ConcordProfileIncompatible) {
                 report(failure.safeMessage)
             } catch (_: Exception) {
                 report("Ядро Android не смогло запустить прокси для этого профиля")
@@ -420,10 +530,9 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     }
 
     private suspend fun startXrayBridge(doc: JSONObject) {
-        val config = doc.remove("sever_xray") as? JSONObject ?: return
+        if (androidCoreRoute(doc) != AndroidCoreRoute.XRAY) return
         val port = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
-        config.getJSONArray("inbounds").getJSONObject(0).put("port", port)
-        doc.getJSONArray("outbounds").getJSONObject(0).put("server_port", port)
+        val config = checkNotNull(bindXrayLoopback(doc, port))
         startXray(config.toString(), port)
     }
 
@@ -441,14 +550,16 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
                 val version = ProcessBuilder(executable.absolutePath, "version").redirectErrorStream(true).start()
                 try {
                     check(runInterruptible { version.waitFor(10, TimeUnit.SECONDS) })
-                    check(version.exitValue() == 0 && version.inputStream.bufferedReader().use { it.readText() }.startsWith("Xray 26.11.9 "))
+                    check(version.exitValue() == 0 && version.inputStream.bufferedReader().use { it.readText() }.startsWith("Xray 26.12.22 "))
                     xrayVerified = true
                 } finally {
                     if (version.isAlive) version.destroyForcibly()
                 }
             }
         }
-        val process = start("Xray", ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:"), null)
+        val builder = ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:")
+        coreMemoryMiB?.let { builder.environment()["GOMEMLIMIT"] = "${it}MiB" }
+        val process = start("Xray", builder, null)
         process.outputStream.use { it.write(config.toByteArray(Charsets.UTF_8)) }
         repeat(86) { attempt ->
             if (!process.isAlive) throw IllegalStateException()
@@ -668,11 +779,17 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         else -> null
     }
 
-    private fun hasCore() = command != null || mihomoActive
+    private fun hasCore() = command != null || mihomoActive || concord != null
 
     private fun prepareLibbox() = synchronized(libboxLock) {
         val base = File(filesDir, if (proxyOnly) "probe-sb" else "native-core")
-        if (libboxBase == base && base.isDirectory) return@synchronized
+        if (libboxBase == base && base.isDirectory) {
+            // The Go runtime lives across reconnects. Restore this Android process's original
+            // automatic GC policy when the user switches back from an explicit soft budget.
+            if (libboxHadMemoryBudget && coreMemoryMiB == null) Libbox.reloadSetupOptions(SetupOptions())
+            libboxHadMemoryBudget = coreMemoryMiB != null
+            return@synchronized
+        }
         libboxBase = null
         Seq.setContext(applicationContext)
         base.mkdirs()
@@ -684,8 +801,9 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             logMaxLines = 0
             debug = false
         })
-        check(Libbox.version() == "1.14.4")
+        check(Libbox.version() == "1.14.10")
         libboxBase = base
+        libboxHadMemoryBudget = coreMemoryMiB != null
     }
 
     private fun startSingBox(doc: JSONObject) {
@@ -708,6 +826,10 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         val home = File(filesDir, "mihomo-core")
         mihomoActive = true
         MihomoNative.configure(home, config, probeUrl)
+        establishClashTun(config) { descriptor, addresses, dns -> MihomoNative.attach(this, descriptor, addresses, dns) }
+    }
+
+    private fun establishClashTun(config: JSONObject, attach: (ParcelFileDescriptor, List<String>, String) -> Unit) {
         registerNetwork()
         val dns = "172.19.0.2"
         val addresses = mutableListOf("172.19.0.1/30")
@@ -720,20 +842,38 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             addresses += "fdfe:dcba:9876::1/126"
         }
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
+        MobileOptionStore.applyPackages(builder, mobileOptions, packageName, excludeOwn = false)
         val descriptor = checkNotNull(builder.establish())
         tun = descriptor
-        MihomoNative.attach(this, descriptor, addresses, dns)
+        onRealTunEstablished() // Only after Android has switched to the real interface.
+        attach(descriptor, addresses, dns)
     }
 
     private fun resetCoreNetwork() {
-        if (mihomoActive) MihomoNative.resetNetwork() else command?.resetNetwork()
+        val runtime = concord
+        if (runtime != null) {
+            val dns = network?.let { connectivity.getLinkProperties(it)?.dnsServers }.orEmpty().mapNotNull {
+                it.hostAddress?.let { s -> if (':' in s) "[$s]:53" else "$s:53" }
+            }
+            scope.launch { runCatching { runtime.networkChanged(dns) } }
+        } else if (mihomoActive) MihomoNative.resetNetwork() else command?.resetNetwork()
     }
 
     private fun snapshot(): Bundle = Bundle().apply {
         val status = state
         putString("status", status)
+        putBoolean("can_start", !initializing && !hasCore() && status != "disconnecting")
+        connectionAttempt?.let { putString(MobileConnectionAttempt.EXTRA, it) }
+        // The NOT_VPN request tracks the physical network, including Wi-Fi to Wi-Fi handovers.
+        network?.let { putLong("uplink", it.networkHandle) }
+        putBoolean("failure_guard_active", trafficBlocker != null)
         putInt("site_proxy_port", if (status == "connected") mixedPort else 0)
         putLong("site_proxy_session", if (status == "connected") started else 0L)
+        putString("core", when (this@SeverVpnService) {
+            is ConcordVpnService -> "concord"
+            is MihomoVpnService -> "mihomo"
+            else -> "sing-box"
+        })
         putBoolean("mihomo", this@SeverVpnService is MihomoVpnService)
         error?.let { putString("error", it) }
         putLong("upload", upload); putLong("download", download)
@@ -767,14 +907,70 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     } }
     private suspend fun fail(message: String) { serial.withLock { failLocked(message) } }
+    private fun releaseUserGuard() {
+        scope.launch { serial.withLock {
+            // A stale notification must never stop a subsequent real VPN session.
+            if (state != "error" || tun != null || trafficBlocker == null) return@withLock
+            stopping = true
+            cleanup()
+            state = "disconnected"; error = null; broadcast()
+            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+        } }
+    }
+
+    @Synchronized private fun closeBlocker() {
+        runCatching { trafficBlocker?.close() }
+        trafficBlocker = null; blockerEstablishedAt = -1L
+    }
+    private fun onRealTunEstablished() {
+        val at = SystemClock.elapsedRealtimeNanos()
+        closeBlocker()
+        sendBroadcast(Intent(REPLACED_TUN).setPackage(packageName)
+            .putExtra("owner", javaClass.name).putExtra("elapsed_nanos", at),
+            "$packageName.permission.INTERNAL_TUN")
+    }
+
+    /** Replace the failing interface before letting its core release the old fd.
+     * No reader and no forwarding path: captured IPv4, IPv6 and DNS can only be dropped.
+     * This is intentionally a service-lifetime feature, not Android always-on lockdown. */
+    @Synchronized private fun installBlocker(): Boolean {
+        if (stopping || prepare(this) != null) return false
+        if (trafficBlocker != null && tun == null) return true
+        val builder = Builder().setSession("Lunaris · трафик заблокирован").setMtu(1500)
+            .addAddress("192.0.2.1", 32).addAddress("2001:db8::1", 128)
+            .addRoute("0.0.0.0", 0).addRoute("::", 0)
+            .addDnsServer("192.0.2.2").addDnsServer("2001:db8::2")
+        MobileOptionStore.applyPackages(builder, mobileOptions, packageName, excludeOwn = true)
+        if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
+        val next = builder.establish() ?: return false
+        val previous = trafficBlocker
+        trafficBlocker = next; blockerEstablishedAt = SystemClock.elapsedRealtimeNanos()
+        runCatching { previous?.close() }
+        return true
+    }
+
     private fun failLocked(message: String) {
         initializing = true
-        error = message; state = "error"; broadcast()
-        cleanup()
-        stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+        val requested = shouldArmFailureGuard(mobileOptions.guardOnFailure, ordinarySessionConnected && tun != null,
+            trafficBlocker != null, stopping, proxyOnly)
+        val blocked = requested && runCatching { installBlocker() }.getOrDefault(false)
+        error = when {
+            blocked -> "$message Трафик заблокирован. Переподключитесь или снимите блокировку в уведомлении или настройках."
+            requested -> "$message Защиту от утечки включить не удалось."
+            else -> message
+        }
+        state = "error"; broadcast()
+        cleanup(keepBlocker = blocked)
+        if (blocked) {
+            foreground("Трафик заблокирован", blocked = true)
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+        }
     }
-    private fun cleanup() {
-        stopNotificationRecovery()
+    private fun cleanup(keepBlocker: Boolean = false) {
+        runCatching { wakeLease.stop() }
+        rateMeter.reset(); lastRateLabel = null
+        if (!keepBlocker) { stopNotificationRecovery(); closeBlocker() }
         poll?.cancel(); poll = null
         runCatching { apiConnection?.disconnect() }; apiConnection = null
         if (networkRegistered) runCatching { connectivity.unregisterNetworkCallback(networkCallback) }
@@ -786,6 +982,9 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         command = null
         runCatching { server?.closeService() }
         runCatching { server?.close() }
+        val previousConcord = concord
+        concord = null
+        runCatching { previousConcord?.close() }
         if (mihomoActive) {
             mihomoActive = false
             runCatching { MihomoNative.stop(proxyOnly) }
@@ -816,12 +1015,14 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     private companion object {
         const val NOTIFICATION_ID = 4001
         const val RESTORE_NOTIFICATION = "dev.sever.vpn.RESTORE_NOTIFICATION"
+        const val REPLACED_TUN = "dev.sever.vpn.REPLACED_TUN"
         const val QWDTT_STARTUP_TIMEOUT = 120_000L
         const val QWDTT_ACCOUNT_STARTUP_TIMEOUT = 310_000L
         const val QWDTT_RECOVERY_TIMEOUT = 45_000L
         val proxyCore = Mutex()
         private val libboxLock = Any()
         private var libboxBase: File? = null
+        private var libboxHadMemoryBudget = false
         private val xrayVersionLock = Mutex()
         private var xrayVerified = false
     }
@@ -833,6 +1034,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         main.post { requestStop() }
     }
     override fun onDestroy() {
+        stopping = true
         if (proxyOnly) {
             scope.cancel()
             super.onDestroy()
@@ -841,6 +1043,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         cleanup()
         if (wakeReceiverRegistered) runCatching { unregisterReceiver(wakeReceiver) }
         wakeReceiverRegistered = false
+        if (replacementReceiverRegistered) runCatching { unregisterReceiver(replacementReceiver) }
+        replacementReceiverRegistered = false
         scope.cancel()
         if (state != "error") state = "disconnected"
         broadcast()
@@ -911,7 +1115,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
         val builder = Builder().setSession("Lunaris client").setMtu(options.mtu)
         // Child cores cannot call VpnService.protect themselves. Excluding
         // this app's UID keeps its physical TCP/DNS sockets outside the tunnel.
-        if (sidecar != null) builder.addDisallowedApplication(packageName)
+        MobileOptionStore.applyPackages(builder, mobileOptions, packageName, excludeOwn = sidecar != null)
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
         val addresses4 = options.inet4Address
         var has4 = false
@@ -927,6 +1131,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
             while (dns.hasNext()) builder.addDnsServer(dns.next())
         }
         tun = builder.establish() ?: throw IllegalStateException()
+        onRealTunEstablished()
         return tun!!.fd
     }
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) { interfaceListener = listener; updateInterface() }
@@ -975,6 +1180,7 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     }
     override fun findConnectionOwner(protocol: Int, source: String, sourcePort: Int, dest: String, destPort: Int): ConnectionOwner = throw UnsupportedOperationException()
     override fun underNetworkExtension() = false
+    override fun underAppStore() = false
     override fun includeAllNetworks() = false
     override fun readWIFIState(): WIFIState = Libbox.newWIFIState("", "")
     override fun clearDNSCache() {}
@@ -992,7 +1198,13 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
     override fun tailscaleHostname() = "Lunaris"
     override fun usePlatformBridge() = false
     override fun createBridge(options: BridgeOptions): BridgeSession = throw UnsupportedOperationException()
-    override fun serviceStop() { requestStop() }
+    override fun serviceStop() {
+        if (stopping) return
+        if (proxyOnly || !mobileOptions.guardOnFailure || !ordinarySessionConnected) { requestStop(); return }
+        scope.launch { serial.withLock {
+            if (!stopping && hasCore()) failLocked("Ядро VPN остановилось.")
+        } }
+    }
     override fun serviceReload() { throw UnsupportedOperationException() }
     override fun getSystemProxyStatus() = SystemProxyStatus()
     override fun setSystemProxyEnabled(enabled: Boolean) { throw UnsupportedOperationException() }
@@ -1002,6 +1214,8 @@ open class SeverVpnService(private val proxyOnly: Boolean = false) : VpnService(
 }
 
 /** Separate Go runtime and lifecycle for the FlClash VPN core. */
+class ConcordVpnService : SeverVpnService()
+class ConcordProxyProbeService : SeverVpnService(proxyOnly = true)
 class MihomoVpnService : SeverVpnService()
 class SingBoxProxyProbeService : SeverVpnService(proxyOnly = true)
 class MihomoProxyProbeService : SeverVpnService(proxyOnly = true)

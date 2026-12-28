@@ -1,0 +1,1 @@
+^(?:concord|concord(?:[-+.][^/]*)?\.(?:exe|apk|zip|gz|xz|zst|tgz|aar|bin)|libconcord(?:_(?:tsnet|easytier))?\.so|(?:lib)?concord_(?:tsnet|easytier)\.dll|libcore_jni\.so|flclash[-.][^/]*android[^/]*\.apk)(?:\.part)?$

@@ -46,7 +46,7 @@ class AndroidCore(ObservableCore):
                 password = secrets.token_urlsafe(32)
                 mihomo = build_mihomo_sidecar(profile, settings, password)
                 sidecar = sidecar_outbound(0, password)
-            elif profile.requires_xray:
+            elif settings.core == "sing-box" and profile.requires_xray:
                 # The service reserves/replaces port 0 before starting either core.
                 password = secrets.token_urlsafe(32)
                 xray = build_xray_config(profile, 0, password, settings)

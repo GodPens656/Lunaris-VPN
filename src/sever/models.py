@@ -47,9 +47,14 @@ class Profile:
     @property
     def requires_xray(self) -> bool:
         return self.protocol in {"vless", "trojan"} and (
+            self.needs_xray_transport or "spx" in self.options or "support-x25519mlkem768" in self.options
+        )
+
+    @property
+    def needs_xray_transport(self) -> bool:
+        return (
             self.outbound.get("transport", {}).get("type") == "xhttp"
             or self.requires_xray_grpc
-            or "spx" in self.options or "support-x25519mlkem768" in self.options
             or self.options.get("encryption", "none") != "none"
         )
 
@@ -113,7 +118,7 @@ class Settings:
         import ipaddress
         from urllib.parse import urlsplit
 
-        if self.core not in {"sing-box", "mihomo"}:
+        if self.core not in {"sing-box", "sing-box-only", "mihomo"}:
             raise UserError("Неизвестное ядро подключения.")
         if self.mode not in {"proxy", "tun"}:
             raise UserError("Неизвестный режим подключения.")

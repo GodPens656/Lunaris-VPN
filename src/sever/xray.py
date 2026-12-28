@@ -3,7 +3,7 @@ from copy import deepcopy
 
 from .models import Profile, Settings, UserError
 
-XRAY_VERSION = "26.11.9"
+XRAY_VERSION = "26.12.22"
 
 
 def xray_ech_config(ech: dict) -> str:
@@ -78,10 +78,10 @@ def build_xray_config(profile: Profile, port: int, password: str, settings: Sett
             user["flow"] = outbound["flow"]
         if outbound.get("packet_encoding") == "packetaddr":
             raise UserError("Xray не поддерживает packetEncoding=packetaddr для этого профиля.")
-        proxy_settings = {"vnext": [{"address": outbound["server"], "port": outbound["server_port"], "users": [user]}]}
+        proxy_settings = {"address": outbound["server"], "port": outbound["server_port"], **user}
     elif profile.protocol == "trojan":
-        proxy_settings = {"servers": [{"address": outbound["server"], "port": outbound["server_port"],
-                                       "password": outbound["password"]}]}
+        proxy_settings = {"address": outbound["server"], "port": outbound["server_port"],
+                          "password": outbound["password"]}
     else:
         raise UserError("Мост Xray поддерживает VLESS и Trojan.")
     dns = {"servers": ["tcp+local://" + ("[" + settings.bootstrap_dns + "]" if ":" in settings.bootstrap_dns else settings.bootstrap_dns)],

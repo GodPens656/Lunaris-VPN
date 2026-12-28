@@ -3,10 +3,12 @@ param(
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$Payload,
     [Parameter(Mandatory)][string]$Output,
-    [string]$InnoSetup
+    [string]$InnoSetup,
+    [switch]$Lite
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows_cabinet.ps1')
 if (-not $InnoSetup) {
     $InnoSetup = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     if (-not $InnoSetup) {
@@ -56,13 +58,19 @@ if ([string]::Equals($payloadDir.TrimEnd('\'), $outputDir.TrimEnd('\'), [StringC
 }
 $copy = Join-Path $outputDir 'lunaris-payload.msi'
 Copy-Item -LiteralPath $Payload -Destination $copy -Force
+$scratch = [IO.Directory]::CreateDirectory((Join-Path $outputDir ('cab-' + [guid]::NewGuid().ToString('N')))).FullName
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.OpenDatabase($copy, 1)
 try {
     $upgradeCode = Read-MsiValue $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode'''
     $msiVersion = Read-MsiValue $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion'''
     if ($msiVersion -ne $Version) { throw "Unexpected MSI ProductVersion $msiVersion" }
+    Set-StoredCabinet $installer $database (Get-Item -LiteralPath $Payload).FullName $scratch
     $productCode = [guid]::NewGuid().ToString('B').ToUpperInvariant()
+    # Re-evaluate the desktop shortcut condition on same-package repairs as well as upgrades.
+    $desktop = ' WHERE `Directory_` = ''DesktopFolder'' AND `Condition` = ''JP_INSTALL_DESKTOP_SHORTCUT'''
+    $attributes = [int](Read-MsiValue $database ('SELECT `Attributes` FROM `Component`' + $desktop))
+    Write-MsiValue $database ('UPDATE `Component` SET `Attributes` = ' + ($attributes -bor 64) + $desktop)
     Write-MsiValue $database ('UPDATE `Property` SET `Value` = ''{0}'' WHERE `Property` = ''ProductCode''' -f $productCode)
     $older = [int](Read-MsiValue $database 'SELECT `Attributes` FROM `Upgrade` WHERE `ActionProperty` = ''JP_UPGRADABLE_FOUND''')
     $newer = [int](Read-MsiValue $database 'SELECT `Attributes` FROM `Upgrade` WHERE `ActionProperty` = ''JP_DOWNGRADABLE_FOUND''')
@@ -84,10 +92,11 @@ try {
 } finally {
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    if ([IO.Path]::GetDirectoryName($scratch) -eq $outputDir.TrimEnd('\') -and
+        [IO.Path]::GetFileName($scratch) -match '^cab-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $scratch -Recurse -Force
+    }
 }
 
-$brand = Join-Path $Project 'ui/build/installer-resources/common'
-$script = Join-Path $Project 'installer/lunaris.iss'
-& $InnoSetup "/DReleaseVersion=$Version" "/DReleaseDir=$Output" "/DBrandDir=$brand" "/DPayloadFile=$copy" `
-    "/DPayloadProductCode=$productCode" "/DPayloadUpgradeCode=$upgradeCode" $script
-if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)." }
+& (Join-Path $PSScriptRoot 'compile_windows_setup.ps1') -Project $Project -Version $Version `
+    -Output $outputDir -InnoSetup $InnoSetup -ProductCode $productCode -UpgradeCode $upgradeCode -Lite:$Lite

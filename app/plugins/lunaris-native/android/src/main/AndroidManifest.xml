@@ -1,5 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <permission android:name="${applicationId}.permission.INTERNAL_TUN" android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.permission.INTERNAL_TUN" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -12,6 +21,7 @@
         <receiver android:name="dev.sever.vpn.VkAuthCancelReceiver" android:exported="false" />
         <service android:name="dev.sever.vpn.SingBoxProxyProbeService" android:process=":probe_sing_box" android:exported="false" />
         <service android:name="dev.sever.vpn.MihomoProxyProbeService" android:process=":probe_mihomo" android:exported="false" />
+        <service android:name="dev.sever.vpn.ConcordProxyProbeService" android:process=":probe_concord" android:exported="false" />
         <service android:name="dev.sever.vpn.SeverVpnService"
             android:process=":vpn" android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
@@ -27,6 +37,14 @@
             <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="VPN tunnel using the FlClash core" />
+        </service>
+        <service android:name="dev.sever.vpn.ConcordVpnService"
+            android:process=":vpn_concord" android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse">
+            <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="VPN tunnel using the optional Concord core" />
         </service>
     </application>
 </manifest>

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(lunaris_optional_bridge LANGUAGES C)
+add_library(lunaris_optional_bridge SHARED adapter.c)
+target_compile_features(lunaris_optional_bridge PRIVATE c_std_11)
+target_compile_options(lunaris_optional_bridge PRIVATE -Wall -Wextra -Werror -fvisibility=hidden)
+target_link_options(lunaris_optional_bridge PRIVATE -Wl,-z,relro,-z,now,-z,max-page-size=16384)
+target_link_libraries(lunaris_optional_bridge PRIVATE dl)

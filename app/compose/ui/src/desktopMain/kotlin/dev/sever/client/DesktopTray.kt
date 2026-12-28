@@ -59,7 +59,7 @@ import javax.swing.SwingUtilities
 import kotlinx.serialization.json.JsonObject
 
 internal class DesktopTrayController {
-    internal var trayIcon: TrayIcon? = null
+    internal var trayIcon by mutableStateOf<TrayIcon?>(null)
 
     fun notify(title: String, message: String, error: Boolean = false) {
         val icon = trayIcon ?: return
@@ -149,8 +149,8 @@ internal fun DesktopTray(
                 }
             })
         }
-        controller.trayIcon = trayIcon
-        runCatching { tray?.add(trayIcon) }
+        // Hiding the only window is safe only after the icon was actually installed.
+        controller.trayIcon = tray?.let { systemTray -> runCatching { systemTray.add(trayIcon); trayIcon }.getOrNull() }
         onDispose {
             controller.trayIcon = null
             runCatching { tray?.remove(trayIcon) }

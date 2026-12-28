@@ -1,6 +1,14 @@
+#ifdef LiteEdition
+  #define SetupClientName "Lunaris client Lite"
+  #define ArtifactSuffix "-lite"
+#else
+  #define SetupClientName "Lunaris client"
+  #define ArtifactSuffix ""
+#endif
+
 [Setup]
 AppId=LunarisClient.Setup
-AppName=Lunaris client
+AppName={#SetupClientName}
 AppVersion={#ReleaseVersion}
 AppPublisher=Lunaris VPN
 DefaultDirName={localappdata}\LunarisClient
@@ -22,20 +30,24 @@ WizardImageFile={#BrandDir}\setup-light.png
 WizardImageFileDynamicDark={#BrandDir}\setup-dark.png
 WizardSmallImageFile={#BrandDir}\setup-icon.png
 WizardSmallImageFileDynamicDark={#BrandDir}\setup-icon.png
-Compression=lzma2/fast
+; One LZMA2 stream over the uncompressed cabinet. Keep the dictionary in sync with verify_release_atlas.py.
+Compression=lzma2/max
+LZMADictionarySize=65536
+LZMANumBlockThreads=1
 OutputDir={#ReleaseDir}
-OutputBaseFilename=LunarisClient-{#ReleaseVersion}-windows-x64
+OutputBaseFilename=LunarisClient-{#ReleaseVersion}{#ArtifactSuffix}-windows-x64
 VersionInfoVersion={#ReleaseVersion}
-VersionInfoDescription=Lunaris client Setup
+VersionInfoDescription={#SetupClientName} Setup
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Files]
-Source: "{#PayloadFile}"; DestName: "lunaris-payload.msi"; Flags: dontcopy nocompression
+Source: "{#PayloadFile}"; DestName: "lunaris-payload.msi"; Flags: dontcopy
 
 [Run]
 Filename: "{app}\LunarisClient.exe"; Description: "Открыть Lunaris client"; Flags: nowait postinstall skipifsilent unchecked; Check: CanLaunchApp
+Filename: "{app}\LunarisClient.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: CanLaunchUpdatedApp
 
 [Code]
 const
@@ -55,6 +67,39 @@ var
   HasInstalled: Boolean;
   MigratedState: Boolean;
   MigratedStyle: Boolean;
+  AutoUpdate: Boolean;
+
+function OpenProcess(Access: Cardinal; Inherit: Boolean; ProcessId: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Process: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function WaitForPreviousClient: Boolean;
+var
+  Pid, Attempts: Integer;
+  Handle: THandle;
+begin
+  Result := False;
+  Pid := StrToIntDef(ExpandConstant('{param:LUNARISUPDATEPID|0}'), 0);
+  if Pid <= 0 then Exit;
+  Handle := OpenProcess($00100000, False, Pid);
+  if Handle <> 0 then begin
+    try
+      if WaitForSingleObject(Handle, 60000) <> 0 then Exit;
+    finally
+      CloseHandle(Handle);
+    end;
+  end;
+  for Attempts := 1 to 60 do begin
+    if not CheckForMutexes('Local\SeverVPN') then begin
+      Result := True;
+      Exit;
+    end;
+    Sleep(250);
+  end;
+end;
 
 function EnumRelatedProducts(Code: String; Reserved, Index: Cardinal; Product: String): Cardinal;
   external 'MsiEnumRelatedProductsW@msi.dll stdcall';
@@ -134,9 +179,31 @@ var
   CurrentVersion, SetupVersion: Int64;
 begin
   DetectInstallation;
+  AutoUpdate := ExpandConstant('{param:LUNARISAUTOUPDATE|}') = '1';
   Result := True;
+  if AutoUpdate then begin
+    if (RegisteredApp = '') or not FileExists(AddBackslash(RegisteredApp) + 'LunarisClient.exe') or
+       not StrToVersion(RegisteredVersion, CurrentVersion) or
+       not StrToVersion('{#ReleaseVersion}', SetupVersion) or
+       (ComparePackedVersion(CurrentVersion, SetupVersion) >= 0) then begin
+      MsgBox('Не найдено установленное приложение, которому требуется это обновление. Используйте обычный установщик.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+    if not WaitForPreviousClient then begin
+      MsgBox('Lunaris не завершил работу. Обновление не установлено. Закройте приложение и повторите попытку.', mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+  end else if CheckForMutexes('Local\SeverVPN') then begin
+    Log('Lunaris.Running');
+    SuppressibleMsgBox('Выйдите из Lunaris client через меню в области уведомлений и запустите установку снова.', mbError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
   if StrToVersion(RegisteredVersion, CurrentVersion) and
       StrToVersion('{#ReleaseVersion}', SetupVersion) and (ComparePackedVersion(CurrentVersion, SetupVersion) > 0) then begin
+    Log('Lunaris.Newer');
     SuppressibleMsgBox('Уже установлена более новая версия Lunaris client ' + RegisteredVersion + '.', mbError, MB_OK, IDOK);
     Result := False;
   end;
@@ -188,12 +255,12 @@ var
 begin
   PreviousData := DefaultDataFolder;
   if RegisteredApp <> '' then begin
-    if ExpandConstant('{param:DIR|}') = '' then
+    if AutoUpdate or (ExpandConstant('{param:DIR|}') = '') then
       WizardForm.DirEdit.Text := RegisteredApp;
-    WizardForm.WelcomeLabel1.Caption := 'Обновление Lunaris client';
+    WizardForm.WelcomeLabel1.Caption := 'Обновление {#SetupClientName}';
     WizardForm.WelcomeLabel2.Caption := 'Мастер обновит программу до версии {#ReleaseVersion}. Вы можете проверить, где хранятся ваши подписки и настройки.';
   end else begin
-    WizardForm.WelcomeLabel1.Caption := 'Установка Lunaris client';
+    WizardForm.WelcomeLabel1.Caption := 'Установка {#SetupClientName}';
     WizardForm.WelcomeLabel2.Caption := 'Выберите папки для программы и ваших данных. Мастер проверит, установлена ли уже программа в выбранной папке.';
   end;
   DataPage := CreateInputDirPage(wpSelectDir, 'Папка данных',
@@ -201,7 +268,7 @@ begin
     'При выборе новой папки мастер скопирует туда текущие настройки и подписки.', False, '');
   DataPage.Add('');
   OverrideData := ExpandConstant('{param:DATADIR|}');
-  if OverrideData <> '' then
+  if (OverrideData <> '') and not AutoUpdate then
     DataPage.Values[0] := OverrideData
   else
     DataPage.Values[0] := PreviousData;
@@ -241,8 +308,10 @@ begin
   else if Page = DataPage.ID then
     Problem := CheckDataFolder(NormalizeFolder(WizardDirValue), NormalizeFolder(DataPage.Values[0]));
   Result := Problem = '';
-  if not Result then
+  if not Result then begin
+    Log('Lunaris.Error=' + Problem);
     SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+  end;
 end;
 
 function UpdateReadyMemo(Space, NewLine, UserMemo, DirMemo, TypeMemo, ComponentsMemo, GroupMemo, TasksMemo: String): String;
@@ -284,13 +353,17 @@ begin
     DeleteFile(AddBackslash(DataPath) + 'compose-appearance.json');
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function InstallPayload: String;
 var
-  ProgramPath, DataPath, Arguments, Status, WriteTest: String;
+  ProgramPath, DataPath, Arguments, Status, WriteTest, DesktopShortcut: String;
   ExitCode: Integer;
 begin
   ProgramPath := NormalizeFolder(WizardDirValue);
   DataPath := NormalizeFolder(DataPage.Values[0]);
+  if AutoUpdate then begin
+    ProgramPath := RegisteredApp;
+    DataPath := PreviousData;
+  end;
   Result := CheckProgramFolder(ProgramPath);
   if Result <> '' then Exit;
   Result := CheckDataFolder(ProgramPath, DataPath);
@@ -322,6 +395,7 @@ begin
 
   if InstalledIn(ProgramPath) then Status := 'Обновляем файлы программы…'
   else Status := 'Устанавливаем файлы программы…';
+  Log('Lunaris.Stage=files');
   ProgressPage.SetText(Status, ProgramPath);
   ProgressPage.Show;
   try
@@ -329,6 +403,11 @@ begin
       ExtractTemporaryFile('lunaris-payload.msi');
       Arguments := '/i "' + ExpandConstant('{tmp}\lunaris-payload.msi') +
         '" /qn /norestart INSTALLDIR="' + ProgramPath + '"';
+      { jpackage tests property presence, so a literal 0 would still create the shortcut. }
+      DesktopShortcut := ExpandConstant('{param:DESKTOPSHORTCUT|}');
+      if (DesktopShortcut = '0') or ((DesktopShortcut = '') and (RegisteredApp <> '') and
+          not FileExists(ExpandConstant('{userdesktop}\LunarisClient.lnk'))) then
+        Arguments := Arguments + ' JP_INSTALL_DESKTOP_SHORTCUT=""';
       if ProductState(ProductCode) = InstalledLocally then
         Arguments := Arguments + ' REINSTALL=ALL REINSTALLMODE=vamus'
       else if InstalledIn(ProgramPath) then
@@ -344,6 +423,7 @@ begin
       RollBackCopies(DataPath);
       Exit;
     end;
+    Log('Lunaris.Stage=finish');
     RestartPending := ExitCode = 3010;
     if not RegWriteStringValue(HKCU, DataKey, 'DataDirectory', DataPath) then begin
       RollBackCopies(DataPath);
@@ -354,6 +434,12 @@ begin
   end;
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := InstallPayload;
+  if Result <> '' then Log('Lunaris.Error=' + Result);
+end;
+
 function NeedRestart: Boolean;
 begin
   Result := RestartPending;
@@ -362,4 +448,9 @@ end;
 function CanLaunchApp: Boolean;
 begin
   Result := not RestartPending;
+end;
+
+function CanLaunchUpdatedApp: Boolean;
+begin
+  Result := AutoUpdate and not RestartPending;
 end;

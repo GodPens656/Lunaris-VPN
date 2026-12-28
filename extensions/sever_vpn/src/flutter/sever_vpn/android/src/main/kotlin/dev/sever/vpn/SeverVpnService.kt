@@ -179,7 +179,7 @@ class SeverVpnService : VpnService(), PlatformInterface, CommandServerHandler {
                         logMaxLines = 0 // Do not retain unredacted native core logs.
                         debug = false
                     })
-                    if (Libbox.version() != "1.14.4") throw IllegalStateException()
+                    if (Libbox.version() != "1.14.10") throw IllegalStateException()
                     Libbox.checkConfig(nativeConfig)
                     startupStep = "Не удалось создать Android VPN-туннель. Проверьте разрешение VPN."
                     registerNetwork()
@@ -317,7 +317,7 @@ class SeverVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             version.destroyForcibly()
             throw IllegalStateException()
         }
-        if (version.exitValue() != 0 || !version.inputStream.bufferedReader().use { it.readText() }.startsWith("Xray 26.11.9 "))
+        if (version.exitValue() != 0 || !version.inputStream.bufferedReader().use { it.readText() }.startsWith("Xray 26.12.22 "))
             throw IllegalStateException()
         val process = ProcessBuilder(executable.absolutePath, "run", "-c", "stdin:")
             .redirectErrorStream(true).start()
@@ -344,7 +344,7 @@ class SeverVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             version.destroyForcibly()
             throw ProbeFailure("Ядро Clash (Mihomo) не ответило на проверку версии.")
         }
-        if (version.exitValue() != 0 || !version.inputStream.bufferedReader().use { it.readText() }.startsWith("Mihomo Meta v1.19.34 "))
+        if (version.exitValue() != 0 || !version.inputStream.bufferedReader().use { it.readText() }.startsWith("Mihomo Meta v1.19.36 "))
             throw ProbeFailure("Версия ядра Clash (Mihomo) не соответствует приложению. Переустановите APK.")
         val base = File(filesDir, "mihomo-core")
         if (!base.isDirectory && !base.mkdirs())
@@ -656,6 +656,7 @@ class SeverVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
     override fun findConnectionOwner(protocol: Int, source: String, sourcePort: Int, dest: String, destPort: Int): ConnectionOwner = throw UnsupportedOperationException()
     override fun underNetworkExtension() = false
+    override fun underAppStore() = false
     override fun includeAllNetworks() = false
     override fun readWIFIState(): WIFIState = Libbox.newWIFIState("", "")
     override fun clearDNSCache() {}

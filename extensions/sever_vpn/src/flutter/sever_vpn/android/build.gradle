@@ -64,7 +64,7 @@ tasks.register('verifyLibbox') {
             while ((n = stream.read(buf)) > 0) digest.update(buf, 0, n)
         }
         def actual = digest.digest().encodeHex().toString()
-        if (actual != 'd2685924a657705beda44e94c6dc499e781df1ad20d65474e3591ec2f8b96465') {
+        if (actual != '31151e3600f6a5844d50cde7b8e5c0b45a45aa0cb4592532898f23f76b0b2326') {
             throw new GradleException('libbox.aar SHA-256 mismatch. Use the pinned release asset.')
         }
     }
@@ -72,8 +72,8 @@ tasks.register('verifyLibbox') {
 tasks.register('verifyXray') {
     doLast {
         def expected = [
-            'arm64-v8a': 'dbfe83c136ebb58635f5ad4e21d1df077473aa6fc4bfa1b7ee193516d0af8255',
-            'x86_64': '63ba44d391e1bfd4061fad9584ed171671b5928b91128001bf4921e8cb9b46aa'
+            'arm64-v8a': 'd52e809bb9371a3a98902352c46f39f8d13fd13a1610bf583633da4cc044a523',
+            'x86_64': '34c7aec256ba06c36b93e8fe7e251acf2da7de95ffdeb7f04bb2683bad1e6a88'
         ]
         expected.each { abi, checksum ->
             def binary = file("src/main/jniLibs/${abi}/libxray.so")
@@ -91,9 +91,9 @@ tasks.register('verifyXray') {
 tasks.register('verifyMihomo') {
     doLast {
         def expected = [
-            'arm64-v8a': '1369bebba2b7a6fe971fe6ece0cb5aa18c81e49c89dd8340f43e5e7583d3da36',
-            'x86_64': '070332fedbc1268df6f1d6f329a072b14b1ba8b102cd45465c3681bd12682fed',
-            'armeabi-v7a': '5047466f174206ef718a505f09652ca8f17c1f126c4a60639dc1208be990c58d'
+            'arm64-v8a': 'c6ed981640f62fe43befc6c455558c1b594869ee152199764465ef9b660f0f40',
+            'x86_64': '96f027fccdbd5e53f00b124a4f177b4547f7204cc0f8806628225aa935be83eb',
+            'armeabi-v7a': '91a26b797fbb54c9a9734f3e0eb3b2ff6e5f68232dcf1758753b400630a86a2b'
         ]
         expected.each { abi, checksum ->
             def binary = file("src/main/jniLibs/${abi}/libmihomo.so")

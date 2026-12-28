@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -31,19 +32,33 @@ import kotlinx.serialization.json.JsonPrimitive
 
 internal fun LazyListScope.settings(
     model: LunarisModel, state: JsonObject, platform: AppPlatform, now: () -> Long, openAppearance: () -> Unit,
-    openTutorial: (() -> Unit)?,
+    openTutorial: (() -> Unit)?, requestReset: () -> Unit, openReserve: () -> Unit,
+    query: String = "", changeQuery: (String) -> Unit = {},
 ) {
-    item("appearance") {
-        SettingsPanel("Кастомизация", Glyph.Moon, "Тема, обои, шрифт и навигация", openAppearance, Glyph.Arrow)
+    val searching = settingSearchActive(query)
+    val matches = findSettingEntries(query, platform.desktop, platform.mobileVpnControls != null, openTutorial != null)
+    fun visible(id: String) = !searching || matches.any { it.section == id }
+    fun hits(id: String) = matches.filter { it.section == id }
+    // Give saved form drafts (including offscreen fields) a fresh identity after a successful reset.
+    fun settingItem(id: String, body: @Composable LazyItemScope.() -> Unit) {
+        if (visible(id) && (id != "settings-note" || !searching))
+            item(key = "settings:${model.settingsGeneration}:$id", content = body)
     }
-    if (openTutorial != null) item("tutorial") {
+    // Search shares the first item's stable key so existing list navigation remains valid.
+    item(key = "settings:${model.settingsGeneration}:appearance") {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SettingsSearchHeader(query, changeQuery, matches)
+            if (visible("appearance"))
+                SettingsPanel("Оформление", Glyph.Moon, "Тема, обои, шрифт и навигация", openAppearance, Glyph.Arrow)
+        }
+    }
+    if (openTutorial != null) settingItem("tutorial") {
         SettingsPanel("Обучение", Glyph.Globe, "Как добавить сервер и подключиться к VPN", openTutorial, Glyph.Arrow)
     }
-    item("connection") {
-        SettingsSection("Подключение", Glyph.Shield, "Ядро, IPv6 и проверка соединения") {
+    settingItem("connection") {
+        SettingsSection(query, hits("connection"), "Подключение", Glyph.Shield, "Ядро, IPv6 и проверка соединения") {
             if (platform.desktop) SettingPicker(model, "Режим", "mode", connectionModes)
-            val cores = listOf("sing-box" to "sing-box / Xray", "mihomo" to "Mihomo")
-            SettingPicker(model, "Ядро", "core", if (platform.desktop) cores + ("xray" to "Xray") else cores)
+            SettingsTarget("core") { ConnectionCorePicker(model, state) }
             SettingPicker(model, "Тип подключения qWDTT", "qwdtt_mode",
                 listOf("auto" to "Автоматически", "wg" to "WG · WireGuard", "raw" to "Raw"))
             SettingPicker(model, "Маскировка qWDTT · VK Teams", "qwdtt_teams_obfs",
@@ -55,9 +70,20 @@ internal fun LazyListScope.settings(
             }
             Toggle(model, "Поддержка IPv6", "ipv6")
             Toggle(model, "Проверять HTTPS при подключении", "verify_connection")
-            ProbeMethodPicker(model, "Метод проверки серверов",
-                enabled = !state.flag("auto_selecting") || state.text("status") != "connecting", showHelp = true)
+            SettingsTarget("probe-method") {
+                ProbeMethodPicker(model, "Метод проверки серверов",
+                    enabled = !state.flag("auto_selecting") || state.text("status") != "connecting", showHelp = true)
+            }
             TextSetting(model, "Адрес проверки HTTPS", "probe_url")
+            Toggle(model, "Пинг при запуске", "ping_on_start")
+            Caption("Один раз проверяет обычные VPN-серверы выбранным методом после обновления подписок. Не подключает VPN. Без сети проверка пропускается.")
+            SettingPicker(model, "Расход памяти ядра", "core_memory", listOf(
+                "system" to "Автоматически", "balanced" to "Сбалансированный · 128 МиБ", "low" to "Экономный · 64 МиБ"))
+            Caption(if (platform.desktop)
+                "Мягкий ориентир для каждого основного Go-ядра, а не предел памяти приложения. Действует при следующем подключении. Экономный режим проверяет серверы при запуске по одному."
+                else "Ориентир для sing-box и отдельного процесса Xray, не предел всего приложения. Встроенный Mihomo не поддерживает этот лимит. При меньшем бюджете одновременно проверяется меньше серверов.")
+            if (model.settings.text("core") == "concord" && !model.settings.flag("automatic_core"))
+                Caption("Concord написан на Rust: ограничение памяти для Go-ядер к нему не применяется.")
             if (platform.desktop) {
                 TextSetting(model, "Путь к sing-box (необязательно)", "core_path")
                 TextSetting(model, "Путь к Mihomo (необязательно)", "mihomo_path")
@@ -65,26 +91,50 @@ internal fun LazyListScope.settings(
             }
         }
     }
-    item("routing") {
-        SettingsSection("Маршрутизация", Glyph.Routing, "Домены, которые открываются без VPN") {
-            Toggle(model, "Напрямую для доменов .ru, .su и .рф", "bypass_russian_domains")
-            var entry by rememberSaveable { mutableStateOf(model.settings.strings("bypass_domains").joinToString("\n")) }
-            Caption("Свои домены в обход VPN")
-            ChromeField(entry, {
-                entry = it
-                model.save("bypass_domains", strings(it.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()), true)
-            }, "example.com\nпример.рф", minLines = 5, maxLines = 7, invalid = "bypass_domains" in model.settingsErrors)
-            Caption(model.settingsErrors["bypass_domains"]
-                ?: "По одному домену на строку, без https:// и путей. Домен и его поддомены будут открываться напрямую.")
+    settingItem("profile_transport") {
+        SettingsSection(query, hits("profile_transport"), "Транспорт сервера", Glyph.Servers, "Фрагментация TLS и мультиплексирование") {
+            ProfileTransportEditor(model, state)
         }
     }
-    item("servers") {
-        SettingsSection("Серверы", Glyph.Servers, "Автоподбор, сортировка и исключения") {
+    settingItem("routing") {
+        SettingsSection(query, hits("routing"), "Маршрутизация", Glyph.Routing, "Домены, которые открываются без VPN") {
+            Toggle(model, "Напрямую для доменов .ru, .su и .рф", "bypass_russian_domains")
+            SettingsTarget("bypass_domains") {
+                var entry by rememberSaveable { mutableStateOf(model.settings.strings("bypass_domains").joinToString("\n")) }
+                Caption("Свои домены в обход VPN")
+                ChromeField(entry, {
+                    entry = it
+                    model.save("bypass_domains", strings(it.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()), true)
+                }, "example.com\nпример.рф", minLines = 5, maxLines = 7, invalid = "bypass_domains" in model.settingsErrors)
+                Caption(model.settingsErrors["bypass_domains"]
+                    ?: "По одному домену на строку, без https:// и путей. Домен и его поддомены будут открываться напрямую.")
+            }
+        }
+    }
+    if (platform.desktop) settingItem("desktop-app-exclusions") {
+        SettingsSection(query, hits("desktop-app-exclusions"), "Приложения и защита", Glyph.Shield, "Исключения программ для TUN на Windows") {
+            SettingsTarget("windows-apps") { WindowsAppExclusions(model, platform, state.text("status") in listOf("connected", "connecting")) }
+        }
+    }
+    platform.mobileVpnControls?.let { mobile ->
+        settingItem("mobile-vpn") {
+            SettingsSection(query, hits("mobile-vpn"), "VPN на Android", Glyph.Shield, "Уведомление, батарея и защита трафика") {
+                MobileVpnSettingsPanel(mobile)
+            }
+        }
+    }
+    settingItem("servers") {
+        SettingsSection(query, hits("servers"), "Серверы", Glyph.Servers, "Автоподбор, резерв и исключения") {
             Toggle(model, "Автоподбор VPN-сервера", "auto_server")
             Toggle(model, "Не сменять автовыбранный сервер, если он работает", "keep_working_auto_server")
+            Toggle(model, "Подбирать сервер заново при смене сети", "auto_server_on_network_change")
+            if (model.settings.flag("auto_server_on_network_change")) {
+                Caption("В новой сети автоподбор снова проверит основные серверы выбранного источника, даже если текущий работает.")
+            }
             TextSetting(model, "Интервал автоподбора, минуты", "auto_server_minutes", numeric = true,
                 help = "Как часто проверять серверы выбранного источника при включённом автоподборе. От 1 до 10 080 минут.")
             Toggle(model, "Автосортировка по пингу", "auto_sort_ping")
+            SettingsTarget("server-reserve") { ReserveSettingsEntry(state, openReserve) }
             val sourceNames = state.objects("subscriptions").associate { it.text("id") to it.text("name") }
             Exclusions(model, "Исключения автоподбора", "server_exclusions", state.objects("profiles").map {
                 it.text("key").orEmpty() to (it.text("name").orEmpty() + " · " + (sourceNames[it.text("source_id")] ?: "Вручную"))
@@ -93,14 +143,14 @@ internal fun LazyListScope.settings(
             }
         }
     }
-    if (platform.desktop) item("tray") {
-        SettingsSection("Окно и трей", Glyph.Tray, "Сворачивание и закрытие окна") {
+    if (platform.desktop) settingItem("tray") {
+        SettingsSection(query, hits("tray"), "Окно и трей", Glyph.Tray, "Сворачивание и закрытие окна") {
             Toggle(model, "Сворачивать в трей", "minimize_to_tray")
             Toggle(model, "Оставлять в трее при закрытии окна", "close_to_tray")
         }
     }
-    item("dns") {
-        SettingsSection("DNS", Glyph.Globe, "Выбор сервиса, протокол и Bootstrap DNS") {
+    settingItem("dns") {
+        SettingsSection(query, hits("dns"), "DNS", Glyph.Globe, "Выбор сервиса, протокол и Bootstrap DNS") {
             val cloudflare = model.settings.flag("cloudflare_dns")
             val automatic = model.settings.flag("auto_dns")
             val presets = state.objects("dns_presets").filter { cloudflare || it.text("id") != "cloudflare" }.map { entry ->
@@ -112,7 +162,7 @@ internal fun LazyListScope.settings(
             var custom by remember { mutableStateOf(false) }
             val preset = presets.firstOrNull { preset -> keys.all { model.settings.text(it) == preset.text(it) } }
             Toggle(model, "Включить Cloudflare DNS", "cloudflare_dns")
-            Toggle(model, "Автоподбор DNS", "auto_dns")
+            SettingsTarget("dns-selection") { Toggle(model, "Автоподбор DNS", "auto_dns") }
             state.text("active_dns")?.let { active ->
                 val label = state.objects("dns_presets").find { it.text("id") == active }?.text("label")
                 Caption("DNS текущего сеанса · ${label ?: active}")
@@ -142,30 +192,60 @@ internal fun LazyListScope.settings(
                 presets.filterNot { it.flag("manual_only") }.map { it.text("id").orEmpty() to it.text("label").orEmpty() })
         }
     }
-    item("subscription-updates") {
-        SettingsSection("Обновление подписок", Glyph.Link, "При запуске и по расписанию") {
+    settingItem("subscription-updates") {
+        SettingsSection(query, hits("subscription-updates"), "Обновление подписок", Glyph.Link, "При запуске и по расписанию") {
+            Toggle(model, "Отправлять HWID", "send_hwid")
+            Caption("Случайный стабильный ID установки, отдельный для каждого адреса провайдера, и модель устройства. Передаются только при загрузке HTTPS-подписок. Серийный номер, имя компьютера и другие личные данные не отправляются. Некоторые подписки требуют HWID. При отключении оба параметра не отправляются со следующего обновления.")
+            SettingsTarget("subscription-replace") { SubscriptionReplaceSettingsEntry(state, model) }
             Toggle(model, "Обновлять подписки при запуске", "update_on_start")
             TextSetting(model, "Интервал обновления подписок, минуты", "update_minutes", numeric = true,
                 help = "0 отключает автоматическое обновление.")
         }
     }
-    item("app-updates") {
-        SettingsSection("Обновление приложения", Glyph.Refresh, "Версия " + state.text("version").orEmpty()) {
-            ChromeButton(if (model.updateChecking) "Проверяем…" else "Проверить обновление",
-                { model.checkUpdates(true, now()) }, enabled = !model.updateChecking)
+    settingItem("app-updates") {
+        SettingsSection(query, hits("app-updates"), "Обновление приложения", Glyph.Refresh, "Версия " + state.text("version").orEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsTarget("app-update") {
+                    ChromeButton(if (model.updateChecking) "Проверяем…" else "Проверить обновление",
+                        { model.checkUpdates(true, now()) }, enabled = !model.updateChecking)
+                }
+                SettingsTarget("core-versions") {
+                    ChromeButton("Проверить версии ядер", model::openCoreVersions,
+                        glyph = Glyph.Refresh, enabled = !model.resetPending)
+                }
+            }
         }
     }
-    item("settings-note") { Caption("Настройки сохраняются автоматически.", Modifier.padding(top = 5.dp)) }
+    settingItem("reset-settings") {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            ChromeButton("Сбросить настройки по умолчанию", requestReset, glyph = Glyph.Refresh,
+                enabled = model.canResetSettings)
+            if (!model.canResetSettings && !model.resetPending) Caption(resetUnavailableHint)
+        }
+    }
+    settingItem("settings-note") { Caption("Настройки сохраняются автоматически.", Modifier.padding(top = 5.dp)) }
 }
 
 @Composable
-private fun SettingsSection(title: String, glyph: Glyph, summary: String, content: @Composable ColumnScope.() -> Unit) {
-    var open by rememberSaveable { mutableStateOf(false) }
+private fun SettingsSection(query: String, matches: List<SettingSearchEntry>, title: String, glyph: Glyph, summary: String,
+    content: @Composable ColumnScope.() -> Unit) {
+    var ordinaryOpen by rememberSaveable { mutableStateOf(false) }
+    var searchOpen by remember(query) { mutableStateOf(true) }
+    val searching = settingSearchActive(query)
+    val open = if (searching) searchOpen else ordinaryOpen
+    val navigation = remember { SettingsSearchNavigation() }
     val angle by animateFloatAsState(if (open) 180f else 0f, tween(190))
-    SettingsPanel(title, glyph, summary, { open = !open }, Glyph.Chevron, angle, open) {
+    SettingsPanel(title, glyph, summary, {
+        if (searching) searchOpen = !searchOpen else ordinaryOpen = !ordinaryOpen
+    }, Glyph.Chevron, angle, open) {
         AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-            Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+            CompositionLocalProvider(LocalSettingsSearchNavigation provides navigation.takeIf { searching }) {
+                Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (searching) SettingsMatchLinks(matches, navigation)
+                    content()
+                }
+            }
         }
     }
 }
@@ -200,12 +280,12 @@ private fun SettingsPanel(title: String, glyph: Glyph, summary: String, action: 
 
 @Composable
 private fun SettingPicker(model: LunarisModel, label: String, key: String,
-    options: List<Pair<String, String>>, enabled: Boolean = true) {
+    options: List<Pair<String, String>>, enabled: Boolean = true) = SettingsTarget(key) {
     Picker(label, model.settings.text(key).orEmpty(), options, enabled = enabled) { model.save(key, JsonPrimitive(it)) }
 }
 
 @Composable
-private fun Toggle(model: LunarisModel, label: String, key: String, enabled: Boolean = true) {
+private fun Toggle(model: LunarisModel, label: String, key: String, enabled: Boolean = true) = SettingsTarget(key) {
     val checked = model.settings.flag(key)
     Row(Modifier.fillMaxWidth().chromeToggle(checked, enabled = enabled) { model.save(key, JsonPrimitive(it)) }
         .heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -215,7 +295,7 @@ private fun Toggle(model: LunarisModel, label: String, key: String, enabled: Boo
 }
 
 @Composable
-private fun TextSetting(model: LunarisModel, label: String, key: String, numeric: Boolean = false, help: String? = null) {
+private fun TextSetting(model: LunarisModel, label: String, key: String, numeric: Boolean = false, help: String? = null) = SettingsTarget(key) {
     var invalidNumber by remember(key) { mutableStateOf<String?>(null) }
     val value = invalidNumber ?: model.settings.text(key).orEmpty()
     val error = if (invalidNumber != null) "Введите целое число." else model.settingsErrors[key]
@@ -233,15 +313,24 @@ private fun TextSetting(model: LunarisModel, label: String, key: String, numeric
 private fun Exclusions(
     model: LunarisModel, label: String, key: String, options: List<Pair<String, String>>,
     nameContent: @Composable (String, Modifier) -> Unit = { name, modifier -> Text(name, modifier) },
-) {
+) = SettingsTarget(key) {
     val selected = model.settings.strings(key).filter { id -> key != "dns_exclusions" || options.any { it.first == id } }
+    fun change(id: String, exclude: Boolean) {
+        if (key == "server_exclusions") {
+            // Operate on this row only: subscription refresh can add other excluded servers meanwhile.
+            model.command("set_server_exclusion", json("key" to JsonPrimitive(id), "excluded" to JsonPrimitive(exclude)))
+        } else {
+            val current = model.settings.strings(key)
+            model.save(key, strings(if (exclude) (current + id).distinct() else current - id))
+        }
+    }
     Picker(label, "", options.filterNot { it.first in selected }, optionContent = { nameContent(it, Modifier) }) {
-        model.save(key, strings((model.settings.strings(key) + it).distinct()))
+        change(it, true)
     }
     selected.forEach { id ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             nameContent(options.firstOrNull { it.first == id }?.second ?: "Нет в текущем списке", Modifier.weight(1f))
-            TextButton(onClick = { model.save(key, strings(model.settings.strings(key) - id)) }) { Text("Убрать") }
+            TextButton(onClick = { change(id, false) }) { Text("Убрать") }
         }
     }
 }

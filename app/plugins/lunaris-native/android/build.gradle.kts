@@ -6,6 +6,13 @@ plugins {
 android {
     namespace = "dev.sever.vpn"
     compileSdk = 36
+    ndkVersion = "28.2.13676358"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/concord/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
     defaultConfig {
         minSdk = 26
         ndk { abiFilters += listOf("arm64-v8a") }

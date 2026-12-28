@@ -8,12 +8,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// One source directory for both Android and desktop. No generated files in the
+// checkout: switching editions invalidates Kotlin inputs even in a reused build dir.
+val lunarisEdition = providers.gradleProperty("lunaris.edition").orElse("standard").get()
+require(lunarisEdition in setOf("standard", "lite")) { "Unknown lunaris.edition: $lunarisEdition" }
+
 kotlin {
     jvmToolchain(17)
     androidTarget()
     jvm("desktop")
 
     sourceSets {
+        commonMain.get().kotlin.srcDir("src/editions/$lunarisEdition/kotlin")
         commonMain.dependencies {
             implementation(compose.runtime)
             implementation(compose.foundation)
@@ -24,7 +30,10 @@ kotlin {
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
         }
         commonTest.dependencies { implementation(kotlin("test")) }
-        val jvmMain by creating { dependsOn(commonMain.get()) }
+        val jvmMain by creating {
+            dependsOn(commonMain.get())
+            dependencies { implementation("com.google.zxing:core:3.5.3") }
+        }
         androidMain.get().dependsOn(jvmMain)
         // Authoring sources are available only on the test classpath, never in the app.
         val desktopTest by getting {

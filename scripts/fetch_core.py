@@ -1,4 +1,4 @@
-"""Download exact release assets and verify pinned SHA-256. No Go SDK required."""
+"""Download verified releases or build the pinned FlClash adapter with Go."""
 import argparse
 import hashlib
 import gzip
@@ -6,33 +6,31 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import tempfile
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SING_BOX_VERSION = "1.14.4"
+SING_BOX_VERSION = "1.14.11"
+LIBBOX_VERSION = "1.14.10"
 SING_BOX_WINDOWS = f"sing-box-{SING_BOX_VERSION}-windows-amd64"
 ASSETS = {
     "windows": {
         "url": f"https://github.com/SagerNet/sing-box/releases/download/v{SING_BOX_VERSION}/{SING_BOX_WINDOWS}.zip",
-        "sha256": "99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df",
+        "sha256": "8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405",
     },
     "android": {
-        "url": f"https://github.com/singbox-android/libbox/releases/download/{SING_BOX_VERSION}/libbox.aar",
-        "sha256": "d2685924a657705beda44e94c6dc499e781df1ad20d65474e3591ec2f8b96465",
+        "url": f"https://github.com/singbox-android/libbox/releases/download/{LIBBOX_VERSION}/libbox.aar",
+        "sha256": "31151e3600f6a5844d50cde7b8e5c0b45a45aa0cb4592532898f23f76b0b2326",
     },
 }
 WINDOWS_FILES = {
-    "sing-box.exe": "8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9",
-    "libcronet.dll": "3217c6260fbca5f16072e0b79735742f40109a63bb0ff88fd6b96dd6b54a2928",
+    "sing-box.exe": "221a7ecb4e3caa723f77976ed4e085d625f54d776d1425492aeef4a90cb814d6",
+    "libcronet.dll": "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2",
 }
-XRAY_VERSION = "26.11.9"
-MIHOMO_VERSION = "1.19.34"
-FLCLASH_VERSION = "0.9.4"
-FLCLASH_WINDOWS_ARCHIVE = f"FlClash-{FLCLASH_VERSION}-windows-amd64-portable.zip"
-FLCLASH_WINDOWS_SHA256 = "8fab8ab4edead33a6c6d4f249fd90a287acbf66a99cc5bd207fcfc034f3b1224"
-FLCLASH_CORE_SHA256 = "866ee89af2ea5c47f228dc3f2f5b876439270d2997928b9b5cfcb560d109b36f"
+XRAY_VERSION = "26.12.22"
+MIHOMO_VERSION = "1.19.36"
 ZAPRET_VERSION = "2.0.0"
 ZAPRET_RELEASE = f"https://github.com/Flowseal/zapret-discord-youtube/releases/download/{ZAPRET_VERSION}"
 ZAPRET_ARCHIVE = f"zapret-discord-youtube-{ZAPRET_VERSION}"
@@ -55,21 +53,21 @@ WINTUN_SHA256 = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafc
 WINTUN_LICENSE_SHA256 = "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2"
 MIHOMO_ASSET = {
     "url": f"https://github.com/MetaCubeX/mihomo/releases/download/v{MIHOMO_VERSION}/mihomo-windows-amd64-compatible-v{MIHOMO_VERSION}.zip",
-    "sha256": "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+    "sha256": "db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609",
     "member": "mihomo-windows-amd64-compatible.exe",
-    "binary_sha256": "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147",
+    "binary_sha256": "b52a72e207ada0074425e75e7bdf8c0cfdf30d5db507a6d9bc52acd7efa1a74b",
     "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
 }
 MIHOMO_ANDROID = [
-    ("arm64-v8", "arm64-v8a", "48a71fc6a68e2909587176e0ab7185d8f2fac298fa96ccdacf30ea86ab2359b5", "1369bebba2b7a6fe971fe6ece0cb5aa18c81e49c89dd8340f43e5e7583d3da36"),
-    ("amd64", "x86_64", "99ce9a0226e12c718e749436d7ae0f35300b6e19f757edd09994efd1eab5d2ff", "070332fedbc1268df6f1d6f329a072b14b1ba8b102cd45465c3681bd12682fed"),
-    ("armv7", "armeabi-v7a", "a4959825f5af98f5a60c7b6ab0d23e766d647d17795315e3ac57b5b5bed918e7", "5047466f174206ef718a505f09652ca8f17c1f126c4a60639dc1208be990c58d"),
+    ("arm64-v8", "arm64-v8a", "940699606b2e00110db6190615cac44201b7bc58ad3dac9bf5e0466a112782e2", "c6ed981640f62fe43befc6c455558c1b594869ee152199764465ef9b660f0f40"),
+    ("amd64", "x86_64", "1a3e608c47c40f4051d5b614c4f678ff12b4b79a00c80c2269eefcb3e75bcf10", "96f027fccdbd5e53f00b124a4f177b4547f7204cc0f8806628225aa935be83eb"),
+    ("armv7", "armeabi-v7a", "ed1c3b6199142379de0826dd1b9e2c275662fe5b0769a261370bcd24ffa335a3", "91a26b797fbb54c9a9734f3e0eb3b2ff6e5f68232dcf1758753b400630a86a2b"),
 ]
 XRAY_ASSETS = {
-    "windows": [("Xray-windows-64.zip", "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d", "xray.exe", "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185", "")],
+    "windows": [("Xray-windows-64.zip", "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d", "xray.exe", "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb", "")],
     "android": [
-        ("Xray-android-arm64-v8a.zip", "edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b", "xray", "dbfe83c136ebb58635f5ad4e21d1df077473aa6fc4bfa1b7ee193516d0af8255", "arm64-v8a"),
-        ("Xray-android-amd64.zip", "48c266cdb9660dade968814e2f91d84e6aff534b7c3762ca3e385fb8aa475bd8", "xray", "63ba44d391e1bfd4061fad9584ed171671b5928b91128001bf4921e8cb9b46aa", "x86_64"),
+        ("Xray-android-arm64-v8a.zip", "ba5dd0993cb79f43f061cdc786d1b01bd7476782696d787b4e43388daf129373", "xray", "d52e809bb9371a3a98902352c46f39f8d13fd13a1610bf583633da4cc044a523", "arm64-v8a"),
+        ("Xray-android-amd64.zip", "f64de50be70dbb916ffc1f780e1e69f633026be41939856c6e06039c8bc1d9c3", "xray", "34c7aec256ba06c36b93e8fe7e251acf2da7de95ffdeb7f04bb2683bad1e6a88", "x86_64"),
     ],
 }
 
@@ -173,39 +171,41 @@ def install_zapret_windows():
 
 
 def install_flclash_windows():
-    destination = ROOT / "assets/core"
-    if cached_files(destination, {"FlClashCore.exe": FLCLASH_CORE_SHA256}):
-        print(f"Cached FlClashCore {FLCLASH_VERSION} for Windows, SHA-256 verified")
+    if __package__:
+        from .build_flclash_android import build
+    else:
+        from build_flclash_android import build
+    build()
+
+
+def sync_android_asset(relative, checksum):
+    """Compose builds read the plugin directory even when Tauri staging never ran."""
+    source = ROOT / "extensions/sever_vpn/src/flutter/sever_vpn/android" / relative
+    target = ROOT / "app/plugins/lunaris-native/android" / relative
+    if cached_files(target.parent, {target.name: checksum}):
         return
-    cache = ROOT / "build/core-downloads"
-    artifact = cache / FLCLASH_WINDOWS_ARCHIVE
-    if not cached_files(cache, {artifact.name: FLCLASH_WINDOWS_SHA256}):
-        url = f"https://github.com/chen08209/FlClash/releases/download/v{FLCLASH_VERSION}/{artifact.name}"
-        download_verified(url, artifact, FLCLASH_WINDOWS_SHA256)
-    destination.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(artifact) as archive:
-        member, = [name for name in archive.namelist() if Path(name).name == "FlClashCore.exe"]
-        manifest_path = str(Path(member).with_name("manifest.json").as_posix())
-        manifest = json.loads(archive.read(manifest_path))
-        binary = archive.read(member)
-        if hashlib.sha256(binary).hexdigest() != FLCLASH_CORE_SHA256 or manifest["coreSha256"] != FLCLASH_CORE_SHA256:
-            raise RuntimeError("FlClashCore executable does not match the release manifest")
-        temporary = destination / "FlClashCore.exe.download"
-        try:
-            temporary.write_bytes(binary)
-            temporary.replace(destination / "FlClashCore.exe")
-        finally:
-            temporary.unlink(missing_ok=True)
-    print(f"Installed FlClashCore {FLCLASH_VERSION} for Windows, SHA-256 verified")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
+        temporary = Path(output.name)
+    try:
+        shutil.copyfile(source, temporary)
+        if not cached_files(target.parent, {temporary.name: checksum}):
+            raise RuntimeError(f"Android SHA-256 mismatch for {relative}")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def install(platform: str):
     info = ASSETS[platform]
+    version = SING_BOX_VERSION if platform == "windows" else LIBBOX_VERSION
     target = ROOT / "assets/core" if platform == "windows" else ROOT / "extensions/sever_vpn/src/flutter/sever_vpn/android/libs"
     target.mkdir(parents=True, exist_ok=True)
     cached = WINDOWS_FILES if platform == "windows" else {"libbox.aar": info["sha256"]}
     if cached_files(target, cached) and (ROOT / "assets/licenses/sing-box-LICENSE").is_file():
-        print(f"Cached sing-box {SING_BOX_VERSION} for {platform}, SHA-256 verified")
+        if platform == "android":
+            sync_android_asset("libs/libbox.aar", info["sha256"])
+        print(f"Cached sing-box {version} for {platform}, SHA-256 verified")
         return
     path = target / ("core-download.zip" if platform == "windows" else "libbox.aar.download")
     request = urllib.request.Request(info["url"], headers={"User-Agent": "LunarisVPN-build/0.1"})
@@ -237,7 +237,8 @@ def install(platform: str):
             if not required.issubset(archive.namelist()):
                 raise RuntimeError("AAR does not contain the required ABI or Java API")
         path.replace(target / "libbox.aar")
-    print(f"Installed sing-box {SING_BOX_VERSION} for {platform}, SHA-256 verified")
+        sync_android_asset("libs/libbox.aar", info["sha256"])
+    print(f"Installed sing-box {version} for {platform}, SHA-256 verified")
 
 
 def install_xray(platform: str):
@@ -251,6 +252,8 @@ def install_xray(platform: str):
             files["wintun.dll"] = WINTUN_SHA256
         if (cached_files(target, files) and (notices / "xray-LICENSE").is_file()
                 and (platform != "windows" or cached_files(notices, {"wintun-LICENSE": WINTUN_LICENSE_SHA256}))):
+            if platform == "android":
+                sync_android_asset(f"src/main/jniLibs/{abi}/{binary}", binary_checksum)
             print(f"Cached Xray {XRAY_VERSION} for {platform} {abi}, SHA-256 verified")
             continue
         cache = ROOT / "build/core-downloads"
@@ -274,6 +277,8 @@ def install_xray(platform: str):
             (target / binary).write_bytes(data)
             notices.mkdir(parents=True, exist_ok=True)
             (notices / "xray-LICENSE").write_bytes(archive.read("LICENSE"))
+        if platform == "android":
+            sync_android_asset(f"src/main/jniLibs/{abi}/{binary}", binary_checksum)
         print(f"Installed Xray {XRAY_VERSION} for {platform} {abi}, SHA-256 verified")
 
 

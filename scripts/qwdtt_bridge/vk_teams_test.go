@@ -16,7 +16,7 @@ func TestLunarisTeamsBridge(t *testing.T) {
 	input := bridgeConfig{
 		Peer: "192.0.2.1:56000", Password: "fixture", DeviceID: "device",
 		Listen: "127.0.0.1:9000", SOCKS: "127.0.0.1:9001", SOCKSUser: "local", SOCKSPass: "fixture",
-		VKAuthMode: "teams", Workers: 54, Obfs: "unified",
+		VKAuth: "teams", Workers: 54, Obfs: "unified",
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -38,7 +38,7 @@ func TestLunarisTeamsBridge(t *testing.T) {
 
 	previous := getVkAuthMode()
 	defer setVkAuthMode(previous)
-	setVkAuthMode(config.VKAuthMode)
+	setVkAuthMode(config.VKAuth)
 	if lunarisVKFailure(errors.New("sensitive provider details")) != "teams_unavailable" {
 		t.Fatal("unexpected Teams failure category")
 	}

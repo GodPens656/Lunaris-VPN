@@ -40,6 +40,17 @@ impl Profile {
     pub fn protocol(&self) -> &str {
         self.outbound["type"].as_str().unwrap_or("")
     }
+    pub fn has_vless_encryption(&self) -> bool {
+        self.protocol() == "vless"
+            && self.options["encryption"].as_str().is_some_and(|s| !s.is_empty() && s != "none")
+    }
+    /// True only for a valid *non-default* client-side REALITY failure path.
+    /// The UI can explain Concord's fail-closed behavior without revealing the path.
+    pub fn concord_spiderx_hint(&self) -> bool {
+        self.outbound["tls"]["reality"].is_object()
+            && self.options["spx"].as_str().is_some_and(|p|
+                p.starts_with('/') && p != "/" && !p.chars().any(char::is_control))
+    }
     pub fn xray_grpc(&self) -> bool {
         self.outbound["transport"]["type"] == "grpc"
             && (self.options["grpc_mode"] == "multi"
@@ -47,21 +58,52 @@ impl Profile {
                     .as_str()
                     .is_some_and(|s| !s.is_empty()))
     }
+    // Reality hints such as spiderX select Xray in hybrid mode, but are not
+    // part of the server transport required for a native Reality connection.
+    pub fn sing_box_incompatibility(&self) -> Option<&'static str> {
+        if self.outbound["transport"]["type"] == "xhttp" {
+            Some("XHTTP")
+        } else if self.xray_grpc() {
+            Some("gRPC с mode=multi или authority")
+        } else if self.options.get("pqv").is_some_and(|v| v.as_str() != Some("")) {
+            Some("дополнительную проверку подлинности REALITY (pqv)")
+        } else if self.has_vless_encryption() {
+            Some("VLESS с дополнительным шифрованием")
+        } else {
+            None
+        }
+    }
+
     pub fn requires_xray(&self) -> bool {
         matches!(self.protocol(), "vless" | "trojan")
-            && (self.outbound["transport"]["type"] == "xhttp"
-                || self.xray_grpc()
+            && (self.sing_box_incompatibility().is_some()
                 || self.options.get("spx").is_some()
-                || self.options.get("support-x25519mlkem768").is_some()
-                || self.options["encryption"]
-                    .as_str()
-                    .is_some_and(|s| s != "none"))
+                || self.options.get("support-x25519mlkem768").is_some())
+    }
+}
+
+/// Soft Go runtime budget per ordinary VPN core, not a process or app RSS cap.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreMemory {
+    #[default]
+    System,
+    Balanced,
+    Low,
+}
+impl CoreMemory {
+    pub fn target_mib(self) -> Option<u32> {
+        match self { Self::System => None, Self::Balanced => Some(128), Self::Low => Some(64) }
+    }
+    pub(crate) fn launch_probe_width(self) -> usize {
+        match self { Self::System => 4, Self::Balanced => 2, Self::Low => 1 }
     }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    pub profile_transports: crate::transport_preferences::ProfileTransports,
     pub mode: String,
     pub mixed_port: u16,
     pub api_port: u16,
@@ -73,59 +115,77 @@ pub struct Settings {
     pub auto_dns: bool,
     pub dns_exclusions: Vec<String>,
     pub ipv6: bool,
+    pub send_hwid: bool,
     pub update_on_start: bool,
     pub update_minutes: u32,
     pub probe_url: String,
     pub verify_connection: bool,
+    pub ping_on_start: bool,
+    pub core_memory: CoreMemory,
     pub latency_method: String,
     pub auto_sort_ping: bool,
     pub auto_server: bool,
     pub keep_working_auto_server: bool,
+    pub auto_server_on_network_change: bool,
     pub auto_server_minutes: u32,
     pub server_exclusions: Vec<String>,
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub core_path: String,
     pub core: String,
+    /// Ephemeral auto-recipe constraint. Never persisted or accepted from UI JSON.
+    #[serde(skip)]
+    pub automatic_strict_hybrid: bool,
     pub mihomo_path: String,
     pub bypass_russian_domains: bool,
     pub bypass_domains: Vec<String>,
+    pub desktop_excluded_app_paths: Vec<String>,
     pub qwdtt_vk_auth: bool,
     pub qwdtt_vk_teams: bool,
     pub qwdtt_teams_obfs: String,
     pub qwdtt_mode: String,
 }
+pub(crate) mod windows_exclusions;
+pub(crate) mod server_exclusions;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            profile_transports: Default::default(),
             mode: "proxy".into(),
             mixed_port: 2080,
             api_port: 2081,
-            dns_server: "1.1.1.1".into(),
-            dns_tls_name: "cloudflare-dns.com".into(),
+            dns_server: crate::dns::GOOGLE.dns_server.into(),
+            dns_tls_name: crate::dns::GOOGLE.dns_tls_name.into(),
             dns_kind: "https".into(),
-            bootstrap_dns: "1.1.1.1".into(),
-            cloudflare_dns: true,
+            bootstrap_dns: crate::dns::GOOGLE.bootstrap_dns.into(),
+            cloudflare_dns: false,
             auto_dns: false,
             dns_exclusions: Vec::new(),
             ipv6: false,
+            send_hwid: true,
             update_on_start: true,
             update_minutes: 360,
             probe_url: "https://www.gstatic.com/generate_204".into(),
             verify_connection: false,
+            ping_on_start: true,
+            core_memory: CoreMemory::default(),
             latency_method: crate::proxy_ping::DEFAULT_METHOD.into(),
             auto_sort_ping: true,
             auto_server: false,
             keep_working_auto_server: false,
+            auto_server_on_network_change: false,
             auto_server_minutes: 10,
             server_exclusions: Vec::new(),
             minimize_to_tray: true,
             close_to_tray: true,
             core_path: String::new(),
             core: "sing-box".into(),
+            automatic_strict_hybrid: false,
             mihomo_path: String::new(),
             bypass_russian_domains: false,
             bypass_domains: Vec::new(),
+            desktop_excluded_app_paths: Vec::new(),
             qwdtt_vk_auth: false,
             qwdtt_vk_teams: false,
             qwdtt_teams_obfs: "profile".into(),
@@ -174,7 +234,8 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.core.as_str(), "sing-box" | "mihomo" | "xray") {
+        crate::transport_preferences::validate(&self.profile_transports)?;
+        if !matches!(self.core.as_str(), "sing-box" | "sing-box-only" | "mihomo" | "concord") {
             return Err("Неизвестное ядро подключения.".into());
         }
         if !matches!(self.mode.as_str(), "proxy" | "tun") {
@@ -242,6 +303,7 @@ impl Settings {
             );
         }
         self.normalized_bypass_domains()?;
+        windows_exclusions::normalize(&self.desktop_excluded_app_paths)?;
         Ok(())
     }
 }
@@ -278,8 +340,46 @@ pub struct Subscription {
     #[serde(default)]
     pub auto_name: bool,
 }
+/// Random installation secret for the opt-out subscription identity. Never included in snapshots.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SubscriptionHwid([u8; 16]);
+impl std::fmt::Debug for SubscriptionHwid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<private subscription installation ID>")
+    }
+}
+impl SubscriptionHwid {
+    pub fn new() -> Self {
+        Self(*uuid::Uuid::new_v4().as_bytes())
+    }
+
+    /// The provider sees an opaque stable UUID. Separate origins cannot correlate it.
+    pub fn for_origin(&self, url: &url::Url) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"LunarisVPN subscription HWID v1\0");
+        hash.update(self.0);
+        hash.update(url.origin().ascii_serialization().as_bytes());
+        let digest = hash.finalize();
+        let mut bytes = [0;16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid().to_string().to_uppercase()
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 pub struct State {
+    /// Runtime-only, taken from the installed build, not from shared preferences or UI appearance.
+    #[serde(skip)]
+    pub lite_server_defaults: bool,
+    /// Explicit exceptions to the Lite leading-flag rule, separate from manual exclusions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_allowed_profiles: Vec<String>,
+    /// Explicit per-source/profile priority; absence follows the current protocol.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub auto_reserve_overrides: std::collections::BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_hwid: Option<SubscriptionHwid>,
     #[serde(default, serialize_with = "serialize_saved_profiles")]
     pub profiles: Vec<Profile>,
     #[serde(default)]
@@ -290,13 +390,83 @@ pub struct State {
     pub auto_server_result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_source: Option<String>,
+    /// User preference: choose an ordinary core automatically rather than a fixed core.
+    #[serde(default)]
+    pub automatic_core: bool,
+    /// Private fingerprint of the last confirmed ordinary core/profile/settings combination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_core_result: Option<String>,
+    /// Confirmed, automatic-only transport recipes. The user's manual core and
+    /// profile transport settings are never rewritten by the auto picker.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub automatic_core_configs: std::collections::BTreeMap<String, AutomaticCoreConfig>,
     #[serde(default)]
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwdtt_device_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomaticCoreRecipe {
+    Concord,
+    Mihomo,
+    MihomoMux,
+    Sing,
+    SingFragment,
+    SingMux,
+    Hybrid,
+    HybridFragment,
+    HybridMux,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomaticCoreConfig {
+    pub recipe: AutomaticCoreRecipe,
+    pub fingerprint: String,
+}
+
 impl State {
+    /// For a new vault or an explicit reset only; upgrades retain saved choices.
+    pub(crate) fn apply_fresh_edition_defaults(&mut self, android: bool, lite: bool) {
+        // New installations and explicit resets start in tunnel mode on both
+        // platforms. Keep the deserialization fallback for legacy sparse vaults
+        // in Settings::default; opening an existing installation is not a reset.
+        self.settings.mode = "tun".into();
+        if !android {
+            self.settings.core = "mihomo".into();
+        }
+        if lite {
+            self.settings.auto_server = true;
+            self.server_source = Some("all".into());
+            self.automatic_core = true;
+        }
+    }
+
+    /// Reset only preferences. Vault contents (including profile credentials,
+    /// subscription identifiers and installation keys) are intentionally left alone.
+    pub(crate) fn reset_client_settings(&mut self, android: bool, lite: bool) {
+        self.settings = Settings {
+            qwdtt_vk_auth: self.settings.qwdtt_vk_auth,
+            qwdtt_vk_teams: self.settings.qwdtt_vk_teams,
+            qwdtt_teams_obfs: self.settings.qwdtt_teams_obfs.clone(),
+            qwdtt_mode: self.settings.qwdtt_mode.clone(),
+            ..Settings::default()
+        };
+        self.auto_allowed_profiles.clear();
+        self.auto_reserve_overrides.clear();
+        self.auto_server_result = None;
+        self.server_source = None;
+        self.automatic_core = false;
+        self.automatic_core_result = None;
+        self.automatic_core_configs.clear();
+        self.apply_fresh_edition_defaults(android, lite);
+    }
+
+    pub fn auto_reserve(&self, p: &Profile, key: &str) -> bool {
+        self.auto_reserve_overrides.get(key).copied()
+            .unwrap_or_else(|| matches!(p.protocol(), "hysteria2" | "qwdtt"))
+    }
+
     pub fn valid_server_source(&self, source: &str) -> bool {
         matches!(source, "all" | "manual")
             || self.subscriptions.iter().any(|s| s.id == source)

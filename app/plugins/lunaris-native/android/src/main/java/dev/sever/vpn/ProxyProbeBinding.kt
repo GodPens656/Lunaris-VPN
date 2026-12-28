@@ -14,15 +14,21 @@ import java.io.File
 
 /** Owns one proxy-only core lease per engine. Runs on the UI looper. */
 internal class ProxyProbeBinding(private val context: Context, private val handler: Handler) {
-    private val active = mutableMapOf<Boolean, Session>()
+    private val active = mutableMapOf<String, Session>()
     private val cancelled = LinkedHashSet<String>()
 
     fun start(id: String, config: String, url: String, mihomo: Boolean, qwdtt: Boolean, ready: (String?) -> Unit) {
         if (cancelled.remove(id)) { ready("Проверка отменена"); return }
-        active[mihomo]?.let { close(it, "Проверка заменена новым запуском") }
-        val type = if (mihomo) MihomoProxyProbeService::class.java else SingBoxProxyProbeService::class.java
-        val session = Session(id, mihomo, config, url, ready)
-        active[mihomo] = session
+        val core = runCatching { coreProcessId(org.json.JSONObject(config)) }.getOrNull()
+        if (core == null || (core == "mihomo") != mihomo) { ready("Неверная конфигурация ядра проверки"); return }
+        active[core]?.let { close(it, "Проверка заменена новым запуском") }
+        val type = when (core) {
+            "concord" -> ConcordProxyProbeService::class.java
+            "mihomo" -> MihomoProxyProbeService::class.java
+            else -> SingBoxProxyProbeService::class.java
+        }
+        val session = Session(id, core, config, url, ready)
+        active[core] = session
         session.bound = runCatching {
             context.bindService(Intent(context, type), session, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
@@ -43,13 +49,13 @@ internal class ProxyProbeBinding(private val context: Context, private val handl
     fun close() = active.values.toList().forEach { close(it) }
 
     private fun close(session: Session, reason: String = "Не удалось запустить прокси-сервис Android") {
-        if (active[session.mihomo] !== session) return
-        active.remove(session.mihomo)
+        if (active[session.core] !== session) return
+        active.remove(session.core)
         session.close(reason)
     }
 
     private inner class Session(
-        val id: String, val mihomo: Boolean, private var config: String?, private val url: String,
+        val id: String, val core: String, private var config: String?, private val url: String,
         private var ready: ((String?) -> Unit)?,
     ) : ServiceConnection {
         var bound = false
@@ -58,7 +64,7 @@ internal class ProxyProbeBinding(private val context: Context, private val handl
             close(this, "Истекло время запуска прокси-сервиса Android")
         }
         private val reply = Messenger(Handler(handler.looper) { message ->
-            if (active[mihomo] === this && message.what == READY) {
+            if (active[core] === this && message.what == READY) {
                 handler.removeCallbacks(timeout)
                 if (message.arg1 == 1) report(null)
                 else close(this, message.data.getString("error") ?: "Прокси-сервис Android остановился")
@@ -73,7 +79,7 @@ internal class ProxyProbeBinding(private val context: Context, private val handl
         }
 
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (active[mihomo] !== this) return
+            if (active[core] !== this) return
             val document = config ?: return
             config = null
             try {

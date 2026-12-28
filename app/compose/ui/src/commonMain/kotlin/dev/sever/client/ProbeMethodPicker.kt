@@ -10,13 +10,16 @@ private val probeMethods = listOf(
     "tcp" to "TCP/UDP", "icmp" to "ICMP", "proxy" to "PROXY GET", "incy" to "Incy Ping (оценка)"
 )
 
+// Match the backend default on a fresh install and while the saved snapshot is loading.
+internal fun selectedProbeMethod(saved: String?): String =
+    saved?.takeIf { candidate -> probeMethods.any { it.first == candidate } } ?: "proxy"
+
 @Composable
 internal fun ProbeMethodPicker(
     model: LunarisModel, label: String, modifier: Modifier = Modifier,
     enabled: Boolean = true, showHelp: Boolean = false,
 ) {
-    val method = model.settings.text("latency_method")
-        ?.takeIf { saved -> probeMethods.any { it.first == saved } } ?: "incy"
+    val method = selectedProbeMethod(model.settings.text("latency_method"))
     Column(modifier) {
         Picker(label, method, probeMethods, Modifier.fillMaxWidth(), enabled) {
             model.save("latency_method", JsonPrimitive(it))

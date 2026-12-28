@@ -40,6 +40,7 @@ internal data class HallScene(
     val flag: CountryFlag?, val animate: Boolean, val dark: Boolean, val landmark: AtlasLandmark? = null,
     val nature: NatureLandscape? = null,
     val pixelMode: Boolean = false,
+    val moon: Boolean = false,
 )
 
 private val daylight = ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(

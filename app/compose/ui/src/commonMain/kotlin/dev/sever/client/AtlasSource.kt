@@ -17,6 +17,8 @@ internal data class AtlasTransfer(
 )
 internal interface AtlasSource {
     fun progress(pixel: Boolean): StateFlow<AtlasTransfer>
+    // Inspect an existing pack without scheduling a transfer. In-memory/test sources already publish Ready.
+    suspend fun inspectCached(pixel: Boolean) = Unit
     fun ensure(pixel: Boolean, manual: Boolean = false)
     fun cancel(pixel: Boolean)
     suspend fun read(code: String, pixel: Boolean): ByteArray?

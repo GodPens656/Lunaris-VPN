@@ -186,7 +186,7 @@ class WindowsCore(ObservableCore):
                 settings = self.prepare_settings(profile, settings)
                 executable = self.core_path(settings)
                 if not executable.is_file():
-                    raise UserError(f"{settings.core}.exe не найден. Выполните scripts/fetch_core.py windows или укажите путь в настройках.")
+                    raise UserError(f"{executable.name} не найден. Выполните scripts/fetch_core.py windows или укажите путь в настройках.")
                 mihomo = settings.core == "mihomo"
                 version = await self._command(executable, "-v" if mihomo else "version")
                 if mihomo and not version.startswith(f"Mihomo Meta v{MIHOMO_VERSION} "):
@@ -207,7 +207,7 @@ class WindowsCore(ObservableCore):
                 if mihomo:
                     config = build_mihomo_config(profile, settings, secret, endpoint_hosts=endpoint_hosts)
                 else:
-                    sidecar = await self._start_xray(profile, settings, endpoint_hosts) if profile.requires_xray else None
+                    sidecar = await self._start_xray(profile, settings, endpoint_hosts) if settings.core == "sing-box" and profile.requires_xray else None
                     config = build_config(profile, settings, secret, sidecar=sidecar, endpoint_hosts=endpoint_hosts)
                 self.log.register(config)
                 self._config_path = self.directory / f"session-{secrets.token_hex(8)}.json"

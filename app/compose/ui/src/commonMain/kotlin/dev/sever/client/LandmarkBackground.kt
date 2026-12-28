@@ -31,6 +31,7 @@ import kotlin.math.roundToInt
 
 internal const val LANDMARK_ASPECT_RATIO = 16f / 9f
 internal val LocalLandmarkMotion = staticCompositionLocalOf { true }
+internal val LocalAtlasAutoRequest = staticCompositionLocalOf { true }
 
 internal fun landmarkPath(code: String, pixelMode: Boolean) =
     if (pixelMode) "files/landmarks/$code.webp" else "files/realistic/$code.webp"
@@ -41,20 +42,29 @@ internal fun loadLandmark(place: AtlasLandmark, image: ImageBitmap, marks: Scene
 
 internal data class AtlasScene(
     val place: AtlasLandmark?, val pixel: Boolean, val remote: Boolean,
-    val source: AtlasSource?, val art: LoadedLandmark?, val unreadable: Boolean, val retryDecode: () -> Unit,
+    val source: AtlasSource?, val art: LoadedLandmark?, val unreadable: Boolean, val checkingCache: Boolean, val retryDecode: () -> Unit,
 )
 
 /** Only readiness invalidates the artwork. Byte progress is observed in the strip, never the VPN controls. */
 @Composable
-internal fun rememberAtlasScene(place: AtlasLandmark?, pixel: Boolean): AtlasScene {
+internal fun rememberAtlasScene(place: AtlasLandmark?, pixel: Boolean, autoRequest: Boolean = true): AtlasScene {
     val source = LocalAtlasSource.current
+    val shouldRequest = autoRequest && LocalAtlasAutoRequest.current
     val remote = place != null && !atlasBundled(place.region, pixel)
     val ready = if (remote && source != null) {
         val flow = remember(source, pixel) { source.progress(pixel).map { it.phase == AtlasPhase.Ready }.distinctUntilChanged() }
         val state by flow.collectAsState(source.progress(pixel).value.phase == AtlasPhase.Ready)
         state
     } else !remote
-    LaunchedEffect(remote, source, pixel) { if (remote) source?.ensure(pixel) }
+    var checkingCache by remember(remote, source, pixel, shouldRequest) {
+        mutableStateOf(!shouldRequest && remote && source != null && !ready)
+    }
+    LaunchedEffect(remote, source, pixel, shouldRequest) {
+        if (remote && source != null) {
+            if (shouldRequest) source.ensure(pixel)
+            else try { source.inspectCached(pixel) } finally { checkingCache = false }
+        }
+    }
     return key(place, pixel, source, ready) {
         var art by remember { mutableStateOf<LoadedLandmark?>(null) }
         var unreadable by remember { mutableStateOf(false) }
@@ -70,7 +80,7 @@ internal fun rememberAtlasScene(place: AtlasLandmark?, pixel: Boolean): AtlasSce
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { unreadable = true }
         }
-        AtlasScene(place, pixel, remote, source, art, unreadable) { attempt++ }
+        AtlasScene(place, pixel, remote, source, art, unreadable, checkingCache) { attempt++ }
     }
 }
 
@@ -84,7 +94,8 @@ internal fun LandmarkOrHallBackground(scene: HallScene, compact: Boolean, modifi
             HallBackground(if (scene.landmark != null) scene.copy(flag = null) else scene, compact, Modifier.fillMaxSize())
         } else {
             val image = picture.image
-            val bounds = Modifier.fillMaxSize().wrapContentSize().aspectRatio(image.width.toFloat() / image.height)
+            val ratio = image.width.toFloat() / image.height
+            val bounds = Modifier.fillMaxSize().wrapContentSize().aspectRatio(ratio)
             LandmarkBackdrop(picture, scene.animate, bounds)
         }
     }
