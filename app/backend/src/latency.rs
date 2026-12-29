@@ -48,7 +48,7 @@ pub async fn measure(p: &Profile, s: &Settings, method: &str, connected: bool) -
     match method {
         "tcp" if p.protocol() == "hysteria2" => {
             match tokio::time::timeout(
-                Duration::from_secs(5),
+                s.server_timeout(),
                 udp(host, port, p.outbound["obfs"]["password"].as_str()),
             )
             .await
@@ -59,7 +59,7 @@ pub async fn measure(p: &Profile, s: &Settings, method: &str, connected: bool) -
             }
         }
         "tcp" => {
-            match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port)))
+            match tokio::time::timeout(s.server_timeout(), TcpStream::connect((host, port)))
                 .await
             {
                 Ok(Ok(_)) => Latency::ok(start.elapsed().as_secs_f64() * 1000.),
@@ -67,7 +67,7 @@ pub async fn measure(p: &Profile, s: &Settings, method: &str, connected: bool) -
                 Err(_) => Latency::error("Тайм-аут TCP"),
             }
         }
-        "icmp" => icmp(host).await,
+        "icmp" => icmp(host, s.server_timeout()).await,
         "proxy" if connected => proxy(s).await,
         "proxy" => Latency::error("Подключите VPN"),
         _ => Latency::error("Неизвестный метод измерения"),
@@ -78,6 +78,7 @@ pub async fn proxy(s: &Settings) -> Latency {
         &s.probe_url,
         &format!("http://127.0.0.1:{}", s.mixed_port),
         None,
+        s.server_timeout(),
     )
     .await
 }
@@ -86,23 +87,24 @@ pub(crate) async fn proxy_get(
     url: &str,
     proxy_url: &str,
     credentials: Option<(&str, &str)>,
+    timeout: Duration,
 ) -> Latency {
     let proxy = reqwest::Proxy::all(proxy_url).map(|proxy| match credentials {
         Some((username, password)) => proxy.basic_auth(username, password),
         None => proxy,
     });
     match proxy {
-        Ok(proxy) => http_get(url, Some(proxy)).await,
+        Ok(proxy) => http_get(url, Some(proxy), timeout).await,
         Err(_) => Latency::error("GET через прокси не выполнен"),
     }
 }
 
 #[cfg(windows)]
-pub(crate) async fn direct_get(url: &str) -> Latency {
-    http_get(url, None).await
+pub(crate) async fn direct_get(url: &str, timeout: Duration) -> Latency {
+    http_get(url, None, timeout).await
 }
 
-async fn http_get(url: &str, proxy: Option<reqwest::Proxy>) -> Latency {
+async fn http_get(url: &str, proxy: Option<reqwest::Proxy>, timeout: Duration) -> Latency {
     let error = if proxy.is_some() {
         "GET через прокси не выполнен"
     } else {
@@ -115,7 +117,7 @@ async fn http_get(url: &str, proxy: Option<reqwest::Proxy>) -> Latency {
         }
         let client = client
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
+            .timeout(timeout)
             .build()
             .map_err(|_| ())?;
         let start = Instant::now();
@@ -128,6 +130,73 @@ async fn http_get(url: &str, proxy: Option<reqwest::Proxy>) -> Latency {
     }
     .await;
     result.unwrap_or_else(|_| Latency::error(error))
+}
+
+pub enum Diagnostic<'a> {
+    Sites(Option<&'a str>),
+    Ip { connected: bool },
+}
+
+impl Diagnostic<'_> {
+    pub(crate) async fn run(self, port: Option<u16>) -> Result<Value> {
+        match self {
+            Self::Sites(site) => check_http_sites(port, site).await,
+            Self::Ip { connected } if connected == port.is_some() => public_ip(port).await,
+            Self::Ip { .. } => Err("Подключение изменилось во время проверки.".into()),
+        }
+    }
+}
+
+const IP_ERROR: &str = "Не удалось определить внешний IP. Повторите проверку.";
+
+async fn public_ip(port: Option<u16>) -> Result<Value> {
+    let mut response = diagnostic_client(port, reqwest::redirect::Policy::none())?
+        .get("https://ipwho.is/?lang=ru&fields=success,ip,country,region,city,connection")
+        .send().await.and_then(reqwest::Response::error_for_status).map_err(|_| IP_ERROR)?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| IP_ERROR)? {
+        if data.len() + chunk.len() > 16384 {
+            return Err(IP_ERROR.into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    ip_details(&serde_json::from_slice(&data).map_err(|_| IP_ERROR)?)
+}
+
+fn ip_details(data: &Value) -> Result<Value> {
+    if data["success"] != true {
+        return Err(IP_ERROR.into());
+    }
+    let ip = data["ip"].as_str().and_then(|s| s.parse::<std::net::IpAddr>().ok()).ok_or(IP_ERROR)?;
+    fn label(value: &Value) -> Option<&str> {
+        value.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains(char::is_control))
+    }
+    let network = &data["connection"];
+    Ok(json!({
+        "ip": ip.to_string(),
+        "country": label(&data["country"]),
+        "region": label(&data["region"]),
+        "city": label(&data["city"]),
+        "isp": label(&network["isp"]).or_else(|| label(&network["org"])),
+        "asn": network["asn"].as_u64().filter(|n| *n > 0 && *n <= u32::MAX as u64),
+    }))
+}
+
+#[test]
+fn parse_public_ip() {
+    for ip in ["203.0.113.8", "2001:db8::1"] {
+        let result = ip_details(&json!({"success":true,"ip":ip,"city":"Москва",
+            "connection":{"org":"Example","asn":64500},"extra":"ignored"})).unwrap();
+        assert_eq!(result, json!({"ip":ip,"country":null,"region":null,"city":"Москва","isp":"Example","asn":64500}));
+    }
+    assert!(ip_details(&json!({"success":false,"ip":"203.0.113.8"})).is_err());
+    assert!(ip_details(&json!({"success":true,"ip":"invalid"})).is_err());
+}
+
+#[tokio::test]
+async fn public_ip_rejects_route_changes() {
+    assert!(Diagnostic::Ip { connected: true }.run(None).await.is_err());
+    assert!(Diagnostic::Ip { connected: false }.run(Some(1080)).await.is_err());
 }
 
 pub(crate) async fn check_http_sites(proxy_port: Option<u16>, site: Option<&str>) -> Result<Value> {
@@ -180,22 +249,27 @@ fn site_url(site: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-pub(crate) async fn check_site_urls(
+fn diagnostic_client(
     proxy_port: Option<u16>,
-    checks: &[(&str, &str)],
-) -> Result<Value> {
+    redirects: reqwest::redirect::Policy,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(redirects)
         .timeout(Duration::from_secs(5));
     if let Some(port) = proxy_port {
         let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
             .map_err(|_| "Некорректный адрес локального прокси.")?;
         builder = builder.proxy(proxy);
     }
-    let client = builder
-        .build()
-        .map_err(|_| "Не удалось начать проверку сайтов.")?;
+    builder.build().map_err(|_| "Не удалось начать проверку сети.".into())
+}
+
+pub(crate) async fn check_site_urls(
+    proxy_port: Option<u16>,
+    checks: &[(&str, &str)],
+) -> Result<Value> {
+    let client = diagnostic_client(proxy_port, reqwest::redirect::Policy::limited(5))?;
     let client = &client;
     let results = futures_util::future::join_all(checks.iter().map(|&(domain, url)| async move {
         let started = Instant::now();
@@ -211,17 +285,17 @@ pub(crate) async fn check_site_urls(
     })).await;
     Ok(json!(results))
 }
-async fn icmp(host: &str) -> Latency {
+async fn icmp(host: &str, timeout: Duration) -> Latency {
     let mut cmd = tokio::process::Command::new("ping");
     #[cfg(windows)]
     {
-        cmd.args(["-n", "1", "-w", "4000"]);
+        cmd.args(["-n", "1", "-w", &timeout.as_millis().to_string()]);
         cmd.creation_flags(0x08000000);
     }
     #[cfg(not(windows))]
     cmd.args(["-n", "-c", "1"]);
     cmd.arg(host).kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
+    let output = tokio::time::timeout(timeout, cmd.output()).await;
     if let Ok(Ok(o)) = output {
         if o.status.success() {
             // The numeric portion and ASCII '='/'<' survive Windows OEM encodings.

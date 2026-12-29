@@ -1,6 +1,6 @@
 param(
     [ValidateSet('windows', 'apk', 'all')][string]$Target = 'all',
-    [string]$BuildDir = (Join-Path ([System.IO.Path]::GetTempPath()) 'lunaris-compose-release'),
+    [string]$BuildDir,
     [string]$Gradle,
     [string]$InnoSetup,
     [switch]$UsePreparedCores,
@@ -18,6 +18,7 @@ if (-not (Test-Path -LiteralPath $python)) { $python = 'python' }
 $windows = $Target -in @('all', 'windows')
 $android = $Target -in @('all', 'apk')
 $version = ((Select-String -Path (Join-Path $root 'app/compose/gradle.properties') -Pattern '^lunaris.version=(.+)$').Matches[0]).Groups[1].Value
+if (-not $BuildDir) { $BuildDir = Join-Path ([IO.Path]::GetTempPath()) "lunaris-compose-$version" }
 
 if ($Lite -and $Standard) { throw 'Choose only -Lite or -Standard, or omit both to build both editions.' }
 
@@ -168,6 +169,17 @@ function Confirm-WindowsAtlas([string]$UiJarFile, [string]$MsiFile, [string]$Exe
     Check-Step 'Final EXE / validated MSI identity'
 }
 
+$originalEnvironment = @{}
+foreach ($name in @(
+    'Path', 'ANDROID_HOME', 'NDK_HOME',
+    'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER', 'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS',
+    'CC_aarch64_linux_android', 'CFLAGS_aarch64_linux_android', 'AR_aarch64_linux_android'
+)) {
+    $value = [Environment]::GetEnvironmentVariable($name)
+    # Preserve missing variables instead of leaving empty strings in PowerShell 7.5+.
+    if ($null -eq $value) { $value = [NullString]::Value }
+    $originalEnvironment[$name] = $value
+}
 Push-Location $root
 try {
     & $python (Join-Path $PSScriptRoot 'verify_release_atlas.py') source
@@ -214,16 +226,14 @@ try {
         }
         return
     }
+    . (Join-Path $PSScriptRoot 'build_environment.ps1')
+    Initialize-LunarisBuildEnvironment -Root $root -WindowsTarget:$windows -AndroidTarget:$android `
+        -BuildCores:(-not $UsePreparedCores) -InnoSetup $InnoSetup
     if ($windows) {
         # Initialize/check the dedicated signer before compiling the pinned public
         # key. A missing key for an existing pin is an error, never a new identity.
         & $python (Join-Path $PSScriptRoot 'sign_windows_update.py') --init
         Check-Step 'Windows release signing key'
-    }
-    if ($android) {
-        if (-not $env:ANDROID_HOME) { $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
-        if (-not $env:NDK_HOME) { $env:NDK_HOME = Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358' }
-        if (-not (Test-Path -LiteralPath $env:NDK_HOME)) { throw 'Set NDK_HOME to the Android NDK 28.2 directory.' }
     }
     if (-not $UsePreparedCores) {
         if ($windows) {
@@ -356,4 +366,7 @@ try {
     $outputs
 } finally {
     Pop-Location
+    foreach ($name in $originalEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name])
+    }
 }

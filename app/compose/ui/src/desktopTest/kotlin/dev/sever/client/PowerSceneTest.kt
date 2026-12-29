@@ -53,6 +53,7 @@ class PowerSceneTest {
         @Volatile var manualSelection: String? = null
         @Volatile var autoRequests = 0
         @Volatile var updates = 0
+        @Volatile var ipRequests = 0
         @Volatile var minimizeToTray = false
         fun snapshot() = buildJsonObject {
             put("version","1.2.0"); put("status",phase); put("selected",currentKey)
@@ -96,6 +97,12 @@ class PowerSceneTest {
             "select" -> { manualSelection = args.text("key"); autoSource = null; snapshot() }
             "settings" -> { if (!args.flag("auto_server")) autoSource = null; snapshot() }
             "update_all" -> { updates++; snapshot() }
+            "public_ip" -> buildJsonObject {
+                put("ip", "203.0.113.${++ipRequests}")
+                put("country", "Тестовая страна")
+                put("isp", "Example")
+                put("asn", 64500)
+            }
             "snapshot" -> snapshot()
             else -> JsonNull
         }
@@ -874,9 +881,28 @@ class PowerSceneTest {
         }
     }
 
+    @Test fun publicIpOnlyLoadsOnClickAndClosesWhenSwitching() {
+        Home(412, 860, "lv", "🇱🇻 Рига", false, animate = false).use { home ->
+            fun find(label: String) = home.nodes().firstOrNull { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
+            }
+            home.waitFor { find("IP") != null && home.hasVisibleArt() }
+            assertEquals(0, home.client.ipRequests)
+            home.click(requireNotNull(find("IP")))
+            home.waitFor { find("203.0.113.1") != null }
+            assertTrue(find("Example · AS64500") != null)
+            home.click(requireNotNull(find("Обновить")))
+            home.waitFor { find("203.0.113.2") != null }
+            home.client.phase = "connecting"
+            home.waitFor { find("Внешний IP") == null }
+            assertEquals(2, home.client.ipRequests)
+        }
+    }
+
     @Test fun narrowDesktopKeepsControlsAndStatsOnThePanoramaWhileCheckingSites() {
         for (width in listOf(600, 768)) Home(width,900,"lv","🇱🇻 Рига",true,animate=false,light=true).use { home ->
             home.waitFor { home.hasVisibleArt() && home.title("Проверка сайтов") }
+            assertTrue(home.title("IP"))
             val before = home.banner()
             val frame = requireNotNull(before)
             assertTrue(abs(frame.height - frame.width * 9f / 16f) <= 1f, "$frame")

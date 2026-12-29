@@ -23,6 +23,8 @@ struct Fake {
     seen_variants: Mutex<Vec<(String, bool, String)>>,
     actual_variants: Mutex<Vec<(String, bool, String)>>,
     mux_only: AtomicBool,
+    compare_cores: bool,
+    fail_mihomo_start: bool,
     blocked: AtomicBool,
     fail: AtomicBool,
     delayed: AtomicBool,
@@ -69,6 +71,9 @@ impl Host for Fake {
         if self.denied.load(Ordering::SeqCst) {
             return Err("Разрешение VPN не выдано. diagnostic only".into());
         }
+        if self.fail_mihomo_start && s.core == "mihomo" {
+            return Err("synthetic startup failed".into());
+        }
         let status = if self.delayed.load(Ordering::SeqCst) {
             "connecting"
         } else {
@@ -108,6 +113,16 @@ impl Host for Fake {
         }
         if self.fail.load(Ordering::SeqCst) {
             return Latency::error("failed synthetic probe");
+        }
+        if self.compare_cores {
+            return match (p.name.as_str(), s.core.as_str()) {
+                ("A", "sing-box") => Latency::ok(50.),
+                ("A", "mihomo") if transport.mux == "smux" => Latency::ok(8.),
+                ("A", _) => Latency::ok(30.),
+                ("B", "sing-box") => Latency::ok(70.),
+                ("B", _) => Latency::ok(1.),
+                _ => Latency::error("unknown server"),
+            };
         }
         // A slower server in source A only works with Mihomo; faster B only
         // works with sing-box. No internet or native executable is involved.
@@ -196,7 +211,9 @@ async fn lite_auto_all_compares_ordinary_core_compatibility_and_remembers_confir
     let probes = fake.probes.lock().unwrap().clone();
     assert!(probes.contains(&(keys[0].clone(), "sing-box-only".into())));
     assert!(probes.contains(&(keys[1].clone(), "sing-box-only".into())));
-    assert!(probes.iter().all(|(_, core)| core == "sing-box-only"));
+    assert!(probes[..2].iter().all(|(_, core)| core == "sing-box"));
+    assert!(probes.contains(&(keys[1].clone(), "mihomo".into())));
+    assert!(!probes.contains(&(keys[0].clone(), "mihomo".into())));
     engine.shutdown().await.unwrap();
     drop(engine);
     let repo = Repository::open(dir.path().into(), fake).await.unwrap();
@@ -205,6 +222,38 @@ async fn lite_auto_all_compares_ordinary_core_compatibility_and_remembers_confir
         lunaris_backend::models::AutomaticCoreRecipe::Sing
     );
     assert_eq!(repo.state.settings.core, "mihomo");
+}
+#[tokio::test]
+async fn hybrid_picks_the_server_then_only_its_fastest_core_is_started() {
+    let fake = Arc::new(Fake { compare_cores: true, ..Default::default() });
+    let (_dir, engine, keys) = build(fake.clone(), true, false).await;
+    engine.dispatch("connect", json!({})).await.unwrap();
+    let connected = wait_for(&engine, |v| v["status"] == "connected").await;
+    assert_eq!(connected["active"], keys[0]);
+    let probes = fake.probes.lock().unwrap().clone();
+    assert!(probes[..2].iter().all(|(_, core)| core == "sing-box"));
+    assert!(probes[2..].iter().all(|(key, _)| key == &keys[0]));
+    assert!(probes.iter().any(|(_, core)| core == "sing-box-only"));
+    assert_eq!(fake.actual_variants.lock().unwrap().as_slice(),
+        &[("mihomo".into(), false, "smux".into())]);
+    engine.shutdown().await.unwrap();
+}
+#[tokio::test]
+async fn failed_fastest_core_retries_the_original_hybrid_on_the_same_server() {
+    let fake = Arc::new(Fake {
+        compare_cores: true,
+        fail_mihomo_start: true,
+        ..Default::default()
+    });
+    let (_dir, engine, keys) = build(fake.clone(), true, false).await;
+    engine.dispatch("connect", json!({})).await.unwrap();
+    let connected = wait_for(&engine, |v| v["status"] == "connected").await;
+    assert_eq!(connected["active"], keys[0]);
+    assert_eq!(fake.starts.lock().unwrap().as_slice(), &[
+        (keys[0].clone(), "mihomo".into(), true),
+        (keys[0].clone(), "sing-box".into(), true),
+    ]);
+    engine.shutdown().await.unwrap();
 }
 #[tokio::test]
 async fn lite_waits_for_android_connected_and_denied_does_not_save_core() {

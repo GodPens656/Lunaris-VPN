@@ -123,6 +123,7 @@ impl AutoPlan {
 pub(super) struct Ranking {
     pub samples: BTreeMap<String, Latency>,
     pub recipes: BTreeMap<String, AutomaticCoreConfig>,
+    pub fallback: Option<(String, AutomaticCoreConfig)>,
     pub complete: bool,
     // Remaining ordinary recipes after a stage produced one or more winners.
     pub resume: Option<usize>,
@@ -132,6 +133,7 @@ impl Default for Ranking {
         Self {
             samples: BTreeMap::new(),
             recipes: BTreeMap::new(),
+            fallback: None,
             complete: true,
             resume: None,
         }
@@ -141,6 +143,9 @@ impl Ranking {
     fn merge(&mut self, mut other: Self) {
         self.samples.append(&mut other.samples);
         self.recipes.append(&mut other.recipes);
+        if other.fallback.is_some() {
+            self.fallback = other.fallback;
+        }
         self.complete &= other.complete;
         self.resume = self.resume.or(other.resume);
     }
@@ -196,7 +201,7 @@ async fn sample(
         server_measurements(host, profiles, s, method, active)
     };
     let timed = active.is_none() && matches!(method, "tcp" | "icmp");
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + s.server_timeout() * 3;
     loop {
         let reply = if timed {
             tokio::time::timeout_at(end, replies.next())
@@ -271,8 +276,9 @@ impl Engine {
                 v.error.is_none() && v.milliseconds.is_some_and(|n| n.is_finite() && n >= 0.))) {
                 Some(k) => self.inner.lock().await.confirmed_core.as_ref()
                     .filter(|(key,_)| key == k)
-                    .map(|(_, c)| c.recipe.next_stage()).unwrap_or(automatic_core::ORDER.len()),
-                None => automatic_core::ORDER.len(),
+                    .and_then(|(_, c)| automatic_core::SERVER_ORDER.iter().position(|&r| r == c.recipe))
+                    .map(|index| index + 1).unwrap_or(automatic_core::SERVER_ORDER.len()),
+                None => automatic_core::SERVER_ORDER.len(),
             };
             out.merge(
                 automatic_core::rank(
@@ -407,6 +413,23 @@ impl Engine {
             p
         };
         if plan.stamp.automatic && automatic_core::ordinary(&profile) {
+            // Direct TCP/ICMP timings cannot distinguish cores. Keep their server
+            // order and compare tunneled GETs only on the selected endpoint.
+            if tested.is_none() && matches!(settings.latency_method.as_str(), "tcp" | "icmp") {
+                let mut proxy = settings.clone();
+                proxy.latency_method = "proxy".into();
+                let ranking = automatic_core::rank(
+                    self.host.as_ref(), vec![(key.to_owned(), profile.clone())],
+                    &proxy, ProxyTiming::Raw, self.concord.eligible_for_auto(),
+                    0..automatic_core::SERVER_ORDER.len(), skip.map(|r| (key, r)), &self.log,
+                ).await?;
+                self.policy_ok(plan, baseline).await?;
+                let Some(best) = ranking.recipes.get(key) else {
+                    return Err(if ranking.complete { automatic_core::ALL_FAILED } else { INCOMPLETE }.into());
+                };
+                let choice = automatic_core::record(&profile, settings, self.host.android(), best.recipe);
+                return self.start_automatic(&profile, settings, baseline, Some(&choice), skip).await;
+            }
             return self.start_automatic(&profile, settings, baseline, tested, skip).await;
         }
         let mut effective = special_settings(&profile, settings);
@@ -486,24 +509,24 @@ impl Engine {
                 automatic_core::diagnostic(&self.log, "Основных рабочих серверов нет; переходим к резервным");
                 reserve_logged = true;
             }
-            // A cached server must never bypass higher-priority recipes on its
-            // peers. A lone ordinary server can certify its recipes directly.
-            let mut first = (plan.stamp.automatic && todo.profiles.len() == 1
-                && automatic_core::ordinary(&todo.profiles[0].1))
-                .then(|| todo.profiles[0].0.clone());
             let mut from = 0;
             let mut complete = true;
             while !todo.profiles.is_empty() {
                 self.policy_ok(&plan, &baseline).await?;
-                let (ranked, mut specs, resume) = if let Some(k) = first.take() {
-                    (vec![k], BTreeMap::new(), None)
-                } else {
-                    self.inner.lock().await.auto_selecting = true;
-                    let r = self.rank_group_from(&todo, &settings, &plan.stamp, None, from, rejected).await?;
-                    complete &= r.complete;
-                    (r.ordered(&todo.profiles), r.recipes, r.resume)
-                };
+                self.inner.lock().await.auto_selecting = true;
+                let r = self.rank_group_from(&todo, &settings, &plan.stamp, None, from, rejected).await?;
+                complete &= r.complete;
+                let resume = r.resume;
+                let ranked = r.ordered(&todo.profiles);
+                let mut attempts = Vec::with_capacity(ranked.len() + 1);
                 for k in &ranked {
+                    attempts.push((k, r.recipes.get(k)));
+                    // If the faster core fails real startup, retain the original responder.
+                    if let Some((_, c)) = r.fallback.as_ref().filter(|(key, _)| key == k) {
+                        attempts.push((k, Some(c)));
+                    }
+                }
+                for (k, tested) in attempts {
                     let result = self
                         .auto_start_one(
                             &plan,
@@ -511,7 +534,7 @@ impl Engine {
                             &settings,
                             &baseline,
                             dns,
-                            specs.remove(k).as_ref(),
+                            tested,
                             rejected.filter(|(key,_)| key == k).map(|(_,r)| r),
                         )
                         .await;

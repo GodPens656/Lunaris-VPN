@@ -47,10 +47,11 @@ pub(super) struct Scope(String);
 impl Scope {
     pub(super) fn new(method: &str, s: &Settings) -> Self {
         if proxy_ping::ProxyTiming::from_method(method).is_none() {
-            return Self("direct".into());
+            return Self(format!("direct:{}", s.server_timeout_secs));
         }
         let bytes = serde_json::to_vec(&(
             &s.probe_url,
+            s.server_timeout_secs,
             &s.core,
             &s.core_path,
             &s.mihomo_path,
@@ -68,7 +69,7 @@ impl Scope {
         Self(format!("{:x}", Sha256::digest(bytes)))
     }
     fn for_profile(&self, key: &str, s: &Settings) -> Cow<'_, str> {
-        if self.0 != "direct" {
+        if !self.0.starts_with("direct:") {
             if let Some(t) = s
                 .profile_transports
                 .get(key)

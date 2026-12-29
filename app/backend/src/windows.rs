@@ -999,7 +999,7 @@ impl WindowsHost {
         if p.protocol() == zapret::SOURCE {
             self.start_zapret(session, p).await?;
             if settings.verify_connection
-                && latency::direct_get(&settings.probe_url)
+                && latency::direct_get(&settings.probe_url, settings.server_timeout())
                     .await
                     .milliseconds
                     .is_none()
@@ -1167,7 +1167,8 @@ impl WindowsHost {
             let response = client
                 .get(format!("{api}/proxies/proxy/delay"))
                 .bearer_auth(&secret)
-                .query(&[("url", s.probe_url.as_str()), ("timeout", "10000")])
+                .timeout(s.server_timeout() + Duration::from_secs(1))
+                .query(&[("url", s.probe_url.as_str()), ("timeout", &s.server_timeout().as_millis().to_string())])
                 .send()
                 .await
                 .map_err(|_| "Сервер не прошёл проверку HTTPS через ядро.")?;
@@ -1430,17 +1431,23 @@ impl Host for WindowsHost {
     async fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
         dpapi(data, true)
     }
-    async fn check_http_sites(&self, site: Option<&str>) -> Result<Value> {
-        let (port, mut connection) = {
+    async fn diagnostic(&self, check: latency::Diagnostic<'_>) -> Result<Value> {
+        let (port, mut connection, check) = {
             let session = self.session.lock().await;
+            // zapret works on direct traffic and has no local SOCKS listener.
+            let check = match check {
+                latency::Diagnostic::Ip { connected: true } if matches!(session.api, Some(CoreApi::Zapret)) =>
+                    latency::Diagnostic::Ip { connected: false },
+                other => other,
+            };
             let mut connection = session.http_check_proxy.subscribe();
             let port = *connection.borrow_and_update();
-            (port, connection)
+            (port, connection, check)
         };
         tokio::select! {
             biased;
             _ = connection.changed() => Err("Подключение изменилось во время проверки.".into()),
-            results = latency::check_http_sites(port, site) => results,
+            results = check.run(port) => results,
         }
     }
     async fn connect(&self, p: &Profile, s: &Settings) -> Result<CoreState> {
@@ -1631,7 +1638,7 @@ impl Host for WindowsHost {
             return tokio::select! {
                 biased;
                 _ = connection.changed() => Latency::error("Подключение изменилось во время проверки"),
-                result = latency::direct_get(&settings.probe_url) => result,
+                result = latency::direct_get(&settings.probe_url, settings.server_timeout()) => result,
             };
         }
         let port = *connection.borrow_and_update();
@@ -1642,7 +1649,7 @@ impl Host for WindowsHost {
         tokio::select! {
             biased;
             _ = connection.changed() => Latency::error("Подключение изменилось во время проверки"),
-            result = latency::proxy_get(&settings.probe_url, &proxy_url, None) => result,
+            result = latency::proxy_get(&settings.probe_url, &proxy_url, None, settings.server_timeout()) => result,
         }
     }
     fn probe_many<'a>(
@@ -1653,13 +1660,8 @@ impl Host for WindowsHost {
         let (local, remote): (Vec<_>, Vec<_>) = profiles
             .into_iter()
             .partition(|(_, profile)| profile.protocol() == zapret::SOURCE);
-        // Every Concord probe starts and verifies a complete optional engine.
-        // Do not launch an unbounded number of native processes for a large subscription.
-        let concurrency = if settings.core == "concord" {
-            remote.len().clamp(1, 4)
-        } else {
-            remote.len().max(1)
-        };
+        // Each probe starts a native core, sometimes also an Xray sidecar.
+        let concurrency = settings.core_memory.launch_probe_width();
         let measure = move |(key, profile)| async move { (key, self.probe(&profile, settings).await) };
         // WinDivert handles system traffic, so test strategies one at a time after the remote checks.
         stream::iter(remote)
@@ -1679,7 +1681,7 @@ impl Host for WindowsHost {
             }
             let mut probe = Session::new(&self.directory, true);
             let result = match self.start_zapret(&mut probe, p).await {
-                Ok(()) => latency::direct_get(&s.probe_url).await,
+                Ok(()) => latency::direct_get(&s.probe_url, s.server_timeout()).await,
                 Err(error) => Latency::error(&error),
             };
             let _ = probe.stop().await;
@@ -1709,7 +1711,7 @@ impl Host for WindowsHost {
             self.assets.clone(),
             Arc::new(std::sync::Mutex::new(Default::default())),
         );
-        let timeout = Duration::from_secs(if p.protocol() == "qwdtt" { 140 } else { 30 });
+        let timeout = Duration::from_secs(if p.protocol() == "qwdtt" { 140 } else { 30 }) + s.server_timeout();
         let result = tokio::time::timeout(timeout, async {
             host.connect(p, &settings).await?;
             Ok::<_, String>(latency::proxy(&settings).await)

@@ -17,6 +17,25 @@ import kotlin.test.*
 /** Drives the same settings picker and save command as Android/desktop, with no native client. */
 @OptIn(InternalComposeUiApi::class, ExperimentalComposeUiApi::class)
 class IncyPingUiTest {
+    @Test fun serverListKeepsOrderUntilTheLastMeasurement() {
+        fun state(running: Boolean, ms: Int) = buildJsonObject {
+            put("measuring", running)
+            putJsonArray("profiles") {
+                for (id in listOf("a", "b")) add(buildJsonObject { put("key", id) })
+            }
+            putJsonObject("latency") {
+                putJsonObject("a") { put("milliseconds", ms) }
+                putJsonObject("b") { put("milliseconds", 10) }
+            }
+        }
+        val before = ServerRows(state(false, 50), null)
+        val during = ServerRows(state(true, 1), before)
+        val done = ServerRows(state(false, 1), during)
+        kotlin.test.assertSame(before.sorted, during.sorted)
+        kotlin.test.assertEquals("b", during.sorted.first().text("key"))
+        kotlin.test.assertEquals("a", done.sorted.first().text("key"))
+    }
+
     @Test fun missingPreferenceStartsAtProxyGet() = checkPicker(null, false)
     @Test fun invalidPreferenceStartsAtProxyGet() = checkPicker("obsolete", false)
     @Test fun explicitIncySurvivesUpgrade() = checkPicker("incy", true)

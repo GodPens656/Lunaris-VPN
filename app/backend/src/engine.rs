@@ -100,7 +100,10 @@ pub trait Host: Send + Sync {
     async fn probe_active(&self, settings: &Settings, _proxy_only: bool) -> Latency {
         latency::proxy(settings).await
     }
-    async fn check_http_sites(&self, _site: Option<&str>) -> Result<Value> {
+    async fn check_http_sites(&self, site: Option<&str>) -> Result<Value> {
+        self.diagnostic(latency::Diagnostic::Sites(site)).await
+    }
+    async fn diagnostic(&self, _check: latency::Diagnostic<'_>) -> Result<Value> {
         Err("Проверка сайтов недоступна.".into())
     }
     async fn qwdtt_vk_status(&self) -> Result<Value> {
@@ -1648,16 +1651,19 @@ impl Engine {
             };
             return Ok(json!({"status":i.core.status, "has_target":has_target}));
         }
-        if method == "check_http_sites" {
+        if method == "check_http_sites" || method == "public_ip" {
             let site = args
                 .get("site")
                 .map(|value| value.as_str().ok_or("Некорректный адрес сайта."))
                 .transpose()?;
-            if matches!(
-                self.inner.lock().await.core.status.as_str(),
-                "connecting" | "disconnecting"
-            ) {
+            let status = self.inner.lock().await.core.status.clone();
+            if matches!(status.as_str(), "connecting" | "disconnecting") {
                 return Err("Дождитесь завершения переключения VPN.".into());
+            }
+            if method == "public_ip" {
+                return self.host.diagnostic(latency::Diagnostic::Ip {
+                    connected: status == "connected",
+                }).await;
             }
             return self.host.check_http_sites(site).await;
         }
@@ -2284,9 +2290,9 @@ impl Host for AndroidHost {
         serde_json::from_value(self.invoke("snapshot", json!({})).await?)
             .map_err(|_| "Android VPN-служба вернула некорректное состояние.".into())
     }
-    async fn check_http_sites(&self, site: Option<&str>) -> Result<Value> {
+    async fn diagnostic(&self, check: latency::Diagnostic<'_>) -> Result<Value> {
         let route = self.site_check_route().await?;
-        let results = latency::check_http_sites(route.map(|(port, _)| port), site).await?;
+        let results = check.run(route.map(|(port, _)| port)).await?;
         if self.site_check_route().await.ok() != Some(route) {
             return Err("Подключение изменилось во время проверки.".into());
         }
@@ -2315,6 +2321,7 @@ impl Host for AndroidHost {
                     &settings.probe_url,
                     &format!("http://127.0.0.1:{port}"),
                     None,
+                    settings.server_timeout(),
                 )
                 .await;
                 if self.site_check_route().await.ok() != Some(Some(route)) {
@@ -2389,7 +2396,7 @@ impl Host for AndroidHost {
             let result = async {
                 start.await?;
                 Ok::<_, String>(
-                    android_proxy_get(&settings.probe_url, port, "lunaris", &password).await,
+                    android_proxy_get(&settings, port, "lunaris", &password).await,
                 )
             };
             let result = tokio::select! {
@@ -2421,8 +2428,8 @@ impl AndroidHost {
         let (mihomo, sing_box) =
             crate::config::android_probe_batch(candidates, &settings, &results);
         tokio::join!(
-            self.run_probe_group(mihomo, true, &settings.probe_url, &results),
-            self.run_probe_group(sing_box, false, &settings.probe_url, &results),
+            self.run_probe_group(mihomo, true, &settings, &results),
+            self.run_probe_group(sing_box, false, &settings, &results),
         );
     }
 
@@ -2430,7 +2437,7 @@ impl AndroidHost {
         &self,
         group: Option<config::AndroidProbeGroup>,
         mihomo: bool,
-        url: &str,
+        settings: &Settings,
         results: &tokio::sync::mpsc::UnboundedSender<(String, Latency)>,
     ) {
         let Some(group) = group else { return };
@@ -2444,7 +2451,7 @@ impl AndroidHost {
             .invoke(
                 "proxy_probe_start",
                 json!({
-                    "id": id, "config": group.config.to_string(), "probe_url": url,
+                    "id": id, "config": group.config.to_string(), "probe_url": settings.probe_url,
                     "mihomo": mihomo,
                 }),
             )
@@ -2453,17 +2460,17 @@ impl AndroidHost {
             Ok(_) => {
                 let password = group.password.as_str();
                 stream::iter(group.probes)
-                    .for_each_concurrent(None, |probe| async move {
+                    .for_each_concurrent(settings.core_memory.launch_probe_width() * 2, |probe| async move {
                         let result = if let Some((port, qwdtt)) = probe.sidecar {
                             if wait_for_probe_port(port, if qwdtt { 120 } else { 12 }).await {
-                                android_proxy_get(url, probe.port, &probe.username, password).await
+                                android_proxy_get(settings, probe.port, &probe.username, password).await
                             } else if qwdtt {
                                 Latency::error("Ядро qWDTT не подтвердило подключение")
                             } else {
                                 Latency::error("Мост Xray не запустился")
                             }
                         } else {
-                            android_proxy_get(url, probe.port, &probe.username, password).await
+                            android_proxy_get(settings, probe.port, &probe.username, password).await
                         };
                         let _ = results.send((probe.key, result));
                     })
@@ -2547,14 +2554,15 @@ async fn wait_for_probe_port(port: u16, seconds: u64) -> bool {
     .is_ok()
 }
 
-async fn android_proxy_get(url: &str, port: u16, username: &str, password: &str) -> Latency {
+async fn android_proxy_get(settings: &Settings, port: u16, username: &str, password: &str) -> Latency {
     if !wait_for_probe_port(port, 4).await {
         return Latency::error("Локальный порт проверки Android недоступен.");
     }
     latency::proxy_get(
-        url,
+        &settings.probe_url,
         &format!("socks5h://127.0.0.1:{port}"),
         Some((username, password)),
+        settings.server_timeout(),
     )
     .await
 }

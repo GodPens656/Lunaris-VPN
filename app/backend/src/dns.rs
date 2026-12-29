@@ -98,12 +98,6 @@ pub(crate) fn migrate_saved_cloudflare(state: &mut serde_json::Value) {
     let Some(s) = state.get_mut("settings").and_then(serde_json::Value::as_object_mut) else {
         return;
     };
-    let had_cloudflare = ["dns_server", "bootstrap_dns"].iter().any(|key| {
-        s.get(*key).and_then(|v| v.as_str()).is_some_and(cloudflare_ip)
-    }) || s.get("dns_tls_name").and_then(|v| v.as_str()).is_some_and(cloudflare_name);
-    if !s.contains_key("cloudflare_dns") && had_cloudflare {
-        s.insert("cloudflare_dns".into(), true.into());
-    }
     if s.get("cloudflare_dns").and_then(|v| v.as_bool()) == Some(true) {
         // These omitted fields used the old Cloudflare defaults on this vault.
         for (key, value) in [("dns_server", PRESETS[0].dns_server),

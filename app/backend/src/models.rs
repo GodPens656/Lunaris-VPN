@@ -119,6 +119,7 @@ pub struct Settings {
     pub update_on_start: bool,
     pub update_minutes: u32,
     pub probe_url: String,
+    pub server_timeout_secs: u64,
     pub verify_connection: bool,
     pub ping_on_start: bool,
     pub core_memory: CoreMemory,
@@ -167,6 +168,7 @@ impl Default for Settings {
             update_on_start: true,
             update_minutes: 360,
             probe_url: "https://www.gstatic.com/generate_204".into(),
+            server_timeout_secs: 5,
             verify_connection: false,
             ping_on_start: true,
             core_memory: CoreMemory::default(),
@@ -194,6 +196,9 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn server_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.server_timeout_secs)
+    }
     pub fn normalized_bypass_domains(&self) -> Result<Vec<String>> {
         let mut domains = Vec::new();
         for value in &self.bypass_domains {
@@ -234,6 +239,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !(1..=30).contains(&self.server_timeout_secs) {
+            return Err("Введите тайм-аут сервера от 1 до 30 секунд.".into());
+        }
         crate::transport_preferences::validate(&self.profile_transports)?;
         if !matches!(self.core.as_str(), "sing-box" | "sing-box-only" | "mihomo" | "concord") {
             return Err("Неизвестное ядро подключения.".into());

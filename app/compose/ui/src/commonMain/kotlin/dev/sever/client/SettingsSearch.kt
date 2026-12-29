@@ -39,6 +39,7 @@ private val settingSearchIndex = listOf(
     entry("connection", "mixed_port", "Порт прокси", "сокет socks http порт", "desktop"),
     entry("connection", "api_port", "Порт управления", "api", "desktop"),
     entry("connection", "ipv6", "Поддержка IPv6", "ip v6"),
+    entry("connection", "server_timeout_secs", "Тайм-аут проверки сервера", "таймаут timeout пинг задержка секунды ожидание"),
     entry("connection", "verify_connection", "Проверять HTTPS при подключении", "проверка доступности интернета соединения"),
     entry("connection", "probe-method", "Метод проверки серверов", "пинг ping задержка скорость отклика proxy get проксигет incy icmp tcp"),
     entry("connection", "probe_url", "Адрес проверки HTTPS", "url адрес теста сети ping"),

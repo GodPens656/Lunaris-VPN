@@ -628,8 +628,8 @@ async fn delayed_android_start_waits_for_terminal_result_and_never_treats_permis
                 .filter(|(event,_,_)| event == "start")
                 .map(|(_, name, core)| (name.clone(), core.clone())).collect();
             let trace: Vec<_> = starts.iter().map(|(n,c)| (n.as_str(),c.as_str())).collect();
-            assert_eq!(trace, [("P","sing-box-only"), ("P","sing-box-only"), ("P","sing-box-only"),
-                ("P","mihomo"), ("P","mihomo"), ("P","sing-box"), ("P","sing-box"),
+            assert_eq!(trace, [("P","sing-box"), ("P","sing-box-only"), ("P","sing-box-only"),
+                ("P","sing-box-only"), ("P","mihomo"), ("P","mihomo"), ("P","sing-box"),
                 ("P","sing-box"), ("R","sing-box-only")]);
         } else {
             assert_eq!(s["status"], "error");

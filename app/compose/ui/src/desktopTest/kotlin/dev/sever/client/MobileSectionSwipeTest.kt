@@ -86,6 +86,10 @@ class MobileSectionSwipeTest {
             }
             fail("Header and selected tab did not both reach: $name")
         }
+        fun dragLens(from: String, to: String) {
+            drag(checkNotNull(tab(from)).boundsInRoot.center, checkNotNull(tab(to)).boundsInRoot.center)
+            capture("lens-settled")
+        }
         fun tap(name: String) {
             val node = checkNotNull(tab(name))
             val center = node.boundsInRoot.center
@@ -131,6 +135,16 @@ class MobileSectionSwipeTest {
             p.tap("Журнал"); p.section("Журнал")
             p.left(); p.section("Журнал")
             p.right(); p.section("Настройки")
+        }
+    }
+
+    @Test fun lensCanBeDraggedAcrossSeveralTabs() {
+        Phone().use { p ->
+            p.section("Главная")
+            p.dragLens("Главная", "Настройки")
+            p.section("Настройки")
+            p.dragLens("Настройки", "Серверы")
+            p.section("Серверы")
         }
     }
 

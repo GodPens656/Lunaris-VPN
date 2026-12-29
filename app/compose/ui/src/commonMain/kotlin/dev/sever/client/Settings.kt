@@ -74,6 +74,8 @@ internal fun LazyListScope.settings(
                 ProbeMethodPicker(model, "Метод проверки серверов",
                     enabled = !state.flag("auto_selecting") || state.text("status") != "connecting", showHelp = true)
             }
+            TextSetting(model, "Тайм-аут проверки сервера, с", "server_timeout_secs", numeric = true,
+                help = "От 1 до 30 секунд на ответ каждого сервера. По умолчанию — 5 секунд.")
             TextSetting(model, "Адрес проверки HTTPS", "probe_url")
             Toggle(model, "Пинг при запуске", "ping_on_start")
             Caption("Один раз проверяет обычные VPN-серверы выбранным методом после обновления подписок. Не подключает VPN. Без сети проверка пропускается.")

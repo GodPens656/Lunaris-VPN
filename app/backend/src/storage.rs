@@ -49,10 +49,19 @@ impl Repository {
                         .or_insert(serde_json::json!("mihomo"));
                 }
             }
+            // The timeout field is always serialized starting with this release.
+            let legacy = value.pointer("/settings/server_timeout_secs").is_none();
+            let implicit_dns = value.pointer("/settings/cloudflare_dns").is_none();
             crate::dns::migrate_saved_cloudflare(&mut value);
             crate::proxy_ping::normalize_saved_method(&mut value);
             let mut state: State = serde_json::from_value(value)
                 .map_err(|_| "Хранилище повреждено. Исходный файл сохранён.")?;
+            if legacy {
+                state.settings.verify_connection = false;
+            }
+            if implicit_dns && crate::dns::uses_cloudflare(&state.settings) {
+                crate::dns::replace_cloudflare(&mut state.settings);
+            }
             // The former Windows Xray choice maps to the hybrid mode, which
             // still uses Xray for compatible VLESS and Trojan profiles.
             if state.settings.core == "xray" {

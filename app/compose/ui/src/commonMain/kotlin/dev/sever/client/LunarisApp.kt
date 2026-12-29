@@ -4,6 +4,14 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.drawscope.scale
+import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.roundToInt
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -280,9 +288,9 @@ fun LunarisApp(
         windowAppearance(true, Color(0xFF090B29), Color.White)
     } else windowAppearance(look.dark, look.base, look.ink)
     val snapshot = model.snapshot
-    val profiles = snapshot?.objects("profiles").orEmpty()
+    val profiles = model.serverRows?.all.orEmpty()
     val selected = snapshot?.text("selected")
-    val profile = profiles.find { it.text("key") == selected }
+    val profile = remember(profiles, selected) { profiles.find { it.text("key") == selected } }
     val selectedName = profile?.text("name")?.takeIf { (appearance.showFlag || appearance.showHall) && !appearance.liteMode }
     val serverFlag = remember(selectedName) { selectedName?.let(::firstServerFlag) }
     val hallLandmark = remember(selectedName, appearance.showHall, appearance.showLandmarks) {
@@ -708,7 +716,48 @@ private fun NavigationItems(
     val page = pager.navigationPage()
     val animateIndicator = LocalScreenTransitions.current &&
         (rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f) > 0f
-    val tabs = modifier.fillMaxWidth().drawWithCache {
+    val lens = remember(pager) { Animatable(page.ordinal.toFloat()) }
+    var held by remember(horizontal, enabled, look.glass) { mutableStateOf<Float?>(null) }
+    val latestSelect by rememberUpdatedState(select)
+    val draggingPage by pager.interactionSource.collectIsDraggedAsState()
+    if (look.glass) {
+        LaunchedEffect(pager, animateIndicator, horizontal, enabled) {
+            snapshotFlow {
+                val finger = held
+                val follow = finger != null || draggingPage
+                val target = finger ?: if (draggingPage && animateIndicator)
+                    pager.currentPage + pager.currentPageOffsetFraction else pager.targetPage.toFloat()
+                target to follow
+            }.collectLatest { (target, follow) ->
+                if (follow || !animateIndicator) lens.snapTo(target)
+                else lens.animateTo(target, spring(dampingRatio = 0.78f, stiffness = 520f))
+            }
+        }
+    }
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == LayoutDirection.Rtl
+    val gesture = if (!look.glass || !enabled) Modifier else Modifier.pointerInput(horizontal, small, rtl) {
+        val count = Page.entries.size
+        val gap = spacing.toPx()
+        fun track(point: Offset) {
+            val value = if (horizontal) {
+                val x = if (rtl) size.width - point.x else point.x
+                x * count / size.width - 0.5f
+            } else (point.y + gap / 2) * count / (size.height + gap) - 0.5f
+            held = value.coerceIn(0f, count - 1f)
+        }
+        fun finish() {
+            held?.let { latestSelect(Page.entries[it.roundToInt()]) }
+            held = null
+        }
+        if (horizontal) detectHorizontalDragGestures(::track, ::finish, { held = null }) { change, _ ->
+            change.consume()
+            track(change.position)
+        } else detectVerticalDragGestures(::track, ::finish, { held = null }) { change, _ ->
+            change.consume()
+            track(change.position)
+        }
+    }
+    val tabs = modifier.fillMaxWidth().then(gesture).drawWithCache {
         val count = Page.entries.size
         val gap = spacing.toPx()
         val width = if (horizontal) size.width / count else size.width
@@ -717,34 +766,53 @@ private fun NavigationItems(
             listOf(look.accent.copy(alpha = if (look.dark) 0.30f else 0.14f),
                 look.accent.copy(alpha = if (look.dark) 0.50f else 0.28f)), endY = height.coerceAtLeast(1f),
         ) else SolidColor(look.lens)
-        val corner = CornerRadius(16.dp.toPx())
+        val corner = CornerRadius(if (look.glass) minOf(width, height) * 0.48f else 16.dp.toPx())
+        val rim = Brush.linearGradient(
+            0f to Color.White.copy(alpha = 0.87f), 0.35f to Color.White.copy(alpha = 0.16f),
+            0.68f to look.accent.copy(alpha = 0.36f), 1f to Color.White.copy(alpha = 0.76f),
+            end = Offset(width, height))
+        val shine = Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.23f),
+            Color.Transparent, Color.White.copy(alpha = 0.08f)), endY = height.coerceAtLeast(1f))
         val strokeWidth = 1.dp.toPx()
         val stroke = Stroke(strokeWidth)
         onDrawBehind {
             if (width <= strokeWidth || height <= strokeWidth) return@onDrawBehind
             // Read pixel-level movement only during draw, never recompose all tabs per frame.
-            val position = if (animateIndicator) (pager.currentPage + pager.currentPageOffsetFraction)
+            val position = if (look.glass) lens.value.coerceIn(0f, count - 1f) else if (animateIndicator) (pager.currentPage + pager.currentPageOffsetFraction)
                 .coerceIn(0f, (count - 1).toFloat()) else page.ordinal.toFloat()
             val x = if (!horizontal) 0f else if (layoutDirection == LayoutDirection.Rtl) {
                 (count - 1 - position) * width
             } else position * width
             val y = if (horizontal) 0f else position * (height + gap)
             translate(x, y) {
-                drawRoundRect(fill, size = Size(width, height), cornerRadius = corner)
-                drawRoundRect(look.accent.copy(alpha = 0.32f), Offset(strokeWidth / 2, strokeWidth / 2),
-                    Size(width - strokeWidth, height - strokeWidth), corner, style = stroke)
+                val stretch = if (look.glass && animateIndicator)
+                    (kotlin.math.abs(lens.velocity) * 0.007f + if (held != null) 0.08f else 0f).coerceAtMost(0.18f)
+                    else 0f
+                scale(if (horizontal) 1f + stretch else 1f - stretch / 4,
+                    if (horizontal) 1f - stretch / 4 else 1f + stretch, Offset(width / 2, height / 2)) {
+                    drawRoundRect(fill, size = Size(width, height), cornerRadius = corner)
+                    if (look.glass) drawRoundRect(shine, size = Size(width, height), cornerRadius = corner)
+                    drawRoundRect(if (look.glass) rim else SolidColor(look.accent.copy(alpha = 0.32f)),
+                        Offset(strokeWidth / 2, strokeWidth / 2),
+                        Size(width - strokeWidth, height - strokeWidth), corner, style = stroke)
+                }
             }
         }
+    }
+    fun Modifier.magnify(destination: Page) = if (!look.glass || !animateIndicator) this else graphicsLayer {
+        val focus = (1f - kotlin.math.abs(lens.value - destination.ordinal)).coerceIn(0f, 1f)
+        scaleX = 1f + focus * if (held != null) 0.095f else 0.04f
+        scaleY = scaleX
     }
     if (horizontal) {
         Row(tabs) {
             Page.entries.forEach { destination ->
-                NavigationItem(destination, page == destination, small, Modifier.weight(1f), enabled) { select(destination) }
+                NavigationItem(destination, page == destination, small, Modifier.weight(1f).magnify(destination), enabled) { select(destination) }
             }
         }
     } else Column(tabs, verticalArrangement = Arrangement.spacedBy(spacing)) {
         Page.entries.forEach { destination ->
-            NavigationItem(destination, page == destination, small, Modifier.fillMaxWidth(), enabled) { select(destination) }
+            NavigationItem(destination, page == destination, small, Modifier.fillMaxWidth().magnify(destination), enabled) { select(destination) }
         }
     }
 }
@@ -992,12 +1060,10 @@ private fun LazyListScope.servers(
     val sources = (state.objects("subscriptions") + state.objects("builtin_sources"))
         .associate { it.text("id").orEmpty() to it.text("name").orEmpty() }
     val latency = state.obj("latency")
-    val scoped = state.objects("profiles").filter { source == "all" || (it.text("source_id") ?: "manual") == source }
+    val rows = model.serverRows ?: return
+    val scoped = if (model.settings.flag("auto_sort_ping")) rows.sorted else rows.scoped
     val query = search.orEmpty().trim()
-    val profiles = if (query.isEmpty()) scoped else scoped.filter { visibleProfile(it, query) }
-    val visible = if (model.settings.flag("auto_sort_ping")) profiles.sortedBy {
-        latency.obj(it.text("key").orEmpty()).number("milliseconds") ?: Double.POSITIVE_INFINITY
-    } else profiles
+    val visible = if (query.isEmpty()) scoped else scoped.filter { visibleProfile(it, query) }
     if (search == null && state.array("profiles").isEmpty()) {
         if (showMode) item {
             Panel {

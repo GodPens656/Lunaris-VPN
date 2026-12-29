@@ -30,6 +30,19 @@ pub(super) const ORDER: [Recipe; 9] = [
     Recipe::HybridMux,
 ];
 
+// Server discovery is independent of the order for a manually selected profile.
+pub(super) const SERVER_ORDER: [Recipe; 9] = [
+    Recipe::Hybrid,
+    Recipe::Sing,
+    Recipe::SingFragment,
+    Recipe::SingMux,
+    Recipe::Concord,
+    Recipe::Mihomo,
+    Recipe::MihomoMux,
+    Recipe::HybridFragment,
+    Recipe::HybridMux,
+];
+
 impl Recipe {
     pub(super) fn next_stage(self) -> usize {
         ORDER.iter().position(|&r| r == self).expect("recipe appears in ORDER") + 1
@@ -415,9 +428,8 @@ pub(super) async fn choose(
     }
 }
 
-/// Within one source/priority group, compare latency only among responders
-/// to the first working recipe. Resume at the next stage only if ALL real
-/// starts from this one failed. A missed probe is never proof a server is down.
+/// Rank servers on the first working recipe. Then compare remaining cores
+/// only for the fastest responder, keeping the original stage for retries.
 pub(super) async fn rank(
     host: &dyn Host,
     profiles: Vec<(String, Profile)>,
@@ -431,17 +443,24 @@ pub(super) async fn rank(
     let mut trace = Trace::new(Some(log), "Проверка списка серверов");
     trace.line(format!("кандидатов: {}", profiles.len()));
     let mut failures: BTreeMap<String, Latency> = BTreeMap::new();
-    let all_stages = stages.end == ORDER.len();
+    let all_stages = stages.end == SERVER_ORDER.len();
+    let compare = stages.start == 0 && all_stages;
+    let mut winner = None;
+    let mut fallback = None;
     let mut measured: BTreeMap<String, (f64, AutomaticCoreConfig)> = BTreeMap::new();
     let mut complete = true;
     let mut resume = None;
     let deadline = Instant::now() + Duration::from_secs(100);
     tokio::pin!(concord_check);
     'round: for next in stages {
-        let recipe = ORDER[next];
+        let recipe = SERVER_ORDER[next];
+        if let Some((_, core)) = &winner {
+            if recipe.core() == *core { continue; }
+        }
         let concord_installed = recipe == Recipe::Concord && concord_check.as_mut().await;
         let mut skipped = BTreeMap::new();
         let group: Vec<_> = profiles.iter().filter_map(|(key,p)| {
+            if winner.as_ref().is_some_and(|(selected, _)| selected != key) { return None; }
             if rejected == Some((key.as_str(), recipe)) { return None; }
             match candidate_result(p, settings, recipe, host.android(), concord_installed) {
                 Ok(_) => Some((key.clone(), p.clone())),
@@ -484,13 +503,13 @@ pub(super) async fn rank(
                         } else {
                             good += 1;
                             if let Some((_, p)) = batch.iter().find(|(k, _)| k == &key) {
-                                measured.insert(
-                                    key,
-                                    (
-                                        result.milliseconds.unwrap(),
-                                        record(p, settings, host.android(), recipe),
-                                    ),
-                                );
+                                let ms = result.milliseconds.unwrap();
+                                if measured.get(&key).is_none_or(|(best, _)| ms < *best) {
+                                    if fallback.is_none() {
+                                        fallback = measured.get(&key).map(|(_, c)| (key.clone(), c.clone()));
+                                    }
+                                    measured.insert(key, (ms, record(p, settings, host.android(), recipe)));
+                                }
                             }
                         }
                     }
@@ -513,15 +532,17 @@ pub(super) async fn rank(
         let details = problems.into_iter().map(|(reason, count)| format!("{reason}: {count}")).collect::<Vec<_>>().join("; ");
         trace.line(format!("{} — успешных: {good}, проблем: {failed}{}", recipe.description(),
             if details.is_empty() { String::new() } else { format!(" ({details})") }));
-        if !measured.is_empty() {
-            if next + 1 < ORDER.len() {
-                resume = Some(next + 1);
-                trace.line("есть подходящий вариант; следующие способы сейчас не проверяем");
-            }
-            break;
+        if winner.is_none() && !measured.is_empty() {
+            resume = (next + 1 < SERVER_ORDER.len()).then_some(next + 1);
+            if !compare { break; }
+            winner = profiles.iter()
+                .filter_map(|(key, _)| measured.get(key).map(|(ms, _)| (key, ms)))
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(key, _)| (key.clone(), recipe.core()));
+            trace.line("сервер выбран, сравниваем задержку через остальные ядра");
         }
     }
-    let mut ranked = super::server_priority::Ranking { complete, resume, ..Default::default() };
+    let mut ranked = super::server_priority::Ranking { complete, resume, fallback, ..Default::default() };
     // Untried lower stages (including an active native winner elsewhere)
     // cannot certify failures for the ping cache or authorize reserve fallback.
     if measured.is_empty() && complete && all_stages {

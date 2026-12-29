@@ -182,13 +182,13 @@ function settingValue(key){return settingsDrafts.has(key)?settingsDrafts.get(key
 function settingError(key){const error=settingsDrafts.get(key)?.error||'';return `<span class="helper field-error" id="setting-error-${key}" ${error?'':'hidden'}>${esc(error)}</span>`;}
 function settingAttributes(key){return `aria-describedby="setting-error-${key}"${settingsDrafts.get(key)?.error?' aria-invalid="true"':''}`;}
 function input(label,key,type='text',help='',readOnly=false){
- const [min,max]=key==='auto_server_minutes'?[1,10080]:key==='update_minutes'?[0,10080]:[1024,65535];
+ const [min,max]=key==='server_timeout_secs'?[1,30]:key==='auto_server_minutes'?[1,10080]:key==='update_minutes'?[0,10080]:[1024,65535];
  return `<label class="field">${label}<input name="${key}" type="${type}" value="${esc(settingValue(key))}" ${settingAttributes(key)} ${readOnly?'readonly':''} ${type==='number'?`step="1" min="${min}" max="${max}" required`:type==='url'?'required':''}>${help?`<span class="helper">${help}</span>`:''}${settingError(key)}</label>`;
 }
 function select(label,key,options){return `<label class="field">${label}<select name="${key}" ${settingAttributes(key)}>${options.map(([v,l])=>`<option value="${v}" ${settingValue(key)===v?'selected':''}>${l}</option>`).join('')}</select>${settingError(key)}</label>`;}
 function check(label,key,help=''){return `<label class="check-field"><input type="checkbox" name="${key}" ${settingAttributes(key)} ${settingValue(key)?'checked':''}><span>${label}${help?`<small>${help}</small>`:''}${settingError(key)}</span></label>`;}
 function section(title,ico,content,open=false){return `<details class="card settings-section" ${open?'open':''}><summary>${icon(ico)}${title}</summary><div class="settings-content">${content}</div></details>`;}
-function dnsPresets(){return (state.dns_presets??[]).filter(preset=>preset.id!=='cloudflare'||settingValue('cloudflare_dns')!==false).map(preset=>({...preset,bootstrap_dns:preset.bootstrap_dns??preset.dns_server}));}
+function dnsPresets(){return (state.dns_presets??[]).filter(preset=>preset.id!=='cloudflare'||settingValue('cloudflare_dns')===true).map(preset=>({...preset,bootstrap_dns:preset.bootstrap_dns??preset.dns_server}));}
 function dnsPreset(){return customDns?'custom':dnsPresets().find(preset=>dnsKeys.every(key=>settingValue(key)===preset[key]))?.id||'custom';}
 function dnsFields(){
  const readOnly=dnsPreset()!=='custom';
@@ -261,7 +261,7 @@ function settings(){
  const a=state.platform==='android';
  const cores=[['sing-box','sing-box / Xray'],['sing-box-only','sing-box'],['mihomo','Mihomo']];
  return `<form id="settings-form">
- ${section('Подключение','shield',`<div class="field-grid">${!a?select('Режим','mode',connectionModes):''}${select('Ядро','core',cores)}${!a?input('Порт прокси','mixed_port','number')+input('Порт управления','api_port','number'):''}</div>${check('IPv6','ipv6')}${check('Проверять HTTPS при подключении','verify_connection','Подтверждает доступ к интернету перед статусом «Подключено».')}${select('Способ проверки задержки','latency_method',latencyMethods)}${input('Адрес проверки HTTPS','probe_url','url')}${!a?input('Путь к sing-box (необязательно)','core_path')+input('Путь к Mihomo (необязательно)','mihomo_path')+'<p class="helper">Режим TUN требует запуска приложения от имени администратора.</p>':''}`)}
+ ${section('Подключение','shield',`<div class="field-grid">${!a?select('Режим','mode',connectionModes):''}${select('Ядро','core',cores)}${!a?input('Порт прокси','mixed_port','number')+input('Порт управления','api_port','number'):''}</div>${check('IPv6','ipv6')}${check('Проверять HTTPS при подключении','verify_connection','Подтверждает доступ к интернету перед статусом «Подключено».')}${select('Способ проверки задержки','latency_method',latencyMethods)}${input('Тайм-аут проверки сервера, с (1–30)','server_timeout_secs','number')+input('Адрес проверки HTTPS','probe_url','url')}${!a?input('Путь к sing-box (необязательно)','core_path')+input('Путь к Mihomo (необязательно)','mihomo_path')+'<p class="helper">Режим TUN требует запуска приложения от имени администратора.</p>':''}`)}
  ${section('Маршрутизация','routing',routingSettings())}
  ${section('Серверы','servers',`${check('Автоподбор VPN-сервера','auto_server','При подключении проверяет серверы выбранным методом. Для qWDTT используется PROXY GET.')}${check('Не сменять автовыбранный сервер, если он работает','keep_working_auto_server')}${input('Интервал автоподбора, минуты','auto_server_minutes','number','Как часто проверять серверы выбранного источника при включённом автоподборе. От 1 до 10 080 минут.')}${exclusions('server')}${check('Автосортировка по пингу','auto_sort_ping','Меньший пинг выше; недоступные и непроверенные серверы в конце.')}`)}
  ${!a?section('Окно и трей','settings',`${check('Сворачивать в трей','minimize_to_tray','При нажатии кнопки сворачивания окно скрывается в трей.')}${check('Оставлять в трее при закрытии окна','close_to_tray','VPN продолжает работать. Для завершения выберите «Выход» в меню трея.')}<p class="helper">Нажмите значок в трее, чтобы открыть приложение; правая кнопка открывает меню управления.</p>`):''}
@@ -296,7 +296,7 @@ function render(){
  updateStatus();lastSignature=signature();
  updateSettingsSaveStatus();
 }
-function signature(){return state?JSON.stringify([state.profiles,state.subscriptions,state.selected,state.latency,state.measuring,state.settings.auto_sort_ping,state.settings.auto_server,state.auto_selecting,state.auto_server_result,state.auto_server_error,state.error,state.subscriptions.map(s=>{const expiry=subscriptionExpiry(s);return expiry?[expiry.status,expiry.status==='soon'?expiry.days:0]:null;})]):'';}
+function signature(){return state?JSON.stringify([state.profiles,state.subscriptions,state.selected,state.measuring?null:state.latency,state.measuring,state.settings.auto_sort_ping,state.settings.auto_server,state.auto_selecting,state.auto_server_result,state.auto_server_error,state.error,state.subscriptions.map(s=>{const expiry=subscriptionExpiry(s);return expiry?[expiry.status,expiry.status==='soon'?expiry.days:0]:null;})]):'';}
 function canCheckHttpSites(){return !!state&&!['connecting','disconnecting'].includes(state.status);}
 function updateHttpSites(){
  const button=$('#check-http-sites');
@@ -379,6 +379,14 @@ function accept(value){if(value?.snapshot)value=value.snapshot;if(!value?.profil
   }
   if(tab==='settings'&&previous&&['cloudflare_dns','auto_dns'].some(key=>previous.settings[key]!==state.settings[key])){
    const dns=$('#dns-settings');if(dns)dns.innerHTML=dnsSettings();
+  }
+  if(state.measuring && (tab==='home'||tab==='servers')){
+   for(const button of document.querySelectorAll('.select-server[data-key]')){
+    const key=button.dataset.key, result=state.latency[key];
+    if(previous?.latency[key]?.label===result?.label && previous?.latency[key]?.milliseconds===result?.milliseconds)continue;
+    const cell=button.parentElement.querySelector('.latency');
+    if(cell){cell.textContent=result?.label||'…';cell.classList.toggle('good',result?.milliseconds!=null);}
+   }
   }
   updateStatus();
  }

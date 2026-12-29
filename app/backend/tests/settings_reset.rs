@@ -348,23 +348,23 @@ async fn sparse_legacy_vaults_keep_explicit_dns_choices_and_default_only_missing
         (
             json!({"dns_server":"1.0.0.3"}),
             true,
-            true,
-            "1.0.0.3",
-            "1.1.1.1",
+            false,
+            "8.8.8.8",
+            "8.8.8.8",
         ),
         (
             json!({"bootstrap_dns":"2606:4700:4700::1001"}),
             true,
-            true,
-            "1.1.1.1",
-            "2606:4700:4700::1001",
+            false,
+            "8.8.8.8",
+            "8.8.8.8",
         ),
         (
             json!({"dns_tls_name":"One.One.One.One."}),
             true,
-            true,
-            "1.1.1.1",
-            "1.1.1.1",
+            false,
+            "8.8.8.8",
+            "8.8.8.8",
         ),
         (
             json!({"dns_server":"9.9.9.9","dns_tls_name":"dns.quad9.net"}),
@@ -397,8 +397,30 @@ async fn sparse_legacy_vaults_keep_explicit_dns_choices_and_default_only_missing
             assert_eq!(r.state.settings.dns_server, server);
             assert_eq!(r.state.settings.bootstrap_dns, bootstrap);
             if let Some(tls) = fields["dns_tls_name"].as_str() {
-                assert_eq!(r.state.settings.dns_tls_name, tls);
+                assert_eq!(r.state.settings.dns_tls_name, if tls == "One.One.One.One." { "dns.google" } else { tls });
             }
         }
     }
+}
+
+#[tokio::test]
+async fn upgrade_disables_https_once_and_preserves_new_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), &json!({"settings":{"verify_connection":true}}));
+    let host = Arc::new(Fake::default());
+    let mut repo = Repository::open(dir.path().into(), host.clone()).await.unwrap();
+    assert!(!repo.state.settings.verify_connection);
+    assert_eq!(repo.state.settings.server_timeout_secs, 5);
+    let mut state = repo.state.clone();
+    for invalid in [0, 31] {
+        state.settings.server_timeout_secs = invalid;
+        assert!(state.settings.validate().is_err());
+    }
+    state.settings.server_timeout_secs = 12;
+    state.settings.verify_connection = true;
+    repo.commit(state).await.unwrap();
+    drop(repo);
+    let repo = Repository::open(dir.path().into(), host).await.unwrap();
+    assert!(repo.state.settings.verify_connection);
+    assert_eq!(repo.state.settings.server_timeout().as_secs(), 12);
 }

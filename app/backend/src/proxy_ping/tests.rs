@@ -247,7 +247,7 @@ async fn get_reaches_only_the_explicit_loopback_proxy_and_keeps_http_errors() {
                 .await
                 .unwrap();
         });
-        let value = ProxyTiming::Incy.result(latency::proxy_get(&url, &proxy_url, None).await);
+        let value = ProxyTiming::Incy.result(latency::proxy_get(&url, &proxy_url, None, std::time::Duration::from_secs(5)).await);
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
@@ -279,11 +279,11 @@ async fn a_proxy_timeout_never_becomes_a_fast_ping_or_a_direct_retry() {
         std::future::pending::<()>().await;
     });
     let measured = tokio::time::timeout(
-        Duration::from_secs(8),
-        latency::proxy_get(&url, &proxy_url, None),
+        Duration::from_secs(3),
+        latency::proxy_get(&url, &proxy_url, None, Duration::from_secs(1)),
     )
     .await
-    .expect("the existing GET timeout must fire");
+    .expect("the configured GET timeout must fire");
     hang.abort();
     let error = measured
         .error

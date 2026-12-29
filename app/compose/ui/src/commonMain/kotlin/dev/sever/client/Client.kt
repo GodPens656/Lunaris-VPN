@@ -1,6 +1,10 @@
 package dev.sever.client
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -65,8 +69,31 @@ internal fun appUpdateArgs(lite: Boolean, version: String? = null): JsonObject =
 internal fun updateForBuild(candidate: JsonObject?, lite: Boolean): JsonObject? =
     candidate?.takeIf { !lite || it.text("edition") == "lite" } // fail closed with an older backend
 
+// Build list order outside composition. Keep rows stationary while probes arrive.
+internal class ServerRows(state: JsonObject, previous: ServerRows?) {
+    private val source = state.text("server_source") ?: "manual"
+    private val raw = state.array("profiles")
+    private val latency = state.obj("latency")
+    private val measuring = state.flag("measuring")
+    private val sameProfiles = previous != null && previous.raw == raw
+    val all: List<JsonObject> = if (sameProfiles) previous!!.all else state.objects("profiles")
+    val scoped: List<JsonObject> = if (sameProfiles && previous?.source == source) previous.scoped
+        else if (source == "all") all else all.filter { (it.text("source_id") ?: "manual") == source }
+    val sorted: List<JsonObject> = when {
+        previous != null && previous.scoped === scoped &&
+            (measuring || (!previous.measuring && previous.latency == latency)) -> previous.sorted
+        latency.isEmpty() -> scoped
+        else -> scoped.map { row ->
+            val key = row.text("key").orEmpty()
+            row to ((latency[key] as? JsonObject)?.number("milliseconds") ?: Double.POSITIVE_INFINITY)
+        }.sortedBy { it.second }.map { it.first }
+    }
+}
+
 internal class LunarisModel(private val client: Client, private val scope: CoroutineScope) {
-    var snapshot by mutableStateOf<JsonObject?>(null)
+    var serverRows by mutableStateOf<ServerRows?>(null)
+        private set
+    var snapshot by mutableStateOf<JsonObject?>(null, referentialEqualityPolicy())
         private set
     var startupError by mutableStateOf<String?>(null)
         private set
@@ -158,6 +185,19 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
     var lastConnectionReport by mutableStateOf<ConnectionAttemptReport?>(null)
         private set
 
+    private suspend fun prepareSnapshot(next: JsonObject, pollRevision: Int? = null) {
+        val old = snapshot
+        val rows = serverRows
+        fun prepare() = if (old == next) null else ServerRows(next, rows)
+        val prepared = if (next.array("profiles").size < 32 && (old?.array("profiles")?.size ?: 0) < 32)
+            prepare() else withContext(Dispatchers.Default) { prepare() }
+        if (pollRevision != null && (revision != pollRevision || commandGate.isLocked)) return
+        if (prepared != null) {
+            serverRows = prepared
+            acceptSnapshot(next)
+        }
+    }
+
     private fun acceptSnapshot(next: JsonObject) {
         connectionAttempts.observe(snapshot, next)
         lastConnectionReport = connectionAttempts.last
@@ -246,9 +286,10 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
     private var lastUpdateCheck = 0L
     private val settingJobs = mutableMapOf<String, Job>()
 
-    val settings: JsonObject
-        get() = JsonObject(snapshot?.obj("settings").orEmpty() +
+    val settings: JsonObject by derivedStateOf {
+        JsonObject(snapshot?.obj("settings").orEmpty() +
             ("automatic_core" to (if ("core" in connectionValues) JsonPrimitive(false) else snapshot?.get("automatic_core") ?: JsonPrimitive(false))) + connectionValues)
+    }
 
     private fun idleForReset() = snapshot?.allowsSettingsReset() == true && !togglePending &&
         !siteChecking && subscriptionUpdates.isEmpty() && !qwdttVkBusy && concordCommand == null &&
@@ -302,7 +343,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
             val initial = client.start()
             // Android's engine can outlive the Activity and its Binder. Let
             // the first poll below populate the button from the live service.
-            if (initial.text("platform") != "android") acceptSnapshot(initial)
+            if (initial.text("platform") != "android") prepareSnapshot(initial)
             refreshQwdttVkStatus()
         } catch (error: Exception) {
             startupError = fail(error)
@@ -316,7 +357,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
             val captured = revision
             try {
                 val current = client.request("snapshot") as JsonObject
-                if (revision == captured && !commandGate.isLocked) acceptSnapshot(current)
+                if (revision == captured && !commandGate.isLocked) prepareSnapshot(current, captured)
                 if (importLink == null) {
                     importLink = (client.request("take_import_link") as? JsonPrimitive)?.contentOrNull
                 }
@@ -331,6 +372,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
             val connecting = snapshot?.text("status") == "connecting"
             if (!connecting) fastPolls = 0
             val interval = when {
+                connecting && (snapshot?.array("profiles")?.size ?: 0) >= 100 -> 250L
                 connecting && fastPolls++ < 25 -> 80L
                 snapshot?.concordTransfer()?.phase == ConcordPhase.Downloading || coreVersionsChecking -> 300L
                 else -> 900L
@@ -427,7 +469,7 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
             }
         }
         if (next != null && next["settings"] is JsonObject) {
-            acceptSnapshot(next)
+            prepareSnapshot(next)
             if (next.text("status") == "connecting") pollWakeup.trySend(Unit)
         }
         revision++
@@ -594,6 +636,14 @@ internal class LunarisModel(private val client: Client, private val scope: Corou
                 onError(fail(error))
             }
         }
+    }
+
+    suspend fun publicIp(): JsonObject? = try {
+        (client.request("public_ip") as? JsonObject)?.takeIf { !it.text("ip").isNullOrBlank() }
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        null
     }
 
     fun checkSite(site: String = "") {

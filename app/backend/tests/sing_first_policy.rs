@@ -81,7 +81,8 @@ impl Host for Fake {
             }
         };
         if ok {
-            Latency::ok(if mihomo { 1. } else { 20. })
+            // Exercise the real native start and its failure even after core comparison.
+            Latency::ok(if native { 1. } else { 20. })
         } else {
             Latency::error("synthetic transport unavailable")
         }
@@ -185,7 +186,7 @@ async fn cached_mihomo_on_one_primary_does_not_skip_native_on_another_after_rest
     assert!(
         calls
             .iter()
-            .all(|c| c.name != "R" && c.core == "sing-box-only"),
+            .all(|c| c.name != "R" && (c.core != "mihomo" || c.name == "B")),
         "{calls:?}"
     );
     let starts: Vec<_> = calls
@@ -228,7 +229,7 @@ async fn permission_denied_after_native_probe_stops_without_more_kernel_or_reser
     assert!(
         calls
             .iter()
-            .all(|c| c.name == "A" && c.core == "sing-box-only"),
+            .all(|c| c.name == "A" && (!c.start || c.core == "sing-box-only")),
         "{calls:?}"
     );
     assert_eq!(calls.iter().filter(|c| c.start).count(), 1);
@@ -283,7 +284,7 @@ async fn periodic_keeps_working_native_without_probing_lower_cores_or_caching_pa
     assert!(
         calls
             .iter()
-            .all(|c| !c.start && c.name == "A" && c.core == "sing-box-only"),
+            .all(|c| !c.start && c.name == "A" && matches!(c.core.as_str(), "sing-box" | "sing-box-only")),
         "{calls:?}"
     );
     assert_eq!(after["active"], b);
