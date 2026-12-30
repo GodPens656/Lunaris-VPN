@@ -60,6 +60,7 @@ private val settingSearchIndex = listOf(
     entry("mobile-vpn", "mobile-unblock", "Снять аварийную блокировку", "интернет не работает снять блок", "mobile"),
     entry("servers", null, "Серверы", "источник резервный сервер"),
     entry("servers", "auto_server", "Автоподбор VPN-сервера", "автовыбор автоматически быстрый сервер подключить лучший сервер"),
+    entry("servers", "fast_auto_server", "Ускоренный автовыбор", "автоподбор быстрый mihomo задержка ядра"),
     entry("servers", "keep_working_auto_server", "Не сменять автовыбранный сервер, если он работает", "переключение сервер не менять стабильность"),
     entry("servers", "auto_server_on_network_change", "Подбирать сервер заново при смене сети", "wi-fi wifi мобильная сеть переключение"),
     entry("servers", "auto_server_minutes", "Интервал автоподбора, минуты", "таймер период проверка серверов"),

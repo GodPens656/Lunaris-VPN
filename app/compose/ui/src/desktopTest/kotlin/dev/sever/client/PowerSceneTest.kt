@@ -102,6 +102,10 @@ class PowerSceneTest {
                 put("country", "Тестовая страна")
                 put("isp", "Example")
                 put("asn", 64500)
+                if (ipRequests == 1) putJsonObject("reputation") {
+                    put("network", "Hosting"); put("risk", 75)
+                    put("vpn", true); put("proxy", false); put("attacks", 3)
+                }
             }
             "snapshot" -> snapshot()
             else -> JsonNull
@@ -202,9 +206,10 @@ class PowerSceneTest {
             requireNotNull(img.encodeToData(EncodedImageFormat.PNG)).use { ImageIO.read(it.bytes.inputStream()) }
         }
         fun currentButton(): SemanticsNode = power().single { banner()!!.contains(it.boundsInRoot.center) }
-        fun click(node: SemanticsNode) {
-            scene.sendPointerEvent(PointerEventType.Press,node.boundsInRoot.center); render()
-            scene.sendPointerEvent(PointerEventType.Release,node.boundsInRoot.center); render()
+        fun click(node: SemanticsNode) = clickAt(node.boundsInRoot.center)
+        fun clickAt(point: Offset) {
+            scene.sendPointerEvent(PointerEventType.Press,point); render()
+            scene.sendPointerEvent(PointerEventType.Release,point); render()
         }
         fun touch(node: SemanticsNode) {
             val center = node.boundsInRoot.center
@@ -882,20 +887,37 @@ class PowerSceneTest {
     }
 
     @Test fun publicIpOnlyLoadsOnClickAndClosesWhenSwitching() {
-        Home(412, 860, "lv", "🇱🇻 Рига", false, animate = false).use { home ->
+        for (lite in listOf(false, true)) Home(412, 860, "lv", "🇱🇻 Рига", false, animate = false, lite = lite).use { home ->
             fun find(label: String) = home.nodes().firstOrNull { node ->
                 node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
             }
-            home.waitFor { find("IP") != null && home.hasVisibleArt() }
+            home.waitFor { find("IP") != null && (lite || home.hasVisibleArt()) }
             assertEquals(0, home.client.ipRequests)
             home.click(requireNotNull(find("IP")))
             home.waitFor { find("203.0.113.1") != null }
             assertTrue(find("Example · AS64500") != null)
-            home.click(requireNotNull(find("Обновить")))
+            assertNotNull(find("Дата-центр"))
+            assertNotNull(find("75"))
+            assertNotNull(find("Обнаружено"))
+            assertNotNull(find("Нет записей"))
+            assertNotNull(find("Нет данных"))
+            assertNotNull(find("Записей — 3"))
+            // Wait for the bottom sheet to slide into the viewport before clicking.
+            home.waitFor { (find("Обновить")?.boundsInRoot?.bottom ?: Float.MAX_VALUE) in 1f..860f }
+            repeat(24) { home.render() }
+            val refresh = requireNotNull(find("Обновить")).boundsInRoot
+            home.clickAt(Offset(refresh.left + 130f, refresh.center.y))
             home.waitFor { find("203.0.113.2") != null }
+            assertNull(find("Дата-центр"))
+            repeat(24) { home.render() }
+            val close = requireNotNull(find("Закрыть")).boundsInRoot
+            home.clickAt(Offset(close.left + 130f, close.center.y))
+            home.waitFor { find("Внешний IP") == null }
+            home.click(requireNotNull(find("IP")))
+            home.waitFor { home.client.ipRequests == 3 && find("Внешний IP") != null }
             home.client.phase = "connecting"
             home.waitFor { find("Внешний IP") == null }
-            assertEquals(2, home.client.ipRequests)
+            assertEquals(3, home.client.ipRequests)
         }
     }
 

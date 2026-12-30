@@ -1661,7 +1661,7 @@ impl Host for WindowsHost {
             .into_iter()
             .partition(|(_, profile)| profile.protocol() == zapret::SOURCE);
         // Each probe starts a native core, sometimes also an Xray sidecar.
-        let concurrency = settings.core_memory.launch_probe_width();
+        let concurrency = settings.probe_width();
         let measure = move |(key, profile)| async move { (key, self.probe(&profile, settings).await) };
         // WinDivert handles system traffic, so test strategies one at a time after the remote checks.
         stream::iter(remote)

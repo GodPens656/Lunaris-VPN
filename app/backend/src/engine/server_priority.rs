@@ -9,7 +9,7 @@ pub(super) fn must_stop(error: &str) -> bool {
     let s = error.to_lowercase();
     matches!(
         automatic_core::classify(error),
-        "permission_denied" | "traffic_blocked" | "service_incompatible"
+        "system_proxy" | "port_busy" | "permission_denied" | "traffic_blocked" | "service_incompatible"
     ) || [
         "разрешени",
         "отмен",
@@ -31,6 +31,8 @@ pub(super) fn must_stop(error: &str) -> bool {
 /// into a new user-facing message just to explain why an automatic retry stopped.
 pub(super) fn stopped_probe(error: &str) -> String {
     match automatic_core::classify(error) {
+        "port_busy" => "Локальный порт занят.",
+        "system_proxy" => "Проверьте настройки системного прокси.",
         "permission_denied" => "Разрешение VPN не выдано. Подбор остановлен.",
         "traffic_blocked" => "Трафик заблокирован. Подбор остановлен.",
         "service_incompatible" => "Проверьте службу Lunaris. Подбор остановлен.",
@@ -51,10 +53,93 @@ type Entries = Vec<(String, Profile)>;
 pub(super) struct Group {
     pub profiles: Entries,
     pub method: String,
+    proxy_timeout_secs: Option<u64>,
 }
 pub(super) struct AutoPlan {
     pub stamp: ScopeStamp,
     pub groups: Vec<Group>,
+}
+#[derive(Default)]
+struct Preflight {
+    replies: HashSet<String>,
+    tcp: usize,
+    tcp_ok: usize,
+    udp_ok: usize,
+    delays: Vec<f64>,
+}
+impl Preflight {
+    fn record(&mut self, key: String, udp: bool, delay: Option<f64>) {
+        let delay = delay.filter(|ms| ms.is_finite() && *ms >= 0.);
+        let ok = delay.is_some();
+        if udp {
+            self.udp_ok += usize::from(ok);
+        } else {
+            self.tcp += 1;
+            self.tcp_ok += usize::from(ok);
+        }
+        if let Some(ms) = delay {
+            self.delays.push(ms);
+            self.replies.insert(key);
+        }
+    }
+
+    fn should_filter(&self) -> bool {
+        // A TCP blackout requires a full pass even if some UDP servers answered.
+        if self.tcp == 0 { self.udp_ok > 0 } else { self.tcp_ok > 0 }
+    }
+
+    fn proxy_timeout(&self, limit: u64) -> u64 {
+        if !self.should_filter() { return limit; }
+        let mean = self.delays.iter().sum::<f64>() / self.delays.len() as f64;
+        // A wide spread across routes is a reason to allow extra time,
+        // not proof of packet loss or jitter on any single route.
+        let low = self.delays.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = self.delays.iter().copied().fold(0., f64::max);
+        let seconds = if self.delays.len() >= 3 && high - low >= 300. && high >= low * 3. {
+            7
+        } else if mean <= 50. {
+            1
+        } else if mean <= 150. {
+            2
+        } else if mean <= 300. {
+            3
+        } else {
+            5
+        };
+        limit.min(seconds)
+    }
+}
+
+#[test]
+fn screening_falls_back_on_tcp_blackout_or_silent_udp_only_list() {
+    let mut result = Preflight::default();
+    result.record("silent".into(), true, None);
+    assert!(!result.should_filter());
+    result.record("hy2".into(), true, Some(40.));
+    assert!(result.should_filter());
+    result.record("down".into(), false, None);
+    assert!(!result.should_filter());
+    assert_eq!(result.proxy_timeout(9), 9);
+    result.record("vless".into(), false, Some(80.));
+    assert_eq!(result.proxy_timeout(9), 2);
+    assert!(result.should_filter());
+    assert_eq!(result.replies, HashSet::from(["hy2".into(), "vless".into()]));
+}
+#[test]
+fn adaptive_timeout_uses_valid_delays_and_respects_the_user_limit() {
+    for (ms, expected) in [(0., 1), (50., 1), (51., 2), (150., 2), (151., 3), (300., 3), (301., 5)] {
+        let mut result = Preflight::default();
+        result.record("hy2".into(), true, Some(ms));
+        result.record("invalid".into(), true, Some(f64::NAN));
+        assert_eq!(result.proxy_timeout(10), expected);
+        assert_eq!(result.proxy_timeout(1), 1);
+    }
+    let mut result = Preflight::default();
+    for ms in [20., 80., 500.] {
+        result.record(ms.to_string(), false, Some(ms));
+    }
+    assert_eq!(result.proxy_timeout(10), 7);
+    assert_eq!(result.proxy_timeout(5), 5);
 }
 impl ScopeStamp {
     fn new(state: &State, candidates: &[(String, &Profile)]) -> Self {
@@ -108,16 +193,68 @@ impl AutoPlan {
                 groups.push(Group {
                     profiles: native,
                     method: state.settings.latency_method.clone(),
+                    proxy_timeout_secs: None,
                 });
             }
             if !get.is_empty() {
                 groups.push(Group {
                     profiles: get,
                     method: "proxy".into(),
+                    proxy_timeout_secs: None,
                 });
             }
         }
         Ok(Self { stamp, groups })
+    }
+}
+
+impl Group {
+    // Only screen the tier we are about to rank. A reserve response must never
+    // prevent the full Proxy GET fallback for a silent primary tier.
+    pub(super) async fn screen_proxy(&mut self, stamp: &ScopeStamp, log: &Log) {
+        let settings = &stamp.settings;
+        if self.proxy_timeout_secs.is_some() || !stamp.automatic || !settings.fast_auto_server
+            || self.method != "proxy"
+        {
+            return;
+        }
+        let candidates: Vec<_> = self.profiles.iter()
+            .filter(|(_, p)| automatic_core::ordinary(p))
+            .cloned()
+            .collect();
+        let total = candidates.len();
+        if total == 0 { return; }
+
+        // The existing "tcp" method uses a validated QUIC response for Hysteria2.
+        // No VPN processes are started during this bounded socket-only pass.
+        let quick = &Settings { server_timeout_secs: 1, ..settings.clone() };
+        let mut results = stream::iter(candidates)
+            .map(move |(key, profile)| async move {
+                // Reserved .invalid names must not occupy blocking DNS workers
+                // beyond the socket timeout, even on a resolver with long retries.
+                let host = profile.outbound["server"].as_str().unwrap_or("").trim_end_matches('.');
+                let invalid = host.rsplit('.').next().is_some_and(|tld| tld.eq_ignore_ascii_case("invalid"));
+                let delay = if host.is_empty() || invalid { None } else {
+                    latency::measure(&profile, quick, "tcp", false).await.milliseconds
+                };
+                (key, profile.protocol() == "hysteria2", delay)
+            })
+            .buffer_unordered(32);
+        let mut result = Preflight::default();
+        while let Some((key, udp, delay)) = results.next().await {
+            result.record(key, udp, delay);
+        }
+        let filter = result.should_filter();
+        let timeout = result.proxy_timeout(settings.server_timeout_secs);
+        self.proxy_timeout_secs = Some(timeout);
+        let Preflight { replies, tcp, tcp_ok, udp_ok, .. } = result;
+        let action = if filter { "Proxy GET только для ответивших" } else { "Proxy GET для всех" };
+        automatic_core::diagnostic(log, format!(
+            "Предварительная проверка: TCP {tcp_ok}/{tcp}, UDP {udp_ok}/{}; {action}, тайм-аут {timeout} с", total - tcp
+        ));
+        if filter {
+            self.profiles.retain(|(key, p)| !automatic_core::ordinary(p) || replies.contains(key));
+        }
     }
 }
 pub(super) struct Ranking {
@@ -276,7 +413,7 @@ impl Engine {
                 v.error.is_none() && v.milliseconds.is_some_and(|n| n.is_finite() && n >= 0.))) {
                 Some(k) => self.inner.lock().await.confirmed_core.as_ref()
                     .filter(|(key,_)| key == k)
-                    .and_then(|(_, c)| automatic_core::SERVER_ORDER.iter().position(|&r| r == c.recipe))
+                    .and_then(|(_, c)| automatic_core::server_order(settings).iter().position(|&r| r == c.recipe))
                     .map(|index| index + 1).unwrap_or(automatic_core::SERVER_ORDER.len()),
                 None => automatic_core::SERVER_ORDER.len(),
             };
@@ -286,6 +423,7 @@ impl Engine {
                     ordinary,
                     settings,
                     timing.unwrap(),
+                    group.proxy_timeout_secs,
                     self.concord.eligible_for_auto(),
                     from..stop, rejected,
                     &self.log,
@@ -359,9 +497,11 @@ impl Engine {
         }
         Ok((actual, active_dns))
     }
-    pub(super) async fn auto_preview(&self, plan: &AutoPlan, settings: &Settings) -> Result<()> {
-        for group in &plan.groups {
+    pub(super) async fn auto_preview(&self, plan: &mut AutoPlan, settings: &Settings) -> Result<()> {
+        for index in 0..plan.groups.len() {
             self.policy_ok(plan, settings).await?;
+            plan.groups[index].screen_proxy(&plan.stamp, &self.log).await;
+            let group = &plan.groups[index];
             let result = self.rank_group(group, settings, &plan.stamp, None).await?;
             let keys = result.ordered(&group.profiles);
             if !keys.is_empty() {
@@ -420,7 +560,7 @@ impl Engine {
                 proxy.latency_method = "proxy".into();
                 let ranking = automatic_core::rank(
                     self.host.as_ref(), vec![(key.to_owned(), profile.clone())],
-                    &proxy, ProxyTiming::Raw, self.concord.eligible_for_auto(),
+                    &proxy, ProxyTiming::Raw, None, self.concord.eligible_for_auto(),
                     0..automatic_core::SERVER_ORDER.len(), skip.map(|r| (key, r)), &self.log,
                 ).await?;
                 self.policy_ok(plan, baseline).await?;
@@ -509,6 +649,7 @@ impl Engine {
                 automatic_core::diagnostic(&self.log, "Основных рабочих серверов нет; переходим к резервным");
                 reserve_logged = true;
             }
+            todo.screen_proxy(&plan.stamp, &self.log).await;
             let mut from = 0;
             let mut complete = true;
             while !todo.profiles.is_empty() {

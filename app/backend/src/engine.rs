@@ -1082,7 +1082,8 @@ impl Engine {
         }
         let e = self.clone();
         *self.connector.lock().await = Some(tokio::spawn(async move {
-            let result = e.auto_preview(&plan, &settings).await;
+            let mut plan = plan;
+            let result = e.auto_preview(&mut plan, &settings).await;
             if plan.stamp.automatic {
                 if let Err(error) = &result {
                     automatic_core::diagnostic(&e.log, format!("Подбор сервера не выполнен: {}", automatic_core::failure_reason(error)));
@@ -1278,13 +1279,15 @@ impl Engine {
     }
     async fn periodic_priority(
         self: &Arc<Self>,
-        plan: AutoPlan,
+        mut plan: AutoPlan,
         settings: Settings,
         active: String,
         check: ServerCheck,
     ) -> Result<()> {
-        for group in &plan.groups {
+        for index in 0..plan.groups.len() {
             self.policy_ok(&plan, &settings).await?;
+            plan.groups[index].screen_proxy(&plan.stamp, &self.log).await;
+            let group = &plan.groups[index];
             self.inner.lock().await.begin_ping(
                 if group.method == settings.latency_method {
                     &group.profiles

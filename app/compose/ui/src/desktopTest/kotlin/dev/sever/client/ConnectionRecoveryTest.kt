@@ -28,6 +28,16 @@ class ConnectionRecoveryTest {
         putJsonArray("logs") { add("a-private-log") }
     }
 
+    @Test fun connectionErrorsExplainTheNextStepInBothModes() {
+        for ((code, step) in mapOf("https_failed" to RecoveryStep.Servers,
+            "device_settings" to RecoveryStep.Retry, "system_proxy" to RecoveryStep.Retry, "port_busy" to RecoveryStep.Settings)) {
+            val recovery = assertNotNull(connectionRecovery(state(code), now))
+            assertEquals(step, recovery.step)
+            assertEquals(liteConnectionFailure(code), recovery.message)
+            assertNotEquals(liteConnectionFailure(null), recovery.message)
+        }
+    }
+
     @Test fun actionsAreSpecificAndDoNotInventExpiryOrOverrideProtection() {
         assertNull(connectionRecovery(state(status = "connected"), now))
         assertEquals(RecoveryStep.UpdateSubscription, connectionRecovery(state(), now)?.step)

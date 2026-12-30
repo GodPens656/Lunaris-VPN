@@ -43,6 +43,16 @@ pub(super) const SERVER_ORDER: [Recipe; 9] = [
     Recipe::HybridMux,
 ];
 
+pub(super) fn server_order(settings: &Settings) -> [Recipe; SERVER_ORDER.len()] {
+    let mut order = SERVER_ORDER;
+    if settings.fast_auto_server {
+        // Promote plain Mihomo while retaining the normal fallback order.
+        let index = order.iter().position(|&r| r == Recipe::Mihomo).unwrap();
+        order[..=index].rotate_right(1);
+    }
+    order
+}
+
 impl Recipe {
     pub(super) fn next_stage(self) -> usize {
         ORDER.iter().position(|&r| r == self).expect("recipe appears in ORDER") + 1
@@ -213,6 +223,10 @@ pub(super) fn failure_reason(error: &str) -> &'static str {
         "permission_denied" => return "не выдано разрешение VPN",
         "service_incompatible" => return "проблема со службой Lunaris",
         "traffic_blocked" => return "трафик заблокирован защитой",
+        "https_failed" => return "сервер не прошёл проверку HTTPS",
+        "device_settings" => return "проверьте настройки VPN на устройстве",
+        "system_proxy" => return "проверьте настройки системного прокси",
+        "port_busy" => return "локальный порт занят",
         "timeout" => return "истекло время ожидания ответа",
         "no_compatible_core" => return "совместимых ядер нет",
         "all_cores_failed" => return "ни один способ не прошёл проверку",
@@ -435,6 +449,7 @@ pub(super) async fn rank(
     profiles: Vec<(String, Profile)>,
     settings: &Settings,
     timing: ProxyTiming,
+    proxy_timeout_secs: Option<u64>,
     concord_check: impl std::future::Future<Output = bool>,
     stages: std::ops::Range<usize>,
     rejected: Option<(&str, Recipe)>,
@@ -444,6 +459,7 @@ pub(super) async fn rank(
     trace.line(format!("кандидатов: {}", profiles.len()));
     let mut failures: BTreeMap<String, Latency> = BTreeMap::new();
     let all_stages = stages.end == SERVER_ORDER.len();
+    let order = server_order(settings);
     let compare = stages.start == 0 && all_stages;
     let mut winner = None;
     let mut fallback = None;
@@ -453,7 +469,7 @@ pub(super) async fn rank(
     let deadline = Instant::now() + Duration::from_secs(100);
     tokio::pin!(concord_check);
     'round: for next in stages {
-        let recipe = SERVER_ORDER[next];
+        let recipe = order[next];
         if let Some((_, core)) = &winner {
             if recipe.core() == *core { continue; }
         }
@@ -474,13 +490,33 @@ pub(super) async fn rank(
         trace.line(format!("этап {} — {}, проверяем кандидатов: {}", next + 1, recipe.description(), group.len()));
         let mut good = 0usize;
         let mut problems: BTreeMap<&'static str, usize> = BTreeMap::new();
-        for batch in group.chunks(settings.core_memory.launch_probe_width()) {
-            let mut trial = settings.clone();
-            for (_, p) in batch {
+        let mut probe_settings = settings.clone();
+        probe_settings.fast_rank_probe = settings.fast_auto_server;
+        // Only the probe copy uses the estimate. Fingerprints, final VPN
+        // verification and saved preferences always use the original settings.
+        if let Some(seconds) = proxy_timeout_secs {
+            probe_settings.server_timeout_secs = seconds;
+        }
+        let width = probe_settings.probe_width();
+        let mut remaining = group.into_iter();
+        let mut timed_out = Vec::new();
+        loop {
+            let batch: Vec<_> = remaining.by_ref().take(width).collect();
+            if batch.is_empty() {
+                if good > 0 || timed_out.is_empty() { break; }
+                // Retry only short timeouts, once, within the original deadline.
+                probe_settings.server_timeout_secs = settings.server_timeout_secs;
+                trace.line(format!("Повторная проверка после тайм-аута: {}, лимит {} с",
+                    timed_out.len(), settings.server_timeout_secs));
+                remaining = std::mem::take(&mut timed_out).into_iter();
+                continue;
+            }
+            let mut trial = probe_settings.clone();
+            for (_, p) in &batch {
                 recipe.apply(&mut trial, p);
             }
             let mut stream =
-                proxy_ping::measurements(timing, host, batch.to_vec(), &trial, None);
+                proxy_ping::measurements(timing, host, batch.clone(), &trial, None);
             let mut pending: std::collections::BTreeSet<_> =
                 batch.iter().map(|(key, _)| key.as_str()).collect();
             loop {
@@ -498,6 +534,13 @@ pub(super) async fn rank(
                             return Err(super::server_priority::stopped_probe(error));
                         }
                         if !responds(&result) {
+                            if trial.server_timeout_secs < settings.server_timeout_secs
+                                && result.error.as_deref() == Some(crate::latency::HTTP_TIMEOUT)
+                            {
+                                if let Some(entry) = batch.iter().find(|(k, _)| k == &key) {
+                                    timed_out.push(entry.clone());
+                                }
+                            }
                             *problems.entry(sample_reason(&result)).or_default() += 1;
                             failures.insert(key, result);
                         } else {
@@ -534,6 +577,10 @@ pub(super) async fn rank(
             if details.is_empty() { String::new() } else { format!(" ({details})") }));
         if winner.is_none() && !measured.is_empty() {
             resume = (next + 1 < SERVER_ORDER.len()).then_some(next + 1);
+            if settings.fast_auto_server && recipe == Recipe::Mihomo {
+                trace.line("Mihomo доступен, пропускаем сравнение ядер");
+                break;
+            }
             if !compare { break; }
             winner = profiles.iter()
                 .filter_map(|(key, _)| measured.get(key).map(|(ms, _)| (key, ms)))
@@ -597,6 +644,26 @@ pub(super) fn classify(error: &str) -> &'static str {
     {
         return "no_eligible_servers";
     }
+    if text.contains("сервер не прошёл проверку https")
+        || text.contains("https через vpn недоступен")
+        || text.contains("https-проверка vpn не завершилась")
+    {
+        return "https_failed";
+    }
+    if text.contains("локальный порт занят") || text.contains("локальный порт управления занят") {
+        return "port_busy";
+    }
+    if text.contains("не удалось создать android vpn-туннель")
+        || text.contains("не удалось создать vpn-туннель flclashcore")
+    {
+        return "device_settings";
+    }
+    if text.contains("настройки системного прокси")
+        || text.contains("изменить системный прокси")
+        || text.contains("прочитать системный прокси")
+    {
+        return "system_proxy";
+    }
     if text.contains("разрешение vpn")
         || text.contains("permission denied")
         || text.contains("permission_denied")
@@ -621,10 +688,34 @@ pub(super) fn classify(error: &str) -> &'static str {
     "unknown"
 }
 
+#[test]
+fn distinguishes_https_and_local_configuration_failures() {
+    assert_eq!(classify("Сервер не прошёл проверку HTTPS через ядро."), "https_failed");
+    assert_eq!(classify("HTTPS через VPN недоступен."), "https_failed");
+    assert_eq!(classify("Не удалось создать Android VPN-туннель sing-box. Проверьте разрешение VPN."), "device_settings");
+    assert_eq!(classify("Не удалось изменить системный прокси."), "system_proxy");
+    assert_eq!(classify("Локальный порт управления занят."), "port_busy");
+    assert_eq!(classify("Разрешение VPN не выдано."), "permission_denied");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parser::parse_uri;
+    #[test]
+    fn fast_probe_width_respects_memory_budgets_and_is_transient() {
+        use crate::models::CoreMemory;
+        let mut settings = Settings::default();
+        assert_eq!(settings.probe_width(), 4);
+        settings.fast_rank_probe = true;
+        assert_eq!(settings.probe_width(), 8);
+        assert!(serde_json::to_value(&settings).unwrap().get("fast_rank_probe").is_none());
+        settings.core_memory = CoreMemory::Balanced;
+        assert_eq!(settings.probe_width(), 2);
+        settings.core_memory = CoreMemory::Low;
+        assert_eq!(settings.probe_width(), 1);
+    }
+
     #[test]
     fn exact_order_and_effective_preferences_on_both_platforms() {
         let p = parse_uri(

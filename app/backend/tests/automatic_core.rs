@@ -24,6 +24,7 @@ struct Fake {
     actual_variants: Mutex<Vec<(String, bool, String)>>,
     mux_only: AtomicBool,
     compare_cores: bool,
+    plain_mihomo_unavailable: bool,
     fail_mihomo_start: bool,
     blocked: AtomicBool,
     fail: AtomicBool,
@@ -114,6 +115,9 @@ impl Host for Fake {
         if self.fail.load(Ordering::SeqCst) {
             return Latency::error("failed synthetic probe");
         }
+        if self.plain_mihomo_unavailable && s.core == "mihomo" && transport.mux == "off" {
+            return Latency::error("plain Mihomo unavailable");
+        }
         if self.compare_cores {
             return match (p.name.as_str(), s.core.as_str()) {
                 ("A", "sing-box") => Latency::ok(50.),
@@ -192,41 +196,59 @@ async fn wait_for(engine: &Arc<Engine>, predicate: impl Fn(&Value) -> bool) -> V
     .expect("engine did not publish expected state")
 }
 #[tokio::test]
-async fn lite_auto_all_compares_ordinary_core_compatibility_and_remembers_confirmed_result() {
+async fn fast_auto_uses_only_mihomo_and_remembers_confirmed_result() {
     let fake = Arc::new(Fake::default());
     let (dir, engine, keys) = build(fake.clone(), true, false).await;
     assert_eq!(engine.snapshot().await["server_source"], "all");
     engine.dispatch("connect", json!({})).await.unwrap();
     let connected = wait_for(&engine, |v| v["status"] == "connected").await;
-    assert_eq!(connected["active"], keys[1]);
+    assert_eq!(connected["active"], keys[0]);
     assert_eq!(connected["settings"]["core"], "mihomo");
-    assert_eq!(connected["automatic_core_config"]["core"], "sing-box-only");
+    assert_eq!(connected["automatic_core_config"]["core"], "mihomo");
     assert_eq!(connected["automatic_core"], true);
     assert_eq!(connected["core_selecting"], false);
     assert!(connected["connection_error_code"].is_null());
     assert_eq!(
         fake.starts.lock().unwrap().as_slice(),
-        &[(keys[1].clone(), "sing-box-only".into(), true)]
+        &[(keys[0].clone(), "mihomo".into(), true)]
     );
     let probes = fake.probes.lock().unwrap().clone();
-    assert!(probes.contains(&(keys[0].clone(), "sing-box-only".into())));
-    assert!(probes.contains(&(keys[1].clone(), "sing-box-only".into())));
-    assert!(probes[..2].iter().all(|(_, core)| core == "sing-box"));
+    assert!(probes.contains(&(keys[0].clone(), "mihomo".into())));
     assert!(probes.contains(&(keys[1].clone(), "mihomo".into())));
-    assert!(!probes.contains(&(keys[0].clone(), "mihomo".into())));
+    assert_eq!(connected["settings"]["fast_auto_server"], true);
+    assert!(probes.iter().all(|(_, core)| core == "mihomo"));
     engine.shutdown().await.unwrap();
     drop(engine);
     let repo = Repository::open(dir.path().into(), fake).await.unwrap();
     assert_eq!(
-        repo.state.automatic_core_configs[&keys[1]].recipe,
-        lunaris_backend::models::AutomaticCoreRecipe::Sing
+        repo.state.automatic_core_configs[&keys[0]].recipe,
+        lunaris_backend::models::AutomaticCoreRecipe::Mihomo
     );
     assert_eq!(repo.state.settings.core, "mihomo");
 }
 #[tokio::test]
+async fn fast_auto_compares_remaining_cores_when_plain_mihomo_is_unavailable() {
+    let fake = Arc::new(Fake {
+        compare_cores: true,
+        plain_mihomo_unavailable: true,
+        ..Default::default()
+    });
+    let (_dir, engine, keys) = build(fake.clone(), true, false).await;
+    engine.dispatch("connect", json!({})).await.unwrap();
+    let connected = wait_for(&engine, |v| v["status"] == "connected").await;
+    assert_eq!(connected["active"], keys[0]);
+    let probes = fake.probes.lock().unwrap().clone();
+    assert!(probes[..2].iter().all(|(_, core)| core == "mihomo"));
+    assert!(probes[2..4].iter().all(|(_, core)| core == "sing-box"));
+    assert_eq!(connected["automatic_core_config"]["core"], "mihomo");
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn hybrid_picks_the_server_then_only_its_fastest_core_is_started() {
     let fake = Arc::new(Fake { compare_cores: true, ..Default::default() });
     let (_dir, engine, keys) = build(fake.clone(), true, false).await;
+    engine.dispatch("settings", json!({"fast_auto_server": false})).await.unwrap();
     engine.dispatch("connect", json!({})).await.unwrap();
     let connected = wait_for(&engine, |v| v["status"] == "connected").await;
     assert_eq!(connected["active"], keys[0]);
@@ -246,6 +268,7 @@ async fn failed_fastest_core_retries_the_original_hybrid_on_the_same_server() {
         ..Default::default()
     });
     let (_dir, engine, keys) = build(fake.clone(), true, false).await;
+    engine.dispatch("settings", json!({"fast_auto_server": false})).await.unwrap();
     engine.dispatch("connect", json!({})).await.unwrap();
     let connected = wait_for(&engine, |v| v["status"] == "connected").await;
     assert_eq!(connected["active"], keys[0]);

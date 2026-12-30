@@ -36,6 +36,8 @@ struct Fake {
     entered: Semaphore,
     release: Semaphore,
     retry: AtomicBool,
+    short_timeout: AtomicBool,
+    probe_limits: Mutex<Vec<u64>>,
     events: Mutex<Vec<(String, String, String)>>,
 }
 impl Fake {
@@ -52,6 +54,8 @@ impl Fake {
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             retry: AtomicBool::new(true),
+            short_timeout: AtomicBool::new(false),
+            probe_limits: Mutex::new(Vec::new()),
             events: Default::default(),
         }
     }
@@ -159,6 +163,10 @@ impl Host for Fake {
     }
     async fn probe(&self, p: &Profile, s: &Settings) -> Latency {
         self.record("probe", &p.name, &s.core);
+        self.probe_limits.lock().unwrap().push(s.server_timeout_secs);
+        if self.short_timeout.load(Ordering::SeqCst) && s.server_timeout_secs < 5 {
+            return Latency::error("Истекло время ожидания ответа HTTP");
+        }
         let hold = self.hold_name.lock().unwrap().as_ref() == Some(&p.name);
         if hold {
             self.entered.add_permits(1);
@@ -303,6 +311,87 @@ async fn priority(e: &Arc<Engine>, key: &str, reserve: Value) -> Value {
     e.dispatch("set_server_reserve", json!({"key":key,"reserve":reserve}))
         .await
         .unwrap()
+}
+
+fn loopback(mut p: Profile, port: u16) -> Profile {
+    p.outbound["server"] = json!("127.0.0.1");
+    p.outbound["server_port"] = json!(port);
+    p
+}
+
+#[tokio::test]
+async fn short_get_timeout_retries_at_user_limit_without_changing_settings() {
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = loopback(regular("P", "one"), live.local_addr().unwrap().port());
+    let h = Arc::new(Fake::new(false));
+    h.short_timeout.store(true, Ordering::SeqCst);
+    let (_dir, e) = new_engine(h.clone(), true, true, vec![p], "one").await;
+    let s = connect(&e).await;
+    assert_eq!(s["status"], "connected");
+    assert_eq!(s["settings"]["server_timeout_secs"], 5);
+    // Short ranking, full retry, isolated confirmation with original settings.
+    assert_eq!(*h.probe_limits.lock().unwrap(), [1, 5, 5]);
+    e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_primary_gets_full_proxy_pass_before_any_reserve_socket_is_opened() {
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let profiles = vec![
+        loopback(regular("P", "one"), closed.local_addr().unwrap().port()),
+        loopback(regular("P2", "one"), live.local_addr().unwrap().port()),
+        loopback(reserve("one"), udp.local_addr().unwrap().port()),
+    ];
+    let h = Arc::new(Fake::new(false));
+    let (_dir, e) = new_engine(h.clone(), true, true, profiles, "one").await;
+    let s = e.snapshot().await;
+    priority(&e, &key(&s, "P2"), json!(true)).await;
+    assert_eq!(choose(&e, "one").await["auto_server_result"], key(&s, "P"));
+    assert_eq!(h.probes(), ["P"]);
+    assert!(tokio::time::timeout(Duration::from_millis(50), live.accept()).await.is_err());
+    let mut packet = [0; 2048];
+    assert_eq!(udp.try_recv(&mut packet).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+    h.clear();
+    h.set_unavailable(&["P"]);
+    assert_eq!(connect(&e).await["active"], key(&s, "P2"));
+    assert!(udp.try_recv(&mut packet).unwrap() >= 1200);
+    let probes = h.probes();
+    assert_eq!(probes.first().unwrap(), "P");
+    assert!(probes.iter().any(|name| name == "P2"));
+    assert!(!probes.iter().any(|name| name == "R"));
+    e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fast_proxy_filters_closed_tcp_and_silent_udp_then_retries_all_on_tcp_blackout() {
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = tokio::net::UdpSocket::bind(live.local_addr().unwrap()).await.unwrap();
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let profiles = vec![
+        loopback(regular("P", "one"), live.local_addr().unwrap().port()),
+        loopback(regular("P2", "one"), closed.local_addr().unwrap().port()),
+        loopback(reserve("one"), silent.local_addr().unwrap().port()),
+    ];
+    let h = Arc::new(Fake::new(false));
+    let (_dir, e) = new_engine(h.clone(), true, true, profiles, "one").await;
+    let s = e.snapshot().await;
+    priority(&e, &key(&s, "R"), json!(false)).await;
+    assert_eq!(choose(&e, "one").await["auto_server_result"], key(&s, "P"));
+    assert_eq!(h.probes(), ["P"]);
+    let mut packet = [0; 2048];
+    assert!(silent.try_recv(&mut packet).unwrap() >= 1200);
+    drop(live);
+    h.clear();
+    assert_eq!(connect(&e).await["active"], key(&s, "R"));
+    for name in ["P", "P2", "R"] {
+        assert!(h.probes().iter().any(|n| n == name));
+    }
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -628,9 +717,9 @@ async fn delayed_android_start_waits_for_terminal_result_and_never_treats_permis
                 .filter(|(event,_,_)| event == "start")
                 .map(|(_, name, core)| (name.clone(), core.clone())).collect();
             let trace: Vec<_> = starts.iter().map(|(n,c)| (n.as_str(),c.as_str())).collect();
-            assert_eq!(trace, [("P","sing-box"), ("P","sing-box-only"), ("P","sing-box-only"),
-                ("P","sing-box-only"), ("P","mihomo"), ("P","mihomo"), ("P","sing-box"),
-                ("P","sing-box"), ("R","sing-box-only")]);
+            assert_eq!(trace, [("P","mihomo"), ("P","sing-box"), ("P","sing-box-only"),
+                ("P","sing-box-only"), ("P","sing-box-only"), ("P","mihomo"), ("P","sing-box"),
+                ("P","sing-box"), ("R","mihomo")]);
         } else {
             assert_eq!(s["status"], "error");
             assert_eq!(h.starts(), ["P"]);

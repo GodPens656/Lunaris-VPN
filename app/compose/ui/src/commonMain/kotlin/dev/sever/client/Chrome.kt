@@ -260,6 +260,7 @@ internal fun ChromeSurface(
     brush: Brush? = null,
     border: Color = LocalChrome.current.line,
     highlights: Boolean = true,
+    propagateMinConstraints: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val look = LocalChrome.current
@@ -273,7 +274,7 @@ internal fun ChromeSurface(
     }
     val clipped = modifier.clip(shape)
     val surface = if (backdrop == null) clipped else clipped.frostedBackdrop(backdrop)
-    Box(surface.background(tint).border(1.dp, border, shape)) {
+    Box(surface.background(tint).border(1.dp, border, shape), propagateMinConstraints = propagateMinConstraints) {
         if (finish != null || (look.glass && highlights)) {
             var overlay = Modifier.matchParentSize()
             if (finish != null) overlay = overlay.background(finish)
@@ -388,6 +389,7 @@ internal fun ChromeButton(
             else -> look.field
         },
         highlights = !primary,
+        propagateMinConstraints = true,
         border = if (primary) Color.Transparent else look.line,
     ) {
         Row(Modifier.chromeClick(enabled = enabled, role = Role.Button, onClick = action)

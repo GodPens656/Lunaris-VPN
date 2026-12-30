@@ -5,6 +5,7 @@ import kotlin.test.*
 class SettingsSearchTest {
     @Test fun everydayRussianAndTechnicalTermsFindRealControls() {
         fun find(query: String) = findSettingEntries(query, desktop = false, mobile = true, tutorial = true)
+        assertTrue(find("ускоренный автовыбор").any { it.target == "fast_auto_server" })
         assertTrue(find("батарею").any { it.target == "mobile-wake" })
         assertTrue(find("приложение без VPN").any { it.target == "mobile-apps" })
         assertTrue(find("ПИНГ при запуске").any { it.target == "ping_on_start" })

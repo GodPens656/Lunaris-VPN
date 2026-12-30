@@ -30,7 +30,8 @@ internal fun connectionRecovery(state: JsonObject, nowMillis: Long): ConnectionR
     val expired = match?.obj("userinfo")?.number("expire")?.let {
         it.isFinite() && it > 0 && it <= nowMillis / 1000.0
     } == true
-    val expiryRelevant = expired && code !in setOf("permission_denied", "service_incompatible",
+    val expiryRelevant = expired && code !in setOf("https_failed", "device_settings", "system_proxy", "port_busy",
+        "permission_denied", "service_incompatible",
         "traffic_blocked", "disconnect_failed", "requires_hybrid", "concord_reality_unsupported")
     val update = match?.text("id")?.takeIf {
         expiryRelevant || code == "no_servers" || code == "no_eligible_servers"
@@ -38,7 +39,8 @@ internal fun connectionRecovery(state: JsonObject, nowMillis: Long): ConnectionR
     val canChoose = profiles.isNotEmpty()
     val missingStep = if (canChoose) RecoveryStep.Servers else RecoveryStep.Import
     val step = if (expiryRelevant) RecoveryStep.UpdateSubscription else when (code) {
-        "no_servers", "no_target", "no_eligible_servers", "no_compatible_core", "all_cores_failed" -> missingStep
+        "no_servers", "no_target", "no_eligible_servers", "no_compatible_core", "all_cores_failed", "https_failed" -> missingStep
+        "port_busy" -> RecoveryStep.Settings
         "permission_denied" -> if (state.text("platform") == "android") RecoveryStep.Permission else RecoveryStep.Retry
         "requires_hybrid", "concord_reality_unsupported" -> RecoveryStep.Settings
         "service_incompatible" -> if (state.text("platform") == "windows") RecoveryStep.Service else RecoveryStep.Retry

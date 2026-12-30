@@ -75,7 +75,7 @@ internal fun LazyListScope.settings(
                     enabled = !state.flag("auto_selecting") || state.text("status") != "connecting", showHelp = true)
             }
             TextSetting(model, "Тайм-аут проверки сервера, с", "server_timeout_secs", numeric = true,
-                help = "От 1 до 30 секунд на ответ каждого сервера. По умолчанию — 5 секунд.")
+                help = "От 1 до 30 секунд, по умолчанию 5. При ускоренном автовыборе время ожидания Proxy GET зависит от задержки TCP/UDP и не превышает этот предел.")
             TextSetting(model, "Адрес проверки HTTPS", "probe_url")
             Toggle(model, "Пинг при запуске", "ping_on_start")
             Caption("Один раз проверяет обычные VPN-серверы выбранным методом после обновления подписок. Не подключает VPN. Без сети проверка пропускается.")
@@ -128,6 +128,8 @@ internal fun LazyListScope.settings(
     settingItem("servers") {
         SettingsSection(query, hits("servers"), "Серверы", Glyph.Servers, "Автоподбор, резерв и исключения") {
             Toggle(model, "Автоподбор VPN-сервера", "auto_server")
+            Toggle(model, "Ускоренный автовыбор", "fast_auto_server")
+            Caption("При автовыборе ядра первым проверяется Mihomo. Перед Proxy GET основные серверы проверяются по TCP, Hysteria2 — по UDP. Резервные проверяются только при неудаче основных.")
             Toggle(model, "Не сменять автовыбранный сервер, если он работает", "keep_working_auto_server")
             Toggle(model, "Подбирать сервер заново при смене сети", "auto_server_on_network_change")
             if (model.settings.flag("auto_server_on_network_change")) {

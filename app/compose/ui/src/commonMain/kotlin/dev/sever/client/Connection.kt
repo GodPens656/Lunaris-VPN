@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.HorizontalDivider
@@ -321,40 +320,6 @@ private fun DiagnosticButtons(
             glyph = if (sitesOpen) Glyph.Close else Glyph.Globe, backdrop = backdrop)
         key(state.text("status"), state.text("active")) {
             IpButton(model, backdrop, state.text("status") in listOf("connected", "disconnected", "error"))
-        }
-    }
-}
-
-@Composable
-private fun IpButton(model: LunarisModel, backdrop: GlassBackdrop?, enabled: Boolean) {
-    var request by remember { mutableStateOf<Int?>(null) }
-    val close = { request = null }
-    val refresh = { request = (request ?: 0) + 1 }
-    var details by remember(request) { mutableStateOf<JsonObject?>(null) }
-    var loading by remember(request) { mutableStateOf(request != null) }
-    LaunchedEffect(request) {
-        if (request != null) {
-            details = model.publicIp()
-            loading = false
-        }
-    }
-    ChromeButton("IP", refresh, enabled = enabled && request == null, backdrop = backdrop)
-    ChromeDialogHost(request, close) {
-        ChromeDialog("Внешний IP", Glyph.Globe, close, "Обновить", refresh,
-            cancel = "Закрыть", enabled = !loading) {
-            val info = details
-            when {
-                loading -> Text("Определяем IP…")
-                info == null -> Text("Не удалось определить IP. Проверьте подключение и повторите попытку.")
-                else -> {
-                    SelectionContainer { Heading(info.text("ip").orEmpty()) }
-                    val location = listOfNotNull(info.text("country"), info.text("region"), info.text("city")).distinct()
-                    if (location.isNotEmpty()) Text(location.joinToString(", "))
-                    val network = listOfNotNull(info.text("isp"), info.text("asn")?.let { "AS$it" })
-                    if (network.isNotEmpty()) Text(network.joinToString(" · "))
-                }
-            }
-            Caption("Источник данных — ipwho.is. Местоположение определяется приблизительно.")
         }
     }
 }

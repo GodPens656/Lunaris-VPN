@@ -104,6 +104,21 @@ pub(crate) async fn direct_get(url: &str, timeout: Duration) -> Latency {
     http_get(url, None, timeout).await
 }
 
+pub(crate) const HTTP_TIMEOUT: &str = "Истекло время ожидания ответа HTTP";
+
+#[tokio::test]
+async fn proxy_get_distinguishes_timeout_from_rejected_connection() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    // The TCP handshake succeeds, but the proxy never answers the HTTP request.
+    let stalled = proxy_get("http://example.invalid/", &address, None, Duration::from_millis(100)).await;
+    assert_eq!(stalled.error.as_deref(), Some(HTTP_TIMEOUT));
+    drop(proxy);
+    let refused = proxy_get("http://example.invalid/", &address, None, Duration::from_secs(5)).await;
+    assert!(refused.error.is_some());
+    assert_ne!(refused.error.as_deref(), Some(HTTP_TIMEOUT));
+}
+
 async fn http_get(url: &str, proxy: Option<reqwest::Proxy>, timeout: Duration) -> Latency {
     let error = if proxy.is_some() {
         "GET через прокси не выполнен"
@@ -121,7 +136,11 @@ async fn http_get(url: &str, proxy: Option<reqwest::Proxy>, timeout: Duration) -
             .build()
             .map_err(|_| ())?;
         let start = Instant::now();
-        let response = client.get(url).send().await.map_err(|_| ())?;
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() => return Ok(Latency::error(HTTP_TIMEOUT)),
+            Err(_) => return Err(()),
+        };
         Ok::<_, ()>(if response.status().is_success() {
             Latency::ok(start.elapsed().as_secs_f64() * 1000.)
         } else {
@@ -150,8 +169,21 @@ impl Diagnostic<'_> {
 const IP_ERROR: &str = "Не удалось определить внешний IP. Повторите проверку.";
 
 async fn public_ip(port: Option<u16>) -> Result<Value> {
-    let mut response = diagnostic_client(port, reqwest::redirect::Policy::none())?
-        .get("https://ipwho.is/?lang=ru&fields=success,ip,country,region,city,connection")
+    let client = diagnostic_client(port, reqwest::redirect::Policy::none())?;
+    let data = ip_json(client.get("https://ipwho.is/?lang=ru&fields=success,ip,country,region,city,connection")).await?;
+    let mut details = ip_details(&data)?;
+    // Only the canonical address returned by ip_details can enter this URL.
+    let ip = details["ip"].as_str().ok_or(IP_ERROR)?;
+    if let Ok(response) = ip_json(client.get(format!("https://proxycheck.io/v3/{ip}"))).await {
+        if let Some(report) = reputation(&response, ip) {
+            details["reputation"] = report;
+        }
+    }
+    Ok(details)
+}
+
+async fn ip_json(request: reqwest::RequestBuilder) -> Result<Value> {
+    let mut response = request
         .send().await.and_then(reqwest::Response::error_for_status).map_err(|_| IP_ERROR)?;
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| IP_ERROR)? {
@@ -160,7 +192,49 @@ async fn public_ip(port: Option<u16>) -> Result<Value> {
         }
         data.extend_from_slice(&chunk);
     }
-    ip_details(&serde_json::from_slice(&data).map_err(|_| IP_ERROR)?)
+    serde_json::from_slice(&data).map_err(|_| IP_ERROR.into())
+}
+
+fn reputation(response: &Value, ip: &str) -> Option<Value> {
+    if !matches!(response["status"].as_str(), Some("ok" | "warning")) {
+        return None;
+    }
+    let address = ip.parse::<std::net::IpAddr>().ok()?;
+    let (_, row) = response.as_object()?.iter().find(|(key, _)|
+        key.parse::<std::net::IpAddr>().ok() == Some(address))?;
+    let flags = &row["detections"];
+    let network = match row["network"]["type"].as_str() {
+        Some(kind @ ("Residential" | "Business" | "Wireless" | "Hosting")) => Some(kind),
+        _ if flags["hosting"] == true => Some("Hosting"),
+        _ => None,
+    };
+    let attacks = row["attack_history"].as_object().and_then(|history|
+        history.values().try_fold(0u64, |sum, n| sum.checked_add(n.as_u64()?)));
+    Some(json!({
+        "network": network,
+        "risk": flags.get("risk").unwrap_or(&row["risk"]).as_u64().filter(|n| *n <= 100),
+        "vpn": flags["vpn"].as_bool(),
+        "proxy": flags["proxy"].as_bool(),
+        "tor": flags["tor"].as_bool(),
+        "attacks": attacks,
+    }))
+}
+
+#[test]
+fn reputation_matches_only_the_requested_address_and_preserves_unknowns() {
+    let data = json!({"status":"warning","2001:db8:0:0:0:0:0:1":{
+        "network":{"type":"Hosting"},"detections":{"risk":75,"vpn":true,"tor":false},
+        "attack_history":{"login_attempt":2,"registration_attempt":3}
+    }});
+    assert_eq!(reputation(&data, "2001:db8::1").unwrap(), json!({
+        "network":"Hosting","risk":75,"vpn":true,"proxy":null,"tor":false,"attacks":5
+    }));
+    assert!(reputation(&data, "203.0.113.1").is_none());
+    let zero = json!({"status":"ok","203.0.113.1":{"detections":{"risk":0,"confidence":100}}});
+    assert_eq!(reputation(&zero, "203.0.113.1").unwrap()["risk"], 0);
+    let partial = json!({"status":"ok","203.0.113.1":{"risk":101}});
+    let result = reputation(&partial, "203.0.113.1").unwrap();
+    assert!(result["risk"].is_null() && result["attacks"].is_null());
 }
 
 fn ip_details(data: &Value) -> Result<Value> {

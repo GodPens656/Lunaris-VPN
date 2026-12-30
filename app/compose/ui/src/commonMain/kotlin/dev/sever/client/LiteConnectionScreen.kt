@@ -160,7 +160,7 @@ private fun LiteHeader(model: LunarisModel, minimize: (() -> Unit)?, openAppeara
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
     val fontScale     = LocalDensity.current.fontScale
-        val actions = if (minimize != null) 4 else 3
+        val actions = if (minimize != null) 5 else 4
         val fullBrand = maxWidth >= (actions * 55 + 158 * fontScale).dp
         val compactBadge = maxWidth >= (actions * 55 + 40 * fontScale).dp
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -179,6 +179,7 @@ private fun LiteHeader(model: LunarisModel, minimize: (() -> Unit)?, openAppeara
                         lineHeight = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            IpButton(model, null, snapshot?.text("status") in listOf("connected", "disconnected", "error"), lite = true)
             Action(Glyph.Refresh, refreshLabel, id != null && !updating) {
                 if (id != null) model.updateSubscription(id) {
                     model.notify(if (id == "all") "Подписки обновлены." else "Подписка обновлена.")
@@ -211,7 +212,7 @@ private fun LiteStatus(state: LiteConnectionPresentation, phase: PowerPhase, sna
                 fontSize = if (large) 28.sp else if (short) 14.sp else 17.sp,
                 lineHeight = if (large) 36.sp else if (short) 18.sp else 23.sp,
                 fontWeight = FontWeight.SemiBold, letterSpacing = if (large) (-.7).sp else 0.sp,
-                textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                textAlign = TextAlign.Center, maxLines = if (state.failure) 6 else 3, overflow = TextOverflow.Ellipsis)
         }
         if (stable && (!short || phase == PowerPhase.Online)) {
             val connected = phase == PowerPhase.Online

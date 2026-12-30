@@ -15,7 +15,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     CachedFallback,
-    NativeRecovered,
+    MihomoRecovered,
     LaunchFailure,
     PermissionDenied,
 }
@@ -74,22 +74,22 @@ impl Host for Fake {
         let native = s.core == "sing-box-only" && plain;
         let mihomo = s.core == "mihomo" && plain;
         let ok = match *self.scenario.lock().unwrap() {
-            Scenario::CachedFallback => p.name == "A" && mihomo,
-            Scenario::NativeRecovered => (p.name == "A" && mihomo) || (p.name == "B" && native),
+            Scenario::CachedFallback => p.name == "A" && native,
+            Scenario::MihomoRecovered => (p.name == "A" && native) || (p.name == "B" && mihomo),
             Scenario::LaunchFailure | Scenario::PermissionDenied => {
                 p.name == "R" || (p.name == "A" && (native || mihomo))
             }
         };
         if ok {
-            // Exercise the real native start and its failure even after core comparison.
-            Latency::ok(if native { 1. } else { 20. })
+            // Exercise the real Mihomo start and its failure even after core comparison.
+            Latency::ok(if mihomo { 1. } else { 20. })
         } else {
             Latency::error("synthetic transport unavailable")
         }
     }
     async fn connect(&self, p: &Profile, s: &Settings) -> Result<CoreState> {
         self.record(true, p, s);
-        if p.name == "A" && s.core == "sing-box-only" {
+        if p.name == "A" && s.core == "mihomo" {
             match *self.scenario.lock().unwrap() {
                 Scenario::LaunchFailure => return Err("synthetic transport startup failed".into()),
                 Scenario::PermissionDenied => return Err("Разрешение VPN не выдано.".into()),
@@ -163,7 +163,7 @@ async fn connect(e: &Arc<Engine>) -> Value {
 }
 
 #[tokio::test]
-async fn cached_mihomo_on_one_primary_does_not_skip_native_on_another_after_restart() {
+async fn cached_sing_on_one_primary_does_not_skip_mihomo_on_another_after_restart() {
     let h = Arc::new(Fake::new(Scenario::CachedFallback));
     let (dir, e) = engine(h.clone(), &["A", "B", "R"]).await;
     assert_eq!(connect(&e).await["status"], "connected");
@@ -172,11 +172,11 @@ async fn cached_mihomo_on_one_primary_does_not_skip_native_on_another_after_rest
         .lock()
         .unwrap()
         .iter()
-        .any(|c| c.start && c.name == "A" && c.core == "mihomo"));
+        .any(|c| c.start && c.name == "A" && c.core == "sing-box-only"));
     e.dispatch("disconnect", json!({})).await.unwrap();
     e.shutdown().await.unwrap();
     drop(e);
-    *h.scenario.lock().unwrap() = Scenario::NativeRecovered;
+    *h.scenario.lock().unwrap() = Scenario::MihomoRecovered;
     h.calls.lock().unwrap().clear();
     let e = Engine::new_with_edition(dir.path().into(), h.clone(), Default::default(), true)
         .await
@@ -186,7 +186,7 @@ async fn cached_mihomo_on_one_primary_does_not_skip_native_on_another_after_rest
     assert!(
         calls
             .iter()
-            .all(|c| c.name != "R" && (c.core != "mihomo" || c.name == "B")),
+            .all(|c| c.name != "R" && c.core == "mihomo"),
         "{calls:?}"
     );
     let starts: Vec<_> = calls
@@ -199,7 +199,7 @@ async fn cached_mihomo_on_one_primary_does_not_skip_native_on_another_after_rest
 }
 
 #[tokio::test]
-async fn successful_native_probe_but_failed_real_start_tries_primary_fallback_before_reserve() {
+async fn successful_mihomo_probe_but_failed_real_start_tries_primary_fallback_before_reserve() {
     for names in [&["A", "R"][..], &["A", "B", "R"][..]] {
         let h = Arc::new(Fake::new(Scenario::LaunchFailure));
         let (_dir, e) = engine(h.clone(), names).await;
@@ -210,7 +210,7 @@ async fn successful_native_probe_but_failed_real_start_tries_primary_fallback_be
             .filter(|c| c.start)
             .map(|c| c.core.as_str())
             .collect();
-        assert_eq!(starts, ["sing-box-only", "mihomo"], "{calls:?}");
+        assert_eq!(starts, ["mihomo", "sing-box-only"], "{calls:?}");
         assert!(calls.iter().all(|c| c.name != "R"), "{calls:?}");
         assert!(
             calls.iter().filter(|c| c.start).all(|c| c.name == "A"),
@@ -221,7 +221,7 @@ async fn successful_native_probe_but_failed_real_start_tries_primary_fallback_be
 }
 
 #[tokio::test]
-async fn permission_denied_after_native_probe_stops_without_more_kernel_or_reserve_attempts() {
+async fn permission_denied_after_mihomo_probe_stops_without_more_kernel_or_reserve_attempts() {
     let h = Arc::new(Fake::new(Scenario::PermissionDenied));
     let (_dir, e) = engine(h.clone(), &["A", "R"]).await;
     assert_eq!(connect(&e).await["status"], "error");
@@ -229,7 +229,7 @@ async fn permission_denied_after_native_probe_stops_without_more_kernel_or_reser
     assert!(
         calls
             .iter()
-            .all(|c| c.name == "A" && (!c.start || c.core == "sing-box-only")),
+            .all(|c| c.name == "A" && c.core == "mihomo"),
         "{calls:?}"
     );
     assert_eq!(calls.iter().filter(|c| c.start).count(), 1);
@@ -237,9 +237,9 @@ async fn permission_denied_after_native_probe_stops_without_more_kernel_or_reser
 }
 
 #[tokio::test(start_paused = true)]
-async fn periodic_keeps_working_native_without_probing_lower_cores_or_caching_partial_failures() {
-    // A could work on Mihomo; B already has a confirmed, working native tunnel.
-    let h = Arc::new(Fake::new(Scenario::NativeRecovered));
+async fn periodic_keeps_working_mihomo_without_probing_lower_cores_or_caching_partial_failures() {
+    // A could work on sing-box; B already has a confirmed, working Mihomo tunnel.
+    let h = Arc::new(Fake::new(Scenario::MihomoRecovered));
     let (_dir, e) = engine(h.clone(), &["A", "B", "R"]).await;
     e.dispatch(
         "settings",
@@ -279,12 +279,12 @@ async fn periodic_keeps_working_native_without_probing_lower_cores_or_caching_pa
     let calls = h.calls.lock().unwrap().clone();
     assert!(
         !calls.is_empty(),
-        "ordinary peer A participates in native stage"
+        "ordinary peer A participates in Mihomo stage"
     );
     assert!(
         calls
             .iter()
-            .all(|c| !c.start && c.name == "A" && matches!(c.core.as_str(), "sing-box" | "sing-box-only")),
+            .all(|c| !c.start && c.name == "A" && c.core == "mihomo"),
         "{calls:?}"
     );
     assert_eq!(after["active"], b);

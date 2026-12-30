@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonObject
 // This tracker retains only typed, allowlisted facts from engine snapshots in memory.
 private val errorCodes = setOf("no_target", "no_servers", "no_eligible_servers", "servers_unreachable",
     "requires_hybrid", "concord_reality_unsupported", "no_compatible_core", "all_cores_failed",
+    "https_failed", "device_settings", "system_proxy", "port_busy",
     "timeout", "permission_denied", "service_incompatible", "disconnect_failed", "traffic_blocked", "unknown")
 
 internal fun connectionErrorCode(state: JsonObject): String =

@@ -126,6 +126,7 @@ pub struct Settings {
     pub latency_method: String,
     pub auto_sort_ping: bool,
     pub auto_server: bool,
+    pub fast_auto_server: bool,
     pub keep_working_auto_server: bool,
     pub auto_server_on_network_change: bool,
     pub auto_server_minutes: u32,
@@ -137,6 +138,8 @@ pub struct Settings {
     /// Ephemeral auto-recipe constraint. Never persisted or accepted from UI JSON.
     #[serde(skip)]
     pub automatic_strict_hybrid: bool,
+    #[serde(skip)]
+    pub fast_rank_probe: bool,
     pub mihomo_path: String,
     pub bypass_russian_domains: bool,
     pub bypass_domains: Vec<String>,
@@ -175,6 +178,7 @@ impl Default for Settings {
             latency_method: crate::proxy_ping::DEFAULT_METHOD.into(),
             auto_sort_ping: true,
             auto_server: false,
+            fast_auto_server: true,
             keep_working_auto_server: false,
             auto_server_on_network_change: false,
             auto_server_minutes: 10,
@@ -184,6 +188,7 @@ impl Default for Settings {
             core_path: String::new(),
             core: "sing-box".into(),
             automatic_strict_hybrid: false,
+            fast_rank_probe: false,
             mihomo_path: String::new(),
             bypass_russian_domains: false,
             bypass_domains: Vec::new(),
@@ -196,6 +201,14 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub(crate) fn probe_width(&self) -> usize {
+        if self.fast_rank_probe && matches!(self.core_memory, CoreMemory::System) {
+            8
+        } else {
+            self.core_memory.launch_probe_width()
+        }
+    }
+
     pub fn server_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.server_timeout_secs)
     }
